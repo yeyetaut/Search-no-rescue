@@ -1,0 +1,10 @@
+# large / generated
+maps/
+*.db
+__pycache__/
+*.pyc
+.pytest_cache/
+.DS_Store
+# course material (marked Restricted) and full-size poster originals (downscaled copies are in sar_mission/targets/)
+*.pdf
+/targets/

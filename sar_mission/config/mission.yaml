@@ -1,0 +1,100 @@
+sar_mission:
+  ros__parameters:
+    # ---------------- where we start (same spot as where the pre-map was recorded)
+    start_zone: green            # red | blue | green | yellow
+    start_yaw_deg: 999.0         # car heading in the arena frame; 999 = facing the arena centre
+
+    # ---------------- arena (frame: origin at arena centre, x right, y up, metres)
+    # Defaults follow the brief's diagram. Measure the real zone centres with the rviz
+    # "Publish Point" tool (the node prints arena coordinates of clicked points) and update.
+    zone_red: [-8.5, 8.5]
+    zone_blue: [8.5, 8.5]
+    zone_green: [-8.5, -8.5]
+    zone_yellow: [8.5, -8.5]
+    ring: 6.5                    # half-size of the corridor loop (also used when the exit sign isn't seen yet)
+
+    # ---------------- search route
+    # coverage: planned on the pre-built map at start-up (lanes + gap filling) so the camera sees the
+    #           whole search area; check it in rviz (/sar/markers, blue line) with motor power OFF
+    # lanes:    the fixed loop + 3 lanes below (fallback; also used if no map arrives)
+    route_mode: coverage
+    search_half_size: 5.0        # targets are within +-this of the arena centre (m)
+    drive_half_size: 7.0         # gap-filling moves stay within +-this (m)
+    view_range: 1.5              # posters recognised up to here (m) - set from the range test
+    camera_fov_deg: 90.0         # usable horizontal field of view (ZED2 ~110)
+    lane_spacings: [1.5, 2.0, 2.5]   # lane patterns tried; the best that fits search_budget is used
+    coverage_target: 0.95        # fraction of the search area the plan must let the camera see
+    search_budget: 720.0         # s the search route may take at nominal_speed
+    map_wait_timeout: 20.0       # s to wait for /map before starting on the lane route
+    lanes: [-2.5, 0.0, 2.5]      # route_mode lanes: x of the serpentine lanes
+    lane_half_length: 4.0
+    custom_route: [0.0]          # route_mode lanes: optional [x1, y1, x2, y2, ...] in arena frame
+
+    # ---------------- localisation / frames
+    pose_source: tf              # tf: pose from TF odom_frame -> base_frame (RTAB-Map localization)
+    odom_frame: map              #     use 'odom' + pose_source: odom to run on raw ZED odometry
+    base_frame: zed_camera_link
+    odom_topic: /zed/zed_node/odom
+
+    # ---------------- global planner on the pre-built map
+    use_global_planner: true
+    map_topic: /map
+    inflation_radius: 0.35       # car half-width + margin (m)
+    plan_resolution: 0.1
+    replan_period: 1.0
+    lookahead: 0.8
+
+    # ---------------- waypoints & timing (s since mission start; hard cap is 20 min = 1200 s)
+    waypoint_radius: 0.8
+    waypoint_timeout: 40.0
+    nominal_speed: 0.3           # m/s the car REALLY drives at `speed` - MEASURE (time it over 5 m)
+    exit_safety: 1.5             # time budget: leave when elapsed + exit drive time * exit_safety
+    exit_margin: 60.0            #   + exit_margin reaches mission_time_limit (distance from the map)
+    search_time_limit: 1100.0    # backstop only; the time budget above normally decides
+    exit_decision_time: 1020.0   # route done but no exit sign: keep looping until then, then guess
+    mission_time_limit: 1170.0   # hard stop at 19.5 min
+    early_exit_when_all_found: true
+    fallback_exit_color: ''      # colour to use if the sign is never seen ('' = nearest other zone)
+
+    # ---------------- obstacle avoidance (depth camera)
+    depth_topic: /zed/zed_node/depth/depth_registered
+    depth_info_topic: /zed/zed_node/depth/camera_info
+    camera_height: 0.25          # ZED lens height above the floor (m) - MEASURE
+    obstacle_min_height: 0.05
+    obstacle_max_height: 1.0
+    car_half_width: 0.30
+    clear_dist: 1.2
+    stop_dist: 0.45
+    speed: 0.5                   # 0.1-0.6 = car's slow throttle
+    max_steer: 0.2               # car_control accepts |angular.z| < 0.2
+    steer_gain: 0.5
+    steer_alpha: 0.4             # steering low-pass (1 = no smoothing)
+    steer_deadband: 0.04         # |angular.z| below this -> straight (~5 deg heading error)
+    steer_hold_time: 0.5         # s before steering may flip direction again
+    stuck_time: 5.0
+    allow_reverse: false         # set true only if car_control handles negative linear.x
+
+    # ---------------- coping with a blurry / noisy camera
+    depth_min_points: 3          # depth pixels needed in a column to believe an obstacle (speckle filter)
+    scan_median_frames: 3        # per-beam median over this many depth frames (flicker filter)
+    look_pause: 1.5              # s to stop for sharp frames (at each waypoint and every look_interval)
+    look_interval: 6.0           # s of driving between look pauses; 0 = pause only at waypoints
+    moving_conf_scale: 0.3       # weight of target sightings made while moving (blurred)
+    still_speed: 0.05            # m/s below which the car counts as still
+
+    # ---------------- targets (poster recognition on the RGB image, position from depth)
+    targets_dir: ''              # reference posters; '' = the package's installed targets/ folder
+    perception_hz: 3.0           # poster + exit star checks per second (runs in a background thread)
+    min_match_score: 0.45        # verification score needed to accept a poster match (0..1)
+    max_target_range: 4.0        # ignore matches further than this (m); reliable range is ~2 m at HD720
+    target_merge_radius: 0.6
+    target_min_observations: 3
+
+    # ---------------- exit star (on the SAFE poster; detector from our HW4 star_exit_pkg)
+    rgb_topic: /zed/zed_node/rgb/image_rect_color
+    sign_votes_needed: 5
+    sign_vote_window: 10
+
+    # ---------------- output
+    cmd_vel_topic: /cmd_vel
+    report_dir: ~/sar_reports

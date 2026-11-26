@@ -1,0 +1,426 @@
+"""Coverage search on the pre-built map: where to drive and look, and in what order.
+
+The target posters are moved after the arena is mapped, so the map gives us the obstacles but not the
+targets. We plan a route that lets the camera see the whole search area, built greedily so that each
+next move has the best value: (new area seen) / (time to drive it + look pause).
+
+1. Coverage grid = the planner's map at `res` (0.2 m). Cells to cover: free cells in the search area.
+   Occluders: occupied cells (not inflated), so the space behind a box counts as hidden.
+2. Camera model: from a point with heading h the ZED sees the cells within [min_range, view_range]
+   and +-fov/2 of h with a clear line of sight. It only looks forward.
+3. Moves, from the car's current point and heading:
+   - leg:  drive straight along a 1 m lattice (8 directions, turning at most 90 deg, up to
+           `max_leg_steps`). The camera sweeps everything seen along the way.
+   - jump: drive (around obstacles) to any lattice point and look along one heading there. Only the
+           view at the end counts. Gets the car out of dead ends and into hidden corners. Unless the
+           car would already arrive roughly facing that way, an approach waypoint `approach_dist`
+           behind the point is added first (the car can't turn on the spot).
+   Travel distances come from a Dijkstra distance field, so obstacles are driven around.
+4. Stop at `target_fraction` covered, or when no move adds `min_gain` m2.
+
+Because the order is greedy by value per second, a run cut short by the clock has still seen about the
+most area it could in the time it had.
+
+Also here: Dijkstra distance fields (used for the exit time budget) and the exit time estimate.
+"""
+
+import heapq
+import math
+from dataclasses import dataclass, field
+from typing import Callable, List, Optional, Tuple
+
+import numpy as np
+
+from sar_mission.arena import wrap_angle
+from sar_mission.planner import GridPlanner
+
+Point = Tuple[float, float]
+Cell = Tuple[int, int]
+MaskFn = Callable[[np.ndarray, np.ndarray], np.ndarray]   # (X, Y) map-frame arrays -> bool array
+
+
+@dataclass
+class CoverageParams:
+    res: float = 0.2                # coverage grid cell (m)
+    view_range: float = 1.5         # posters recognised reliably up to here (m); ~1.7 m at HD720
+    min_range: float = 0.4          # closer than this the poster doesn't fit in the frame (m)
+    fov_deg: float = 90.0           # usable horizontal field of view (ZED2 is ~110 deg)
+    spacing: float = 1.0            # lattice the route is built on (m)
+    max_leg_steps: int = 10         # longest straight leg, in lattice steps
+    approach_dist: float = 1.0      # approach waypoint this far behind a viewpoint (m)
+    aligned_deg: float = 35.0       # arriving within this of the heading needs no approach waypoint
+    speed: float = 0.3              # m/s, to turn distance into time
+    pause: float = 1.5              # s stopped at the end of each leg
+    target_fraction: float = 0.95   # stop once this much of the search area has been seen
+    min_gain: float = 0.5           # m2; a leg must add at least this much new area
+    max_viewpoints: int = 60        # gap-filling moves
+    lane_spacings: tuple = (1.5, 2.0, 2.5)   # lane patterns tried (m)
+    lane_overrun: float = 1.0       # lanes start/end this far outside the search area (m)
+    search_budget_s: float = 720.0  # pick the best-covering lane pattern that fits in this time
+
+
+@dataclass
+class Viewpoint:
+    x: float
+    y: float
+    heading: float
+    approach: Optional[Point]       # waypoint to pass first so the car arrives facing `heading`
+    gain_m2: float                  # new area this viewpoint sees
+    covered_fraction: float         # of the search area, after this viewpoint
+    travel_m: float                 # from the previous viewpoint
+
+    def waypoints(self) -> List[Point]:
+        return ([self.approach] if self.approach else []) + [(self.x, self.y)]
+
+
+@dataclass
+class CoveragePlan:
+    viewpoints: List[Viewpoint] = field(default_factory=list)
+    area_m2: float = 0.0            # coverable search area
+    covered_fraction: float = 0.0
+    length_m: float = 0.0
+    est_time_s: float = 0.0
+
+    def waypoints(self) -> List[Point]:
+        return [w for v in self.viewpoints for w in v.waypoints()]
+
+
+class CoverageGrid:
+    """The planner's map at the coverage resolution (map frame)."""
+
+    def __init__(self, planner: GridPlanner, res: float = 0.2):
+        f = max(1, int(round(res / planner.res)))
+        h, w = -(-planner.h // f), -(-planner.w // f)
+        occ = np.zeros((h * f, w * f), bool)
+        occ[:planner.h, :planner.w] = planner.occupied
+        blk = np.ones((h * f, w * f), bool)
+        blk[:planner.h, :planner.w] = planner.blocked
+        self.occ = occ.reshape(h, f, w, f).any(axis=(1, 3))
+        self.free = (~blk).reshape(h, f, w, f).any(axis=(1, 3))   # drivable somewhere in the cell
+        self.res = planner.res * f
+        self.origin = planner.origin
+        self.h, self.w = h, w
+        cols, rows = np.meshgrid(np.arange(w), np.arange(h))
+        self.X = self.origin[0] + (cols + 0.5) * self.res
+        self.Y = self.origin[1] + (rows + 0.5) * self.res
+
+    def to_cell(self, p: Point) -> Cell:
+        return (int(math.floor((p[1] - self.origin[1]) / self.res)),
+                int(math.floor((p[0] - self.origin[0]) / self.res)))
+
+    def to_world(self, c: Cell) -> Point:
+        return (self.origin[0] + (c[1] + 0.5) * self.res, self.origin[1] + (c[0] + 0.5) * self.res)
+
+    def inside(self, c: Cell) -> bool:
+        return 0 <= c[0] < self.h and 0 <= c[1] < self.w
+
+
+# ---------------------------------------------------------------- distance fields
+def nearest_true(mask: np.ndarray, c: Cell, max_cells: int = 15) -> Optional[Cell]:
+    if 0 <= c[0] < mask.shape[0] and 0 <= c[1] < mask.shape[1] and mask[c]:
+        return c
+    cells = np.argwhere(mask)
+    if cells.size == 0:
+        return None
+    d2 = (cells[:, 0] - c[0]) ** 2 + (cells[:, 1] - c[1]) ** 2
+    i = int(np.argmin(d2))
+    return (int(cells[i, 0]), int(cells[i, 1])) if d2[i] <= max_cells ** 2 else None
+
+
+def distance_field(free: np.ndarray, start: Cell, res: float) -> np.ndarray:
+    """Driving distance (m) from `start` to every cell (8-connected Dijkstra, no corner cutting)."""
+    h, w = free.shape
+    s = nearest_true(free, start)
+    dist = [[math.inf] * w for _ in range(h)]
+    if s is None:
+        return np.full((h, w), np.inf)
+    fr = free.tolist()
+    r2 = math.sqrt(2)
+    steps = ((-1, 0, 1.0), (1, 0, 1.0), (0, -1, 1.0), (0, 1, 1.0),
+             (-1, -1, r2), (-1, 1, r2), (1, -1, r2), (1, 1, r2))
+    dist[s[0]][s[1]] = 0.0
+    heap = [(0.0, s[0], s[1])]
+    while heap:
+        d, r, c = heapq.heappop(heap)
+        if d > dist[r][c]:
+            continue
+        for dr, dc, k in steps:
+            nr, nc = r + dr, c + dc
+            if not (0 <= nr < h and 0 <= nc < w and fr[nr][nc]):
+                continue
+            if dr and dc and not (fr[r + dr][c] and fr[r][c + dc]):
+                continue
+            nd = d + k
+            if nd < dist[nr][nc]:
+                dist[nr][nc] = nd
+                heapq.heappush(heap, (nd, nr, nc))
+    return np.array(dist) * res
+
+
+def field_distance(grid: CoverageGrid, D: np.ndarray, p: Point, search_cells: int = 3) -> Optional[float]:
+    """Distance-field value at `p`; if p's cell is not drivable, the best nearby one plus the step."""
+    r, c = grid.to_cell(p)
+    best = None
+    for dr in range(-search_cells, search_cells + 1):
+        for dc in range(-search_cells, search_cells + 1):
+            q = (r + dr, c + dc)
+            if grid.inside(q) and math.isfinite(D[q]):
+                v = D[q] + math.hypot(dr, dc) * grid.res
+                best = v if best is None else min(best, v)
+    return best
+
+
+def exit_time_needed(dist_m: float, speed: float, safety: float = 1.5, margin: float = 60.0) -> float:
+    """Seconds to keep in reserve for driving `dist_m` to the exit."""
+    return dist_m / max(speed, 0.05) * safety + margin
+
+
+# ---------------------------------------------------------------- visibility
+def _view_offsets(range_cells: float, min_cells: float):
+    R = int(math.ceil(range_cells))
+    dr, dc = np.mgrid[-R:R + 1, -R:R + 1]
+    d = np.hypot(dr, dc)
+    keep = (d <= range_cells) & (d >= min_cells)
+    dr, dc = dr[keep], dc[keep]
+    ang = np.arctan2(dr, dc)                       # rows = +y, cols = +x
+    t = np.linspace(0.0, 1.0, int(math.ceil(2 * range_cells)) + 2)[1:-1]
+    sr = np.rint(dr[:, None] * t).astype(int)      # cells along each line of sight
+    sc = np.rint(dc[:, None] * t).astype(int)
+    return dr, dc, ang, sr, sc, R
+
+
+
+
+# ---------------------------------------------------------------- camera sweep
+class _Camera:
+    """Marks the search-area cells the camera sees from a pose / along a drive."""
+
+    def __init__(self, g: CoverageGrid, region_idx: np.ndarray, p: CoverageParams):
+        self.g = g
+        self.dr, self.dc, self.ang, self.sr, self.sc, R = _view_offsets(p.view_range / g.res, p.min_range / g.res)
+        self.pad = R + 1
+        self.occ = np.pad(g.occ, self.pad, constant_values=False)   # off the map: nothing blocks the view
+        self.idx = np.pad(region_idx, self.pad, constant_values=-1)
+        self.half_fov = math.radians(p.fov_deg) / 2
+        self._los = {}
+
+    def visible(self, cell: Cell, heading: float) -> np.ndarray:
+        """Region indices seen from `cell` looking along `heading`."""
+        if cell not in self._los:
+            R0, C0 = cell[0] + self.pad, cell[1] + self.pad
+            if not (0 <= R0 < self.idx.shape[0] and 0 <= C0 < self.idx.shape[1]):
+                return np.zeros(0, int)
+            tgt = self.idx[R0 + self.dr, C0 + self.dc]
+            self._los[cell] = (tgt >= 0) & ~self.occ[R0 + self.sr, C0 + self.sc].any(axis=1), tgt
+        seen, tgt = self._los[cell]
+        fov = np.abs(np.arctan2(np.sin(self.ang - heading), np.cos(self.ang - heading))) <= self.half_fov
+        return tgt[seen & fov]
+
+    def drive(self, covered: np.ndarray, path) -> None:
+        """Mark everything seen while driving along a polyline (camera facing the direction of travel)."""
+        step = self.g.res
+        for a, b in zip(path, path[1:]):
+            d = math.dist(a, b)
+            if d < 1e-6:
+                continue
+            h = math.atan2(b[1] - a[1], b[0] - a[0])
+            for i in range(int(d / step) + 1):
+                t = i * step / d
+                covered[self.visible(self.g.to_cell((a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t)), h)] = True
+
+
+def _path_length(path) -> float:
+    return sum(math.dist(a, b) for a, b in zip(path, path[1:]))
+
+
+# ---------------------------------------------------------------- lanes
+def lane_waypoints(region_xy: np.ndarray, start: Point, angle: float, spacing: float,
+                   overrun: float) -> List[Point]:
+    """Back-and-forth lanes over the region cells (N x 2, map frame), along the direction `angle`.
+
+    The first lane is the one nearest the start, entered from its end nearest the start.
+    """
+    ca, sa = math.cos(angle), math.sin(angle)
+    u = region_xy[:, 0] * ca + region_xy[:, 1] * sa           # along the lanes
+    v = -region_xy[:, 0] * sa + region_xy[:, 1] * ca          # across the lanes
+    n = max(1, int(math.ceil((v.max() - v.min()) / spacing)))
+    vs = [v.min() + (v.max() - v.min()) * (i + 0.5) / n for i in range(n)]
+    u0, u1 = u.min() - overrun, u.max() + overrun
+    su, sv = start[0] * ca + start[1] * sa, -start[0] * sa + start[1] * ca
+    if abs(sv - vs[-1]) < abs(sv - vs[0]):
+        vs.reverse()
+    forward = abs(su - u0) <= abs(su - u1)
+    pts = []
+    for vv in vs:
+        a, b = (u0, u1) if forward else (u1, u0)
+        pts += [(a * ca - vv * sa, a * sa + vv * ca), (b * ca - vv * sa, b * sa + vv * ca)]
+        forward = not forward
+    return pts
+
+
+# ---------------------------------------------------------------- planner
+# Lattice directions for gap filling: heading k * 45 deg -> (row step, col step); rows = +y, cols = +x
+_DIRS = ((0, 1), (1, 1), (1, 0), (1, -1), (0, -1), (-1, -1), (-1, 0), (-1, 1))
+_HEADINGS = [wrap_angle(math.radians(45 * k)) for k in range(8)]
+
+
+def plan_coverage(planner: GridPlanner, start: Point, start_yaw: float, region_fn: MaskFn,
+                  candidate_fn: MaskFn, p: CoverageParams = CoverageParams(),
+                  lane_angle: float = 0.0) -> CoveragePlan:
+    """Search route (map frame) that lets the camera see the cells where region_fn is true.
+
+    region_fn: where targets can be (e.g. the 10 x 10 m search area).
+    candidate_fn: where gap-filling moves may go (e.g. search area + buffer corridor).
+    lane_angle: direction of the arena's x axis in the map frame (lanes are tried along x and y).
+    """
+    g = CoverageGrid(planner, p.res)
+    region = region_fn(g.X, g.Y) & ~g.occ
+    n_region = int(region.sum())
+    plan = CoveragePlan(area_m2=n_region * g.res ** 2)
+    if n_region == 0:
+        plan.covered_fraction = 1.0
+        return plan
+    region_idx = np.full(region.shape, -1, int)
+    region_idx[region] = np.arange(n_region)
+    cam = _Camera(g, region_idx, p)
+    cell_area = g.res ** 2
+
+    # --- gap-filling lattice: straight legs between points 1 m apart, 8 directions
+    step = max(1, int(round(p.spacing / g.res)))
+    sub = np.zeros_like(region)
+    sub[step // 2::step, step // 2::step] = True
+    lattice = {}                                            # (r, c) -> (x, y)
+    for r, c in zip(*np.nonzero(candidate_fn(g.X, g.Y) & g.free & sub)):
+        xy = g.to_world((int(r), int(c)))
+        if planner.is_free_point(xy):
+            lattice[(int(r), int(c))] = xy
+    vis = {(r, c, k): cam.visible((r, c), h) for (r, c) in lattice for k, h in enumerate(_HEADINGS)}
+
+    def edge_free(a: Point, b: Point) -> bool:
+        n = max(2, int(math.dist(a, b) / (planner.res * 0.5)))
+        return all(planner.is_free_point((a[0] + (b[0] - a[0]) * i / n, a[1] + (b[1] - a[1]) * i / n))
+                   for i in range(n + 1))
+
+    edges = {}                                              # (r, c, k) -> next lattice cell, if drivable
+    for (r, c), xy in lattice.items():
+        for k, (dy, dx) in enumerate(_DIRS):
+            q = (r + dy * step, c + dx * step)
+            if q in lattice and edge_free(xy, lattice[q]):
+                edges[(r, c, k)] = q
+
+    scratch = np.zeros(n_region, bool)
+    aligned = math.radians(p.aligned_deg)
+
+    def leg_options(covered, cell, k_now):
+        """Straight legs from a lattice point, turning at most 90 deg: (gain, length, end cell, k)."""
+        out = []
+        for turn in (-2, -1, 0, 1, 2):
+            k = (k_now + turn) % 8
+            unit = p.spacing * (math.sqrt(2) if k % 2 else 1.0)
+            cur, gain, touched = cell, 0, []
+            for n in range(1, p.max_leg_steps + 1):
+                cur = edges.get((cur[0], cur[1], k))
+                if cur is None:
+                    break
+                idx = vis[(cur[0], cur[1], k)]
+                new = idx[~covered[idx] & ~scratch[idx]]
+                scratch[new] = True
+                touched.append(new)
+                gain += new.size
+                out.append((gain * cell_area, n * unit, cur, k))
+            for t in touched:
+                scratch[t] = False
+        return out
+
+    def gap_fill(covered: np.ndarray, pos: Point, yaw: float) -> Tuple[List[Viewpoint], float]:
+        """Greedy legs / jumps on the lattice, best new area per second, until target_fraction."""
+        out, length = [], 0.0
+        c0 = g.to_cell(pos)
+        cell_now = c0 if c0 in lattice and math.dist(lattice[c0], pos) < 0.3 else None
+        used_jumps = set()
+        while len(out) < p.max_viewpoints and covered.mean() < p.target_fraction:
+            k_now = int(round(yaw / (math.pi / 4))) % 8
+            best = None                     # (score, gain, travel, end cell, k, approach, is_leg)
+            if cell_now is not None:
+                for gain, length_leg, end, k in leg_options(covered, cell_now, k_now):
+                    if gain >= p.min_gain:
+                        score = gain / (length_leg / p.speed + p.pause)
+                        if best is None or score > best[0]:
+                            best = (score, gain, length_leg, end, k, None, True)
+            # jumps: drive around obstacles to any lattice point and look along one heading there
+            D = distance_field(g.free, g.to_cell(pos), g.res)
+            for (r, c), (x, y) in lattice.items():
+                if not math.isfinite(D[r, c]):
+                    continue
+                straight = math.hypot(x - pos[0], y - pos[1])
+                arrive = math.atan2(y - pos[1], x - pos[0]) if straight >= 0.5 else yaw
+                for k in range(8):
+                    if (r, c, k) in used_jumps:
+                        continue
+                    idx = vis[(r, c, k)]
+                    gain = np.count_nonzero(~covered[idx]) * cell_area
+                    if gain < p.min_gain:
+                        continue
+                    if abs(wrap_angle(arrive - _HEADINGS[k])) <= aligned:
+                        travel, approach = float(D[r, c]), None
+                    else:
+                        approach = (x - p.approach_dist * math.cos(_HEADINGS[k]),
+                                    y - p.approach_dist * math.sin(_HEADINGS[k]))
+                        d_ap = field_distance(g, D, approach, search_cells=0) \
+                            if planner.is_free_point(approach) else None
+                        if d_ap is None:
+                            continue
+                        travel = d_ap + p.approach_dist
+                    score = gain / (travel / p.speed + p.pause)
+                    if best is None or score > best[0]:
+                        best = (score, gain, travel, (r, c), k, approach, False)
+            if best is None:
+                break
+            _, gain, travel, end, k, approach, is_leg = best
+            if is_leg:      # everything seen along the leg is now covered
+                cur = cell_now
+                while cur != end:
+                    cur = edges[(cur[0], cur[1], k)]
+                    covered[vis[(cur[0], cur[1], k)]] = True
+            else:
+                covered[vis[(end[0], end[1], k)]] = True
+                used_jumps.add((end[0], end[1], k))
+            x, y = lattice[end]
+            out.append(Viewpoint(x, y, _HEADINGS[k], approach, gain, float(covered.mean()), travel))
+            length += travel
+            pos, yaw, cell_now = (x, y), _HEADINGS[k], end
+        return out, length
+
+    # --- lanes (both orientations, each spacing), simulated on the map with A* detours, then gap filling.
+    # Keep the plan that fits the time budget with the best coverage (to 1 %), then the fastest.
+    region_xy = np.stack([g.X[region], g.Y[region]], axis=1)
+    best_plan, best_key = None, None
+    for angle in (lane_angle, lane_angle + math.pi / 2):
+        for spacing in p.lane_spacings:
+            covered = np.zeros(n_region, bool)
+            cand = CoveragePlan(area_m2=plan.area_m2)
+            pos, yaw = start, start_yaw
+            for w in lane_waypoints(region_xy, start, angle, spacing, p.lane_overrun):
+                path = planner.plan(pos, w)
+                if path is None:
+                    continue                      # unreachable lane end: skip it
+                path = [pos] + path[1:]
+                before = covered.mean()
+                cam.drive(covered, path)
+                leg = _path_length(path)
+                if math.dist(path[-1], pos) > 0.3:
+                    yaw = math.atan2(path[-1][1] - pos[1], path[-1][0] - pos[0])
+                cand.viewpoints.append(Viewpoint(w[0], w[1], yaw, None, (covered.mean() - before) * plan.area_m2,
+                                                 float(covered.mean()), leg))
+                cand.length_m += leg
+                pos = path[-1]
+            fill, fill_len = gap_fill(covered, pos, yaw)
+            cand.viewpoints += fill
+            cand.length_m += fill_len
+            cand.covered_fraction = float(covered.mean())
+            cand.est_time_s = cand.length_m / p.speed + len(cand.viewpoints) * p.pause
+            fits = cand.est_time_s <= p.search_budget_s
+            key = (fits, round(cand.covered_fraction, 2) if fits else 0.0, -cand.est_time_s)
+            if best_key is None or key > best_key:
+                best_plan, best_key = cand, key
+    return best_plan

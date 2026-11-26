@@ -1,0 +1,28 @@
+from glob import glob
+from setuptools import setup
+
+package_name = 'sar_mission'
+
+setup(
+    name=package_name,
+    version='0.1.0',
+    packages=[package_name],
+    data_files=[
+        ('share/ament_index/resource_index/packages', ['resource/' + package_name]),
+        ('share/' + package_name, ['package.xml', 'README.md']),
+        ('share/' + package_name + '/launch', glob('launch/*.launch.py')),
+        ('share/' + package_name + '/config', glob('config/*.yaml')),
+        ('share/' + package_name + '/targets', glob('targets/*.jpg')),  # reference posters
+    ],
+    install_requires=['setuptools'],
+    zip_safe=True,
+    maintainer='SAR group',
+    maintainer_email='todo@example.com',
+    description='Search and Rescue challenge: autonomous search, target classification and exit.',
+    license='MIT',
+    tests_require=['pytest'],
+    entry_points={'console_scripts': [
+        'mission = sar_mission.mission_node:main',
+        'check_perception = sar_mission.check_perception:main',
+    ]},
+)
