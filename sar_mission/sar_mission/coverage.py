@@ -56,6 +56,10 @@ class CoverageParams:
     max_viewpoints: int = 60        # gap-filling moves
     lane_spacings: tuple = (1.5, 2.0, 2.5)   # lane patterns tried (m)
     lane_overrun: float = 1.0       # lanes start/end this far outside the search area (m)
+    turn_radius: float = 0.0        # car's full-lock turning radius (m); lanes closer than 2x need a 3-point
+                                    #   turn at every lane change (0 = ignore)
+    reverse_turns: bool = True      # 3-point turns available; False = lanes closer than 2x radius not used
+    turn_penalty_s: float = 10.0    # time added per lane change that needs a 3-point turn
     search_budget_s: float = 720.0  # pick the best-covering lane pattern that fits in this time
 
 
@@ -234,6 +238,15 @@ def _path_length(path) -> float:
 
 
 # ---------------------------------------------------------------- lanes
+def lane_layout(region_xy: np.ndarray, angle: float, spacing: float) -> Tuple[int, float]:
+    """(number of lanes, real distance between neighbouring lanes) when lanes at most `spacing` apart
+    cover the region across `angle`. The lanes are spread evenly, so the real spacing is often smaller."""
+    v = -region_xy[:, 0] * math.sin(angle) + region_xy[:, 1] * math.cos(angle)
+    width = float(v.max() - v.min())
+    n = max(1, int(math.ceil(width / spacing - 1e-6)))     # 10.0000001 / 2.5 is still 4 lanes
+    return n, width / n
+
+
 def lane_waypoints(region_xy: np.ndarray, start: Point, angle: float, spacing: float,
                    overrun: float) -> List[Point]:
     """Back-and-forth lanes over the region cells (N x 2, map frame), along the direction `angle`.
@@ -243,7 +256,7 @@ def lane_waypoints(region_xy: np.ndarray, start: Point, angle: float, spacing: f
     ca, sa = math.cos(angle), math.sin(angle)
     u = region_xy[:, 0] * ca + region_xy[:, 1] * sa           # along the lanes
     v = -region_xy[:, 0] * sa + region_xy[:, 1] * ca          # across the lanes
-    n = max(1, int(math.ceil((v.max() - v.min()) / spacing)))
+    n, _ = lane_layout(region_xy, angle, spacing)
     vs = [v.min() + (v.max() - v.min()) * (i + 0.5) / n for i in range(n)]
     u0, u1 = u.min() - overrun, u.max() + overrun
     su, sv = start[0] * ca + start[1] * sa, -start[0] * sa + start[1] * ca
@@ -396,7 +409,13 @@ def plan_coverage(planner: GridPlanner, start: Point, start_yaw: float, region_f
     region_xy = np.stack([g.X[region], g.Y[region]], axis=1)
     best_plan, best_key = None, None
     for angle in (lane_angle, lane_angle + math.pi / 2):
-        for spacing in p.lane_spacings:
+        layouts = {sp: lane_layout(region_xy, angle, sp) for sp in p.lane_spacings}
+        tight_of = {sp: n > 1 and real < 2 * p.turn_radius for sp, (n, real) in layouts.items()}  # U-turn > gap
+        spacings = list(p.lane_spacings)
+        if not p.reverse_turns:              # no 3-point turns: only lane gaps the car can U-turn in
+            spacings = [sp for sp in spacings if not tight_of[sp]] or [max(spacings)]
+        for spacing in spacings:
+            n_lanes, tight = layouts[spacing][0], tight_of[spacing]
             covered = np.zeros(n_region, bool)
             cand = CoveragePlan(area_m2=plan.area_m2)
             pos, yaw = start, start_yaw
@@ -420,6 +439,8 @@ def plan_coverage(planner: GridPlanner, start: Point, start_yaw: float, region_f
             cand.length_m += fill_len
             cand.covered_fraction = float(covered.mean())
             cand.est_time_s = cand.length_m / p.speed + len(cand.viewpoints) * p.pause
+            if tight:
+                cand.est_time_s += (n_lanes - 1) * p.turn_penalty_s
             fits = cand.est_time_s <= p.search_budget_s
             key = (fits, round(cand.covered_fraction, 2) if fits else 0.0, -cand.est_time_s)
             if best_key is None or key > best_key:

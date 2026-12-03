@@ -305,3 +305,59 @@ def test_heading_pid_i_zone_stops_turn_windup_and_keeps_trim():
     old.integral = 0.1
     old.soft_reset()
     assert old.integral == 0.0
+
+
+# ---------------------------------------------------------------- turning circle / 3-point turns
+from sar_mission.avoidance import arc_pose, reverse_turn_done, reverse_turn_side, turn_center  # noqa: E402
+
+
+def test_arc_pose_geometry():
+    x, y, yaw = arc_pose(0, 0, 0, 1.5, +1, 1.5 * math.pi / 2)        # quarter circle left
+    assert (x, y) == pytest.approx((1.5, 1.5)) and yaw == pytest.approx(math.pi / 2)
+    assert turn_center(0, 0, 0, 1.5, -1) == pytest.approx((0, -1.5))
+    back = arc_pose(*arc_pose(0, 0, 0.3, 1.5, -1, -0.8), 1.5, -1, 0.8)  # reverse then forward = same pose
+    assert back == pytest.approx((0, 0, 0.3), abs=1e-9)
+
+
+def test_reverse_turn_side():
+    R = 1.5
+    assert reverse_turn_side(0, 0, 0, 0.0, 1.5, R) == 1       # 90 deg left, at the circle centre
+    assert reverse_turn_side(0, 0, 0, 0.0, -1.0, R) == -1
+    assert reverse_turn_side(0, 0, 0, 3.0, 0.5, R) == 0       # ahead: a forward turn is fine
+    assert reverse_turn_side(0, 0, 0, -5.0, 0.0, R) == 0      # far behind: a forward U-turn reaches it
+    assert reverse_turn_side(0, 0, 0, 0.0, 4.0, R) == 0       # left, but outside the circle
+
+
+def _drive_to(goal, three_point, R=1.5, wp_radius=0.8, t_max=60.0, dt=0.1):
+    """Kinematic car: full-lock circle R, 0.5 m/s forward, 0.3 m/s reverse. Returns time to reach or None."""
+    x, y, yaw, t, rev = 0.0, 0.0, 0.0, 0.0, None
+    while t < t_max:
+        if math.dist((x, y), goal) < wp_radius:
+            return t
+        if rev is None and three_point:
+            side = reverse_turn_side(x, y, yaw, *goal, R)
+            if side:
+                rev = (side, x, y)
+        if rev is not None:
+            x, y, yaw = arc_pose(x, y, yaw, R, -rev[0], -0.3 * dt)
+            if reverse_turn_done(x, y, yaw, *goal, R, rev[0]) or math.dist((x, y), rev[1:]) > 1.2:
+                rev = None
+        else:
+            b = math.atan2(math.sin(math.atan2(goal[1] - y, goal[0] - x) - yaw),
+                           math.cos(math.atan2(goal[1] - y, goal[0] - x) - yaw))
+            steer = max(-1.0, min(1.0, b / 0.3))                     # fraction of full lock
+            if abs(steer) < 1e-6:
+                x, y = x + 0.5 * dt * math.cos(yaw), y + 0.5 * dt * math.sin(yaw)
+            else:
+                x, y, yaw = arc_pose(x, y, yaw, R / abs(steer), 1 if steer > 0 else -1, 0.5 * dt)
+        t += dt
+    return None
+
+
+def test_three_point_turn_stops_orbiting_a_close_waypoint():
+    # 3 Dec on the car: waypoint 1.5 m to the side, turning radius ~1.5 m -> it looped the whole circle
+    assert _drive_to((0.0, 1.5), three_point=False) is None
+    t = _drive_to((0.0, 1.5), three_point=True)
+    assert t is not None and t < 15.0
+    assert _drive_to((-0.5, -1.2), three_point=True) is not None     # behind-right too
+    assert _drive_to((4.0, 0.5), three_point=True) == _drive_to((4.0, 0.5), three_point=False)  # no reverse

@@ -152,3 +152,25 @@ def test_exit_time_needed():
     # 20 m away at 0.2 m/s -> 210 s reserve -> must leave by t = 1170 - 210 = 960 s
     need = exit_time_needed(20.0, 0.2)
     assert 959 < 1170 - need < 961
+
+
+def test_lane_gaps_respect_the_turning_circle():
+    from sar_mission.coverage import lane_layout
+    pts = np.stack(np.meshgrid(np.arange(-5, 5.01, 0.2), np.arange(-5, 5.01, 0.2)), -1).reshape(-1, 2)
+    n, real = lane_layout(pts, 0.0, 2.5)
+    assert n == 4 and abs(real - 2.5) < 1e-9
+    n, real = lane_layout(pts, 0.0, 3.5)
+    assert n == 3 and abs(real - 10 / 3) < 1e-9
+    pl = make_map()
+    no_rev = CoverageParams(lane_spacings=(2.5, 3.5), max_viewpoints=0, turn_radius=1.5, reverse_turns=False,
+                            search_budget_s=5000)
+    plan = plan_coverage(pl, (-8.5, -8.5), 0.0, square(5.0), square(7.0), no_rev)
+    assert len(plan.viewpoints) == 6                      # 3 lanes (3.3 m apart), never the 4-lane 2.5 m pattern
+    only_tight = CoverageParams(lane_spacings=(2.5,), max_viewpoints=0, turn_radius=1.5, reverse_turns=False)
+    assert plan_coverage(pl, (-8.5, -8.5), 0.0, square(5.0), square(7.0), only_tight) is not None   # fallback
+    free = CoverageParams(lane_spacings=(2.5,), max_viewpoints=0, search_budget_s=5000)
+    costed = CoverageParams(lane_spacings=(2.5,), max_viewpoints=0, search_budget_s=5000, turn_radius=1.5,
+                            turn_penalty_s=10.0)
+    t0 = plan_coverage(pl, (-8.5, -8.5), 0.0, square(5.0), square(7.0), free).est_time_s
+    t1 = plan_coverage(pl, (-8.5, -8.5), 0.0, square(5.0), square(7.0), costed).est_time_s
+    assert abs(t1 - t0 - 30.0) < 1e-6                      # 3 lane changes x 10 s

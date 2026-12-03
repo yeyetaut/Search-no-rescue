@@ -71,6 +71,51 @@ def choose_command(goal_bearing: float, ranges: Sequence[float], angles: Sequenc
     return p.speed, steer, mode, heading
 
 
+# ---------------------------------------------------------------- turning circle (car-like steering)
+# The car can't turn on the spot: at full steering it drives a circle of `radius` (measured 3 Dec: ~1.5 m
+# at max_steer 0.2). A target inside that circle can't be reached going forward - the car orbits it.
+# Reversing with the wheels turned the OTHER way swings the nose towards the target (a 3-point turn).
+
+def turn_center(x: float, y: float, yaw: float, radius: float, side: int) -> Tuple[float, float]:
+    """Centre of the full-lock circle; side +1 = turning left, -1 = right."""
+    return x - side * radius * math.sin(yaw), y + side * radius * math.cos(yaw)
+
+
+def arc_pose(x: float, y: float, yaw: float, radius: float, side: int, s: float) -> Tuple[float, float, float]:
+    """Pose after driving arc length s (negative = reversing) at full lock towards `side`."""
+    cx, cy = turn_center(x, y, yaw, radius, side)
+    dyaw = side * s / radius
+    ang = math.atan2(y - cy, x - cx) + dyaw
+    return cx + radius * math.cos(ang), cy + radius * math.sin(ang), yaw + dyaw
+
+
+def _bearing(x, y, yaw, tx, ty) -> float:
+    b = math.atan2(ty - y, tx - x) - yaw
+    return math.atan2(math.sin(b), math.cos(b))
+
+
+def reverse_turn_side(x: float, y: float, yaw: float, tx: float, ty: float, radius: float,
+                      min_bearing: float = math.radians(60), margin: float = 0.1) -> int:
+    """+1/-1 = the target (tx, ty) is on that side, inside the full-lock circle and at least min_bearing
+    off the nose: reverse with the wheels turned to -side. 0 = a forward turn gets there."""
+    b = _bearing(x, y, yaw, tx, ty)
+    if abs(b) < min_bearing:
+        return 0
+    side = 1 if b >= 0 else -1
+    cx, cy = turn_center(x, y, yaw, radius, side)
+    return side if math.hypot(tx - cx, ty - cy) < radius - margin else 0
+
+
+def reverse_turn_done(x: float, y: float, yaw: float, tx: float, ty: float, radius: float, side: int,
+                      margin: float = 0.1, aligned: float = math.radians(30)) -> bool:
+    """Stop reversing once a forward turn reaches the target (hysteresis: radius + margin), or the nose
+    already points within `aligned` of it."""
+    if abs(_bearing(x, y, yaw, tx, ty)) < aligned:
+        return True
+    cx, cy = turn_center(x, y, yaw, radius, side)
+    return math.hypot(tx - cx, ty - cy) >= radius + margin
+
+
 class HeadingPID:
     """PID on heading error (rad, left positive) -> angular.z for car_control.
 
