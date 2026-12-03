@@ -8,3 +8,5 @@ avoids obstacles, reads the exit star colour and drives out through that exit.
 - [`PLAN.md`](PLAN.md): approach, open questions and the test sequence on the car
 
 Tests (no ROS needed): `cd sar_mission && python3 -m pytest test`
+
+- [`detection_training/`](detection_training/): offline poster annotation, YOLO training and baseline inference. Includes current detection limitations; not yet integrated into ROS.

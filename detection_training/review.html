@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Poster annotation review</title>
+<style>
+body{font:16px system-ui;margin:24px;background:#101827;color:#edf2fa}h1{font-size:26px;margin-bottom:8px}p{color:#becbe0;max-width:1000px;line-height:1.5}.bar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:12px 0}button,select{font:inherit;padding:8px;border-radius:6px;border:1px solid #71809a}button{cursor:pointer;background:#e6edf8;color:#14213b}.primary{background:#a5f3d2}canvas{display:block;width:100%;max-width:1280px;height:auto;background:#26344e;touch-action:none;cursor:crosshair}#status{min-height:24px;color:#a5f3d2}#boxes button{margin:4px}small{color:#c7d5e9}#filename{font-weight:600}
+</style>
+<h1>Review whole-poster labels</h1>
+<p>Draw a box around each identifiable printed poster, including its border. Select a class before drawing. Click an existing box to change its class or delete and redraw it. Label all posters, including distant ones; do not label real people. If a poster cannot be identified reliably, exclude the image rather than treating it as background.</p>
+<div class="bar"><button id="prev">Previous</button><select id="images" aria-label="Image"></select><button id="next">Next</button><span id="progress"></span></div>
+<div id="filename"></div>
+<div class="bar"><label>Class <select id="cls"></select></label><button id="deselect">New box</button><button id="remove">Delete selected</button><label>Split <select id="split"><option>train</option><option>val</option><option>test</option><option>exclude</option></select></label><button id="draft">Save draft</button><button class="primary" id="save">Reviewed — save &amp; next</button></div>
+<small>Initial split: sessions 1–2 train; session 3 validation; sample excluded. No independent final test yet. Empty boxes mean a negative image ONLY after explicit review. Use browser zoom for small targets.</small>
+<div id="status" role="status"></div><canvas id="canvas" width="1280" height="720"></canvas><div id="boxes"></div>
+<script>
+const $=id=>document.getElementById(id), c=$('canvas'), ctx=c.getContext('2d'), pic=new Image();
+let data,index=0,row,selected=-1,start=null,drag=null,dirty=false,ready=false,busy=false;
+const colors=['#16e6a3','#ffcb52','#ff81d6','#71b7ff'];
+function message(s){$('status').textContent=s;}
+function changed(){dirty=true;row.reviewed=false;draw();}
+function menu(){
+ $('images').replaceChildren(...data.images.map((r,i)=>new Option(`${i+1}. ${r.path} ${r.reviewed?'✓':'[draft]'}`,i)));
+ $('images').value=index;
+ $('progress').textContent=`${data.images.filter(r=>r.reviewed&&r.split!=='exclude').length}/${data.images.filter(r=>r.split!=='exclude').length} included images reviewed`;
+}
+function load(i){
+ if(busy)return;
+ if(dirty&&!confirm('Discard unsaved changes?')){$('images').value=index;return;}
+ index=Math.max(0,Math.min(data.images.length-1,i));row=structuredClone(data.images[index]);selected=-1;dirty=false;ready=false;start=drag=null;
+ $('split').value=row.split;$('filename').textContent=row.path;menu();message(row.reviewed?'Previously reviewed.':'Draft: check proposed boxes AND add missed posters.');
+ pic.onload=()=>{c.width=row.width;c.height=row.height;ready=true;draw();};pic.src=`/image?i=${index}`;
+}
+function draw(){
+ if(!ready)return;
+ ctx.drawImage(pic,0,0);ctx.font='18px system-ui';ctx.lineWidth=3;
+ row.boxes.forEach((b,i)=>{const [x,y,x2,y2]=b.xyxy;ctx.strokeStyle=colors[b.cls];ctx.lineWidth=i===selected?6:3;ctx.strokeRect(x,y,x2-x,y2-y);const text=`${i+1}: ${data.classes[b.cls]}`;ctx.fillStyle=colors[b.cls];ctx.fillRect(x,Math.max(0,y-24),ctx.measureText(text).width+8,24);ctx.fillStyle='#09111c';ctx.fillText(text,x+4,Math.max(19,y-6));});
+ if(start&&drag){ctx.strokeStyle='white';ctx.lineWidth=2;ctx.strokeRect(start[0],start[1],drag[0]-start[0],drag[1]-start[1]);}
+ $('boxes').replaceChildren(...row.boxes.map((b,i)=>{const btn=document.createElement('button');btn.textContent=`${i+1}: ${data.classes[b.cls]}`;btn.onclick=()=>{selected=i;$('cls').value=b.cls;draw();};return btn;}));
+}
+function point(e){const b=c.getBoundingClientRect();return [Math.max(0,Math.min(c.width,(e.clientX-b.left)*c.width/b.width)),Math.max(0,Math.min(c.height,(e.clientY-b.top)*c.height/b.height))];}
+c.onpointerdown=e=>{if(!ready||busy)return;start=point(e);drag=start;c.setPointerCapture(e.pointerId);};
+c.onpointermove=e=>{if(start){drag=point(e);draw();}};
+c.onpointerup=e=>{if(!start)return;const p=point(e);if(Math.abs(p[0]-start[0])>4&&Math.abs(p[1]-start[1])>4){row.boxes.push({cls:Number($('cls').value),xyxy:[Math.min(p[0],start[0]),Math.min(p[1],start[1]),Math.max(p[0],start[0]),Math.max(p[1],start[1])],source:'manual'});selected=row.boxes.length-1;dirty=true;row.reviewed=false;}else{selected=row.boxes.findLastIndex(b=>p[0]>=b.xyxy[0]&&p[0]<=b.xyxy[2]&&p[1]>=b.xyxy[1]&&p[1]<=b.xyxy[3]);if(selected>=0)$('cls').value=row.boxes[selected].cls;}start=drag=null;draw();};
+c.onpointercancel=()=>{start=drag=null;draw();};
+$('cls').onchange=()=>{if(selected>=0){row.boxes[selected].cls=Number($('cls').value);changed();}};
+$('split').onchange=()=>{row.split=$('split').value;changed();};
+$('deselect').onclick=()=>{selected=-1;draw();};
+$('remove').onclick=()=>{if(selected>=0){row.boxes.splice(selected,1);selected=-1;changed();}};
+$('prev').onclick=()=>load(index-1);$('next').onclick=()=>load(index+1);$('images').onchange=()=>load(Number($('images').value));
+async function save(reviewed){
+ if(busy||!ready)return;
+ if(reviewed&&row.split!=='exclude'&&!row.boxes.length&&!confirm('Confirm this image contains NO target posters? If targets are unidentifiable, exclude it instead.'))return;
+ busy=true;
+ try{const res=await fetch('/save',{method:'POST',headers:{'Content-Type':'application/json','X-Review-Token':'__TOKEN__'},body:JSON.stringify({index,revision:data.revision,boxes:row.boxes,split:row.split,reviewed})});const out=await res.json();if(!res.ok)throw Error(out.error);data.revision=out.revision;row.reviewed=reviewed;data.images[index]=structuredClone(row);dirty=false;menu();message('Saved locally.');busy=false;if(reviewed&&index<data.images.length-1)load(index+1);}catch(e){message(e.message);}finally{busy=false;}
+}
+$('draft').onclick=()=>save(false);$('save').onclick=()=>save(true);
+window.onbeforeunload=e=>{if(dirty){e.preventDefault();e.returnValue='';}};
+fetch('/api').then(r=>r.json()).then(d=>{data=d;$('cls').replaceChildren(...data.classes.map((s,i)=>new Option(s,i)));load(data.images.findIndex(r=>r.split!=='exclude'&&!r.reviewed));}).catch(e=>message(e.message));
+</script></html>

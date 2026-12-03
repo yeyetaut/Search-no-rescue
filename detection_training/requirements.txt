@@ -1,0 +1,4 @@
+# Direct workflow dependencies; see requirements-mac-lock.txt for the tested Mac environment.
+ultralytics==8.4.225
+PyYAML>=6,<7
+Pillow>=10.1,<14
