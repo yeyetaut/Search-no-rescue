@@ -424,3 +424,31 @@ def test_live_route_keeps_two_metres_from_the_end_walls():
     assert max(abs(y) for _, y in route) <= 3.0 + 1e-9      # end walls at +-5 m
     xs = sorted({x for x, _ in route[5:]})
     assert xs == [-1.75, 1.75]                              # lanes 3.5 m apart: U-turn without reversing
+
+
+# ---------------------------------------------------------------- glass wall helpers (WIP, not wired into the node yet)
+def test_glass_wall_inset_and_route_margin():
+    from sar_mission.arena import court_wall_ranges, keep_route_off_wall, wall_insets_for
+    ins = wall_insets_for('-y', 0.5)
+    r = court_wall_ranges(0.0, 0.0, -math.pi / 2, [0.0], 7.0, 10.0, wall_insets=ins)   # facing the -y wall
+    assert math.isclose(float(r[0]), 4.5, abs_tol=1e-5)
+    route = keep_route_off_wall([(2.0, -3.0), (-2.0, -3.0), (-2.0, 3.0)], '-y', 3.0, 7.0, 10.0)
+    assert route == [(2.0, -2.0), (-2.0, -2.0), (-2.0, 3.0)]
+
+
+def test_stall_detector_impact_and_no_start():
+    from sar_mission.avoidance import StallDetector
+    d = StallDetector()
+    assert d.update(0.0, True, 0.3) is None                 # moving
+    assert d.update(0.5, True, 0.0) is None                 # just stopped
+    assert d.update(1.2, True, 0.0) == 'impact'             # stopped 0.7 s while commanded forward
+    d.reset()
+    assert d.update(0.0, True, 0.0) is None
+    assert d.update(2.6, True, 0.0) == 'no start'
+    assert d.update(3.0, False, 0.0) is None                # pause/reverse resets
+
+
+def test_obstacle_ranges_hits_remembered_point():
+    from sar_mission.avoidance import obstacle_ranges
+    r = obstacle_ranges(0.0, 0.0, 0.0, [0.0, math.pi / 2], [(1.0, 0.0)], 0.3)
+    assert math.isclose(float(r[0]), 0.7, abs_tol=1e-5) and math.isinf(float(r[1]))

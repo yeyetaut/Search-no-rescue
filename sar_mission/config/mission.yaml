@@ -124,6 +124,23 @@ sar_mission:
                                  #   wall can give no depth at all (3 Dec), and the walls never move
     virtual_wall_inset: 0.0      # m; > 0 pulls the virtual walls in (margin for start-pose error)
     virtual_end_wall_inset: 0.0  # m; extra pull-in for the plain end walls only (not on the final exit drive)
+    # Glass wall (the test court's back wall, behind the yellow/green zones = arena y = -5): the ZED sees through
+    # glass and its reflections corrupt the visual odometry, so the car drove into it (3 Dec run 6).
+    # CHECK on the day which wall is glass: '-x' | '+x' | '-y' | '+y' | '' (none)
+    glass_wall: '-y'
+    glass_wall_inset: 0.5        # m extra virtual-wall margin on the glass (off on the final drive into a zone)
+    glass_route_margin: 3.0      # m search waypoints keep from the glass wall
+    clip_map_to_court: true      # A* only inside the court: glass reflections make 'free space' beyond the walls
+    # impact detection (needs no pose): forward commanded, was moving, then stopped for impact_time
+    # -> stop pushing, mark an obstacle hit_ahead in front, back off impact_reverse_dist
+    impact_detect: true
+    impact_moving_speed: 0.15    # m/s counts as moving
+    impact_stopped_speed: 0.05   # m/s counts as stopped
+    impact_time: 0.6             # s stopped while driving forward
+    impact_max_steer_frac: 0.7   # ignore stops at > 70 % lock (the motor stalls at full lock, 3 Dec)
+    hit_ahead: 0.35              # m camera -> marked obstacle
+    hit_radius: 0.3
+    impact_reverse_dist: 0.8
     reverse_speed: 0.3           # m/s (car_control reverse PID tuned at 0.3: real 0.30-0.35)
     reverse_startup_s: 3.0       # ESC brake -> reverse delay (1.3-2.6 s measured) before reverse counts as late
     max_reverse_turns_per_waypoint: 3

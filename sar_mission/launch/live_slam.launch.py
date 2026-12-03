@@ -105,7 +105,9 @@ def launch_setup(context):
             parameters=[os.path.join(share, 'config', 'mission.yaml'),
                         os.path.join(share, 'config', 'live_slam.yaml'),
                         run_params_file({'start_zone': get('start_zone'),
-                                         'start_yaw_deg': float(get('start_yaw_deg'))})],
+                                         'start_yaw_deg': float(get('start_yaw_deg')),
+                                         'start_x': float(get('start_x')),
+                                         'start_y': float(get('start_y'))})],
         ),
     ]
 
@@ -114,6 +116,9 @@ def generate_launch_description():
     stamp = time.strftime('%Y%m%d_%H%M%S')
     return LaunchDescription([
         DeclareLaunchArgument('start_zone', default_value='green'),
+        DeclareLaunchArgument('start_x', default_value='999.0',
+                              description="car's real start position in the arena frame (m); 999 = zone centre"),
+        DeclareLaunchArgument('start_y', default_value='999.0'),
         DeclareLaunchArgument('start_yaw_deg', default_value='999.0',
                               description='car heading in the arena frame (deg); 999 = facing the court centre'),
         DeclareLaunchArgument('mission', default_value='true', description='start the mission node (the car drives)'),

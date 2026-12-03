@@ -210,35 +210,42 @@ Walls (all modes, `mission.yaml`):
 | 5 | Reversing worked, no wall contact. The ZED position went 2.4 m *through* the plain front wall while the car manoeuvred close to it, heading off ~40 deg, then it got lost and stuck. RTAB-Map rejected its own (correct) loop closures because they disagreed with the ZED odometry |
 | 6 | Route kept 2 m from the end walls: no drift at the front wall. **Hit the glass back wall** near the end of the run, driving forwards (see Known issues) |
 
-## Known issues (open)
+## Known issues
 
-1. **Glass back wall: the car drives into it (3 Dec run 6).** Near the end of the run the car drove forwards
+Status after the 3 Dec follow-up: items marked **(code, untested)** are in the code and pass the unit tests,
+but have not run on the car yet.
+
+1. **Glass back wall: the car drove into it (3 Dec run 6).** Near the end of the run the car drove forwards
    into the glass back wall while its pose said it was ~4.5 m away (it logged "Blocked ahead" twice while
-   facing the wall). Two failures stack up:
-   - the ZED's depth sees *through* glass, so depth avoidance can't stop it, and
-   - the glass reflects the court, which most likely corrupts the ZED's visual odometry near it, so the
-     virtual walls (which depend on the pose) are in the wrong place too.
-
-   Ideas, not done yet:
-   - **Impact / stall detection** that doesn't need the pose: a jolt on the ZED accelerometer, or forward
-     speed commanded but the car not moving, triggers an immediate stop + reverse. Today `stuck_time` lets it
-     push for 5 s. (A 10 m/s^2 jolt threshold missed this hit; 6 m/s^2 fires on normal driving.)
-   - Keep the route further from the glass end (3 m instead of 2 m).
-   - Measure the effect: drive slowly straight at the glass from a known distance and compare the pose with
-     the real distance.
-   - Check whether the challenge arena has a glass wall at all (a taped area wouldn't).
-2. **Visual odometry drifts near plain walls** (run 5). Keep the camera away from plain walls; side walls with
-   scuff marks track fine. Targets and obstacles on challenge day will add texture.
-3. **Jetson CPU load.** RTAB-Map took 1.1-1.7 s per 1 s update (now lighter: half-resolution features), and
-   the mission node often logs "Depth scan stale - stopping" (16-63 times per run). On a fully mapped court one
-   A* plan takes ~0.9 s on the Jetson, long enough to stall the control loop. With no joystick receiver plugged
-   in, `joy_node` uses ~70 % of a core retrying the device (plug it in, or stop `joy_node`); also no manual
-   override then. The crash reporter `whoopsie` used a core on old reports in `/var/crash`.
-4. **`mission.launch.py` very likely ignores `start_zone` / `start_yaw_deg` on Foxy**: launch-dict (and `-p`)
-   parameters lose to the `sar_mission:` keys in `mission.yaml`. `live_slam.launch.py` works around it by writing
-   the per-run values to a node-keyed yaml loaded last; `mission.launch.py` still needs the same fix.
-5. **Start-pose anchoring** assumes the car stands at the zone centre (0.75 m from both walls). On 3 Dec it
-   stood closer to the side wall, which shifts the virtual walls by the same amount.
+   facing the wall). The ZED's depth sees *through* glass, and the glass reflects the court, which most likely
+   corrupts the visual odometry, so the virtual walls (which depend on the pose) are in the wrong place too.
+   The challenge arena has this glass panel.
+   - **(code, untested)** `glass_wall` (`mission.yaml`, default `'-y'` = behind the yellow/green zones in the
+     test court - **check which wall is glass on the day**): 0.5 m extra virtual-wall margin on it
+     (`glass_wall_inset`), and search waypoints keep 3 m from it (`glass_route_margin`).
+   - **(code, untested)** Impact detection that needs no pose: forward commanded, the car was moving and then
+     stopped for 0.6 s (`impact_*`) -> stop pushing, mark an obstacle 0.35 m ahead (avoided by the scan and A*
+     from then on) and back off 0.8 m. Stops at > 70 % steering lock are ignored (the motor stalls at full lock).
+   - **(code, untested)** A* only inside the court (`clip_map_to_court`): reflections make "free space" beyond
+     the walls.
+   - Still to do: drive slowly straight at the glass from a known distance and compare the pose with the real
+     distance; tune `impact_time` / `impact_stopped_speed` on the car (does the ZED report "stopped" while the
+     car pushes against glass?).
+2. **Visual odometry drifts near plain walls** (run 5). The live route keeps 2 m from the end walls; side walls
+   with scuff marks track fine. Targets and obstacles on challenge day will add texture.
+3. **Jetson CPU load.** RTAB-Map took 1.1-1.7 s per 1 s update (now lighter: half-resolution features), and the
+   mission node often logged "Depth scan stale - stopping" (16-63 times per run).
+   - **(code, untested)** A* now runs in a background thread, and on a court-clipped grid, so a long plan no
+     longer stalls the control loop (it took ~0.9 s on a 16 x 13 m live map).
+   - With no joystick receiver plugged in, `joy_node` uses ~70 % of a core retrying the device (plug it in, or
+     stop `joy_node`); there is no manual override then. The crash reporter `whoopsie` used a core on old reports
+     in `/var/crash`.
+4. **Fixed (code, untested):** `mission.launch.py` ignored `start_zone` / `start_yaw_deg` on Foxy (launch-dict
+   and `-p` parameters lose to the `sar_mission:` keys in `mission.yaml`). Both launch files now write the
+   per-run values to a node-keyed yaml loaded last.
+5. **Start position (code, untested):** the arena frame assumed the car stands at the zone centre (0.75 m from
+   both walls); on 3 Dec it stood closer to the side wall, shifting the virtual walls by the same amount. Pass
+   the measured spot: `start_x:=2.9 start_y:=-4.3` (arena frame, metres) on either launch file.
 6. **Floor calibration fails in the corner** (no depth on the shiny floor near the car), so it falls back to a
    level camera; low obstacles (< ~20 cm) may be missed if the camera is pitched down.
 

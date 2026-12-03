@@ -45,9 +45,10 @@ from std_msgs.msg import Float32MultiArray, String
 from tf2_ros import Buffer, TransformListener
 from visualization_msgs.msg import Marker, MarkerArray
 
-from sar_mission.arena import (ArenaFrame, court_wall_ranges, default_ring, exit_route, in_court, in_target_area, search_route,
-                               to_local, wrap_angle, zone_centers)
-from sar_mission.avoidance import (blocked_turn_side, AvoidParams, HeadingPID, SteeringFilter, arc_pose, choose_command,
+from sar_mission.arena import (ArenaFrame, court_wall_ranges, default_ring, exit_route, in_court, in_target_area,
+                               keep_route_off_wall, search_route, to_local, wall_insets_for, wrap_angle, zone_centers)
+from sar_mission.avoidance import (blocked_turn_side, obstacle_ranges, StallDetector, AvoidParams, HeadingPID,
+                                   SteeringFilter, arc_pose, choose_command,
                                    reverse_turn_done, reverse_turn_side)
 from sar_mission.coverage import (CoverageGrid, CoverageParams, distance_field, exit_time_needed,
                                   field_distance, plan_coverage)
@@ -104,9 +105,18 @@ class MissionNode(Node):
         self.start_zone = P('start_zone', 'green')
         start_yaw_deg = float(P('start_yaw_deg', 999.0))  # 999 = facing the arena centre
         self.start_yaw = None if start_yaw_deg > 360 else math.radians(start_yaw_deg)
+        # where the car really stands at the start (arena frame); 999 = the start zone's centre. On 3 Dec the car
+        # stood closer to the side wall than the zone centre, which shifts the virtual walls by the same amount
+        start_x, start_y = float(P('start_x', 999.0)), float(P('start_y', 999.0))
+        self.start_xy = self.zones[self.start_zone] if max(start_x, start_y) > 900 else (start_x, start_y)
+        # the glass wall: depth sees through it and its reflections corrupt the visual odometry (3 Dec run 6),
+        # so it gets a bigger virtual-wall margin and the search route stays away from it. '' = no glass wall.
+        self.glass_wall = str(P('glass_wall', ''))
+        self.glass_insets = wall_insets_for(self.glass_wall, float(P('glass_wall_inset', 0.5)))  # bad name: fails here
+        self.glass_route_margin = float(P('glass_route_margin', 3.0))
         # Provisional frame (odom origin = start). Re-anchored on the car's real pose before the run starts,
         # so a pre-built map recorded from any spot still lines up with the zones.
-        self.arena = ArenaFrame.from_start_zone(self.zones[self.start_zone], self.start_yaw)
+        self.arena = ArenaFrame.from_start_zone(self.start_xy, self.start_yaw)
         self.arena_anchored = False
         self.anchor_pose = None
         self.anchor_to_start_pose = P('anchor_arena_to_start_pose', True)
@@ -115,8 +125,8 @@ class MissionNode(Node):
         if len(custom) >= 2:
             self.route = [(custom[i], custom[i + 1]) for i in range(0, len(custom) - 1, 2)]
         else:
-            self.route = search_route(self.zones[self.start_zone], self.ring, P('lanes', [-1.75, 0.0, 1.75]),
-                                      P('lane_half_length', 3.0))
+            self.route = self.off_glass(search_route(self.start_xy, self.ring, P('lanes', [-1.75, 0.0, 1.75]),
+                                                     P('lane_half_length', 3.0)))
         # --- coverage search on the pre-built map (route_mode 'lanes' = the fixed route above)
         self.route_mode = P('route_mode', 'coverage') if len(custom) < 2 else 'custom'   # a custom route wins
         if self.live_map and self.route_mode == 'coverage':
@@ -224,6 +234,19 @@ class MissionNode(Node):
         self.virtual_wall_inset = P('virtual_wall_inset', 0.0)          # m; > 0 pulls the walls in
         # the plain end walls: visual tracking drifts with the camera close to them (3 Dec, run 5)
         self.virtual_end_wall_inset = P('virtual_end_wall_inset', 0.0)
+        # impacts the camera can't see (glass): forward commanded, the car was moving and stops -> stop pushing,
+        # back off and remember an obstacle just ahead. Doesn't need the pose to be right.
+        self.impact_detect = P('impact_detect', True)
+        self.stall = StallDetector(moving_speed=P('impact_moving_speed', 0.15),
+                                   stopped_speed=P('impact_stopped_speed', 0.05),
+                                   impact_time=P('impact_time', 0.6))
+        # the motor stalls at full lock (3 Dec): only count it as a hit when steering less than this share of lock
+        self.impact_max_steer_frac = P('impact_max_steer_frac', 0.7)
+        self.hit_ahead = P('hit_ahead', 0.35)                 # m from the camera to the marked obstacle
+        self.hit_radius = P('hit_radius', 0.3)                # m, size of the marked obstacle
+        self.impact_reverse_dist = P('impact_reverse_dist', 0.8)
+        # A* only inside the court: reflections in the glass make 'free space' beyond the walls (3 Dec)
+        self.clip_map_to_court = P('clip_map_to_court', True)
         self.reverse_startup = P('reverse_startup_s', 3.0)    # ESC brake -> reverse takes 1.3-2.6 s (3 Dec)
         self.max_reverse_turns = P('max_reverse_turns_per_waypoint', 3)
         self.car_rear_offset = P('car_rear_offset', 0.45)     # camera -> rear bumper (m) - MEASURE
@@ -249,6 +272,8 @@ class MissionNode(Node):
         self.reverse_turns_used = 0   # 3-point turns at the current waypoint
         self.blocked_since = None     # time the avoidance first reported 'blocked'
         self.blocked_reverses = 0     # blocked -> reverse manoeuvres at the current waypoint
+        self.hit_points = []          # (x, y) map frame: where the car ran into something it couldn't see
+        self.plan_busy = False        # an A* plan is running in the background
         self.mode = ''
         self.report_path = None
         self.planner = None           # GridPlanner built from the map
@@ -349,9 +374,9 @@ class MissionNode(Node):
         if i.width == 0 or i.height == 0:
             return                       # a live map can be empty for the first second
         self.last_map = msg
-        self.planner = GridPlanner(msg.data, i.width, i.height, i.resolution,
-                                   (i.origin.position.x, i.origin.position.y),
-                                   self.inflation_radius, self.plan_resolution, unknown_cost=self.unknown_cost)
+        self.planner = self.prepare_planner(GridPlanner(
+            msg.data, i.width, i.height, i.resolution, (i.origin.position.x, i.origin.position.y),
+            self.inflation_radius, self.plan_resolution, unknown_cost=self.unknown_cost))
         self.path_wp = -1  # force replan on the new map
         now = time.monotonic()
         if self.cov_grid is None or (self.live_map and now - self.last_zone_refresh >= self.zone_refresh_period):
@@ -366,15 +391,35 @@ class MissionNode(Node):
     def anchor_arena(self):
         """Fix the arena frame on the car's current pose: it stands in the start zone facing start_yaw."""
         if self.anchor_to_start_pose:
-            self.arena = ArenaFrame.from_start_zone(self.zones[self.start_zone], self.start_yaw, tuple(self.pose))
+            self.arena = ArenaFrame.from_start_zone(self.start_xy, self.start_yaw, tuple(self.pose))
         self.anchor_pose = tuple(self.pose)
         self.arena_anchored = True
         self.get_logger().info(
-            f'Arena frame anchored: {self.start_zone} zone {self.zones[self.start_zone]} = {self.odom_frame} pose '
+            f'Arena frame anchored: {self.start_zone} zone, car at {self.start_xy} = {self.odom_frame} pose '
             f'({self.pose[0]:.2f}, {self.pose[1]:.2f}, {math.degrees(self.pose[2]):.0f} deg), arena heading '
-            f'{math.degrees(self.arena.syaw):.0f} deg')
+            f'{math.degrees(self.arena.syaw):.0f} deg'
+            + (f', glass wall {self.glass_wall}' if self.glass_wall else ''))
         if self.planner is not None:
+            self.prepare_planner(self.planner)     # a pre-built map may have arrived before the anchor
             self.build_zone_distances()
+
+    def off_glass(self, route):
+        """Search waypoints kept glass_route_margin from the glass wall (exit routes are not changed)."""
+        return keep_route_off_wall(route, self.glass_wall, self.glass_route_margin, self.court_w, self.court_l)
+
+    def prepare_planner(self, pl: GridPlanner) -> GridPlanner:
+        """Block cells outside the court (once the arena frame is known) and around remembered hit points."""
+        if self.clip_map_to_court and self.arena_anchored:
+            xs = pl.origin[0] + (np.arange(pl.w) + 0.5) * pl.res
+            ys = pl.origin[1] + (np.arange(pl.h) + 0.5) * pl.res
+            X, Y = np.meshgrid(xs, ys)                   # row = y, col = x, like the planner grid
+            ax, ay, _ = self.arena.odom_to_arena(X, Y)
+            pl.blocked |= ~in_court(ax, ay, self.court_w, self.court_l)
+        k = max(1, int(math.ceil((self.hit_radius + self.inflation_radius) / pl.res)))
+        for hx, hy in self.hit_points:
+            r, c = pl.to_cell((hx, hy))
+            pl.blocked[max(0, r - k):max(0, r + k + 1), max(0, c - k):max(0, c + k + 1)] = True
+        return pl
 
     def build_zone_distances(self):
         """Driving-distance field from every zone, so the exit time budget is a lookup."""
@@ -417,7 +462,7 @@ class MissionNode(Node):
             self.get_logger().warn('coverage planner found no route: keeping the lane route')
             return
         route = [self.arena.odom_to_arena(*w)[:2] for w in plan.waypoints()]
-        route = [(round(float(x), 2), round(float(y), 2)) for x, y in route]
+        route = self.off_glass([(round(float(x), 2), round(float(y), 2)) for x, y in route])
         self.route = route if self.state == 'WAIT' else self.route[:self.wp_index] + route
         self.coverage_pts = plan.waypoints()
         self.path, self.path_wp = None, -1
@@ -437,12 +482,31 @@ class MissionNode(Node):
             return
         if self.wp_index >= len(self.route):
             return
-        goal = self.arena.arena_to_odom(*self.route[self.wp_index])
-        path = self.planner.plan(self.pose[:2], goal)
-        if path is None:
-            self.get_logger().warn(f'No path to waypoint {self.wp_index} - driving reactively',
-                                   throttle_duration_sec=5.0)
-        self.path, self.path_wp = path, self.wp_index
+        if self.plan_busy:
+            return                       # the previous plan is still running; the timer tries again
+        # A* takes up to ~0.9 s on a big map on the Jetson: run it in the background so the 10 Hz control
+        # loop (and the depth scan) keep going. Snapshot what it needs; drop the result if the waypoint changed.
+        pl, start, wp = self.planner, tuple(self.pose[:2]), self.wp_index
+        goal = self.arena.arena_to_odom(*self.route[wp])
+        self.plan_busy = True
+
+        def work():
+            try:
+                path = pl.plan(start, goal)
+            except Exception as e:  # noqa: BLE001 - a failed plan just means driving reactively
+                self.get_logger().error(f'A* failed: {e}', throttle_duration_sec=5.0)
+                path = None
+            finally:
+                self.plan_busy = False
+            if wp != self.wp_index:
+                return
+            if path is None:
+                self.get_logger().warn(f'No path to waypoint {wp} - driving reactively', throttle_duration_sec=5.0)
+            self.path_wp = -1            # never pair a new path with an old waypoint index
+            self.path = path
+            self.path_wp = wp
+
+        threading.Thread(target=work, daemon=True).start()
 
     def on_info(self, msg: CameraInfo):
         self.K = (msg.k[0], msg.k[4], msg.k[2], msg.k[5])
@@ -712,7 +776,7 @@ class MissionNode(Node):
             if not force and self.elapsed() < self.exit_decision_time:
                 if self.state != 'EXIT_PENDING':
                     self.get_logger().warn(f'{why}, but no exit sign seen yet: repeating the corridor loop')
-                    ring = search_route(self.arena_pose()[:2], self.ring)[:5]
+                    ring = self.off_glass(search_route(self.arena_pose()[:2], self.ring)[:5])
                     self.route = self.route[:self.wp_index] + ring
                     self.state = 'EXIT_PENDING'
                 if self.wp_index >= len(self.route):
@@ -810,6 +874,8 @@ class MissionNode(Node):
             self.blocked_since = None
             steer = self.steer_filter(self.heading_pid(heading, now), now)
             self.publish_steer_debug(heading, steer)
+        if self.handle_impact(now, v, steer, bearing, ranges, angles):
+            return                        # ran into something unseen: stopped / backing off
         if self.check_stuck(now, v, steer):
             return                        # started reversing or skipped the waypoint
         self.send(v, steer)
@@ -817,6 +883,10 @@ class MissionNode(Node):
     def scan_with_walls(self):
         """Depth scan, with the court walls added as obstacles (virtual_walls)."""
         ranges, angles = self.scan[0], self.scan[1]
+        if self.hit_points:
+            x, y, yaw = self.pose
+            ranges = np.minimum(np.nan_to_num(ranges, nan=np.inf),
+                                obstacle_ranges(x, y, yaw, angles, self.hit_points, self.hit_radius))
         if not self.virtual_walls:
             return ranges, angles
         ax, ay, ayaw = self.arena_pose()
@@ -828,8 +898,35 @@ class MissionNode(Node):
         final_exit = self.state == 'EXIT' and self.wp_index == len(self.route) - 1
         end_inset = 0.0 if final_exit else self.virtual_end_wall_inset   # the exit zone is near an end wall
         walls = court_wall_ranges(ax, ay, ayaw, angles, self.court_w, self.court_l, self.virtual_wall_inset,
-                                  end_inset=end_inset)
+                                  end_inset=end_inset,
+                                  wall_insets=(0.0, 0.0, 0.0, 0.0) if final_exit else self.glass_insets)
         return np.minimum(np.nan_to_num(ranges, nan=np.inf), walls), angles
+
+    def handle_impact(self, now: float, v: float, steer: float, bearing: float, ranges, angles) -> bool:
+        """Forward commanded, the car was moving and stopped: it hit something the camera can't see (glass).
+        Mark an obstacle just ahead (scan + planner avoid it from now on) and back off. True if handled."""
+        if not self.impact_detect:
+            return False
+        forward = v > 0.0 and abs(steer) < self.impact_max_steer_frac * self.avoid.max_steer
+        if self.stall.update(now, forward, self.speed_est) != 'impact':
+            return False                  # 'no start' is left to check_stuck (ESC start-up, full-lock stalls)
+        self.stall.reset()
+        x, y, yaw = self.pose
+        hit = (x + self.hit_ahead * math.cos(yaw), y + self.hit_ahead * math.sin(yaw))
+        self.hit_points = (self.hit_points + [hit])[-20:]
+        if self.planner is not None:
+            self.prepare_planner(self.planner)
+        self.path, self.path_wp = None, -1
+        self.progress_ref = None
+        ax, ay, _ = self.arena.odom_to_arena(*hit)
+        self.get_logger().warn(f'IMPACT: driving forward but stopped - unseen obstacle (glass?) marked at map '
+                               f'({hit[0]:.2f}, {hit[1]:.2f}) = arena ({ax:.2f}, {ay:.2f})')
+        if self.allow_reverse:
+            side = blocked_turn_side(bearing, ranges, angles)
+            if self.start_reverse(now, wheel=-side, side=0, dist=self.impact_reverse_dist, why='Impact: backing off'):
+                return True
+        self.send(0.0, 0.0)               # can't reverse: at least stop pushing
+        return True
 
     def reverse_when_blocked(self, now: float, bearing: float, ranges, angles) -> bool:
         """Blocked for blocked_reverse_after s: back out at full lock so the nose swings towards the goal
