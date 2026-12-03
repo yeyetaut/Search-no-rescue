@@ -45,7 +45,8 @@ from visualization_msgs.msg import Marker, MarkerArray
 
 from sar_mission.arena import (ArenaFrame, default_ring, exit_route, in_court, in_target_area, search_route,
                                to_local, wrap_angle, zone_centers)
-from sar_mission.avoidance import AvoidParams, HeadingPID, SteeringFilter, choose_command
+from sar_mission.avoidance import (AvoidParams, HeadingPID, SteeringFilter, arc_pose, choose_command,
+                                   reverse_turn_done, reverse_turn_side)
 from sar_mission.coverage import (CoverageGrid, CoverageParams, distance_field, exit_time_needed,
                                   field_distance, plan_coverage)
 from sar_mission.depth_scan import FloorCalibrator, FloorPlane, blind_fraction, depth_to_scan
@@ -113,6 +114,9 @@ class MissionNode(Node):
                                lane_spacings=tuple(P('lane_spacings', [1.5, 2.0, 2.5])),
                                target_fraction=P('coverage_target', 0.95),
                                lane_overrun=P('lane_overrun', 0.0),
+                               turn_radius=P('turn_radius', 1.5),
+                               reverse_turns=P('allow_reverse', False) and P('three_point_turns', True),
+                               turn_penalty_s=P('lane_turn_penalty', 10.0),
                                search_budget_s=P('search_budget', 240.0))
         self.map_wait_timeout = P('map_wait_timeout', 20.0)
         self.wp_radius = P('waypoint_radius', 0.8)
@@ -188,6 +192,17 @@ class MissionNode(Node):
         self.add_on_set_parameters_callback(self.on_set_params)
         self.stuck_time = P('stuck_time', 5.0)
         self.allow_reverse = P('allow_reverse', False)
+        # --- turning circle / 3-point turns (car-like steering can't reach a target inside its circle)
+        self.turn_radius = P('turn_radius', 1.5)              # m at max_steer - MEASURE (3 Dec: ~1.5 at 0.2)
+        self.reverse_speed = P('reverse_speed', 0.3)          # m/s (car_control reverse PID tuned at 0.3)
+        self.three_point_turns = P('three_point_turns', True)  # needs allow_reverse
+        self.three_point_min_bearing = math.radians(P('three_point_min_bearing_deg', 60.0))
+        self.max_reverse_dist = P('max_reverse_dist', 1.2)    # m per reverse
+        self.stuck_reverse_dist = P('stuck_reverse_dist', 0.5)
+        self.reverse_startup = P('reverse_startup_s', 3.0)    # ESC brake -> reverse takes 1.3-2.6 s (3 Dec)
+        self.max_reverse_turns = P('max_reverse_turns_per_waypoint', 3)
+        self.car_rear_offset = P('car_rear_offset', 0.45)     # camera -> rear bumper (m) - MEASURE
+        self.rear_clearance = P('rear_clearance', 0.25)       # no map obstacle / wall this close to the bumper
         self.report_dir = os.path.expanduser(P('report_dir', '~/sar_reports'))
         self.answer_path = os.path.expanduser(P('answer_file', '~/sar_reports/answers.csv'))
 
@@ -205,7 +220,8 @@ class MissionNode(Node):
         self.depth = None             # latest depth image (metres) for locating posters
         self.latest_rgb = None        # latest RGB message, processed by the perception thread
         self.progress_ref = None      # (time, x, y) for stuck detection
-        self.reverse_until = 0.0
+        self.reversing = None         # active reverse manoeuvre (dict), see start_reverse()
+        self.reverse_turns_used = 0   # 3-point turns at the current waypoint
         self.mode = ''
         self.report_path = None
         self.planner = None           # GridPlanner built from the map
@@ -699,9 +715,8 @@ class MissionNode(Node):
             self.get_logger().warn(f'Waypoint {self.wp_index} ({gx}, {gy}) timed out - skipping')
             return self.next_waypoint()
 
-        if now < self.reverse_until:
-            self.heading_pid.soft_reset()
-            return self.send(-self.avoid.speed, self.reverse_steer)
+        if self.reversing is not None:
+            return self.continue_reverse(now, path, goal)
 
         # Stop-and-look: the camera blurs while moving, so pause regularly for sharp frames
         if now < self.pause_until:
@@ -712,6 +727,13 @@ class MissionNode(Node):
             return self.start_pause(now)
 
         tx, ty = lookahead_point(path, (x, y), self.lookahead) if path else goal
+        # 3-point turn: the target is inside the full-lock circle -> reverse with opposite lock first
+        if self.allow_reverse and self.three_point_turns and self.reverse_turns_used < self.max_reverse_turns:
+            side = reverse_turn_side(x, y, yaw, tx, ty, self.turn_radius, self.three_point_min_bearing)
+            if side and self.start_reverse(now, wheel=-side, side=side, dist=self.max_reverse_dist,
+                                           why=f'waypoint {self.wp_index} inside the turning circle'):
+                self.reverse_turns_used += 1
+                return
         bearing = wrap_angle(math.atan2(ty - y, tx - x) - yaw)
         v, _, mode, heading = choose_command(bearing, self.scan[0], self.scan[1], self.avoid)
         if mode != self.mode:
@@ -724,7 +746,8 @@ class MissionNode(Node):
         else:
             steer = self.steer_filter(self.heading_pid(heading, now), now)
             self.publish_steer_debug(heading, steer)
-        self.check_stuck(now, v, steer)
+        if self.check_stuck(now, v, steer):
+            return                        # started reversing or skipped the waypoint
         self.send(v, steer)
 
     def publish_steer_debug(self, error, out):
@@ -739,29 +762,97 @@ class MissionNode(Node):
         self.last_pause = self.pause_until
         self.send(0.0, 0.0)
 
+    # ------------------------------------------------------------------ reversing (no rear camera)
+    def rear_point_clear(self, px: float, py: float) -> bool:
+        """Bumper position (odom/map) away from the court walls and from obstacles on the pre-built map."""
+        ax, ay, _ = self.arena.odom_to_arena(px, py)
+        if not in_court(ax, ay, self.court_w, self.court_l, self.rear_clearance):
+            return False
+        pl = self.planner
+        if pl is None:
+            return True
+        r, c = pl.to_cell((px, py))
+        k = max(1, int(math.ceil(self.rear_clearance / pl.res)))
+        win = pl.occupied[max(0, r - k):max(0, r + k + 1), max(0, c - k):max(0, c + k + 1)]
+        return not win.any()
+
+    def reverse_room(self, wheel: int, dist: float) -> float:
+        """How far (m, up to dist) the car can reverse at full lock `wheel` with the bumper staying clear."""
+        x, y, yaw = self.pose
+        room, s = 0.0, 0.0
+        while s < dist - 1e-6:
+            s = min(dist, s + 0.1)
+            px, py, pyaw = arc_pose(x, y, yaw, self.turn_radius, wheel, -s)
+            if not self.rear_point_clear(px - self.car_rear_offset * math.cos(pyaw),
+                                         py - self.car_rear_offset * math.sin(pyaw)):
+                break
+            room = s
+        return room
+
+    def start_reverse(self, now: float, wheel: int, side: int, dist: float, why: str) -> bool:
+        """Reverse at full lock `wheel` (+1 left) for up to dist m; side != 0 = 3-point turn towards that
+        side (ends early once a forward turn reaches the target). False if there's no room behind."""
+        room = self.reverse_room(wheel, dist)
+        if room < 0.3:
+            self.get_logger().warn(f'{why}, but no room to reverse ({room:.1f} m clear behind)',
+                                   throttle_duration_sec=3.0)
+            return False
+        self.reversing = dict(t0=now, start=tuple(self.pose[:2]), wheel=wheel, side=side, dist=room,
+                              deadline=now + self.reverse_startup + 1.5 * room / max(0.1, self.reverse_speed))
+        self.get_logger().info(f'{why}: reversing up to {room:.1f} m, wheels {"left" if wheel > 0 else "right"}')
+        self.steer_filter.reset()
+        self.heading_pid.soft_reset()
+        self.send(-self.reverse_speed, wheel * self.avoid.max_steer)
+        return True
+
+    def continue_reverse(self, now: float, path, goal):
+        r = self.reversing
+        x, y, yaw = self.pose
+        moved = math.dist((x, y), r['start'])
+        why = None
+        if moved >= r['dist']:
+            why = f'reversed {moved:.1f} m'
+        elif now > r['deadline']:
+            why = f'reverse timed out after {moved:.1f} m'
+        elif r['side']:
+            tx, ty = lookahead_point(path, (x, y), self.lookahead) if path else goal
+            if reverse_turn_done(x, y, yaw, tx, ty, self.turn_radius, r['side']):
+                why = f'lined up after {moved:.1f} m'
+        if why is None and moved > 0.05 and self.reverse_room(r['wheel'], 0.2) < 0.2:
+            why = f'rear blocked after {moved:.1f} m'
+        if why is None:
+            return self.send(-self.reverse_speed, r['wheel'] * self.avoid.max_steer)
+        self.get_logger().info(f'Reverse done: {why}')
+        self.reversing = None
+        self.wp_start += now - r['t0']    # manoeuvring doesn't count towards the waypoint timeout
+        self.progress_ref = None
+        self.steer_filter.reset()
+        self.heading_pid.soft_reset()
+        self.send(0.0, 0.0)
+
     def next_waypoint(self):
         if self.look_pause > 0:
             self.start_pause(time.monotonic())
+        self.reverse_turns_used = 0
         self.wp_index += 1
         self.wp_start = time.monotonic()
         self.progress_ref = None
         self.path, self.path_wp = None, -1
         self.replan()
 
-    def check_stuck(self, now, v, steer):
+    def check_stuck(self, now, v, steer) -> bool:
         x, y, _ = self.pose
         if self.progress_ref is None or math.hypot(x - self.progress_ref[1], y - self.progress_ref[2]) > 0.15:
             self.progress_ref = (now, x, y)
-            return
+            return False
         if now - self.progress_ref[0] > self.stuck_time:
             self.progress_ref = (now, x, y)
-            if self.allow_reverse:
-                self.get_logger().warn('Stuck - reversing')
-                self.reverse_until = now + 1.5
-                self.reverse_steer = -steer if steer else self.avoid.max_steer
-            else:
+            wheel = -1 if steer > 0 else 1          # back out with the wheels turned the other way
+            if not (self.allow_reverse and self.start_reverse(now, wheel, 0, self.stuck_reverse_dist, 'Stuck')):
                 self.get_logger().warn('Stuck (no progress) - skipping waypoint')
                 self.next_waypoint()
+            return True
+        return False
 
     def send(self, v: float, steer: float):
         cmd = Twist()

@@ -28,7 +28,9 @@ sar_mission:
     drive_wall_margin: 0.4       # gap-filling moves stay this far from the walls (m)
     view_range: 1.5              # posters recognised up to here (m) - set from the range test
     camera_fov_deg: 90.0         # usable horizontal field of view (ZED2 ~110)
-    lane_spacings: [1.5, 2.0, 2.5]   # lane patterns tried; the best that fits search_budget is used
+    lane_spacings: [1.5, 2.0, 2.5, 3.5]   # lane patterns tried; the best that fits search_budget is used.
+                                 #   Gaps < 2 x turn_radius need a 3-point turn per lane change (costed below)
+    lane_turn_penalty: 10.0      # s added per lane change that needs a 3-point turn
     lane_overrun: 0.0            # lanes end this far past the search area (walled court: 0)
     coverage_target: 0.95        # fraction of the search area the plan must let the camera see
     search_budget: 240.0         # s the planned search route may take at nominal_speed (aim: exit by 5 min)
@@ -85,7 +87,10 @@ sar_mission:
     clear_dist: 1.2
     stop_dist: 0.45
     speed: 0.5                   # 0.1-0.6 = car's slow throttle
-    max_steer: 0.2               # car_control accepts |angular.z| < 0.2
+    max_steer: 0.3               # full lock sent to car_control: 0.2 = +-30 servo units (same as the joystick),
+                                 #   0.25 = +-34, 0.3 = +-37 (car_control allows up to +-60). 3 Dec: raised from
+                                 #   0.2 (turn radius ~1.5 m) - CHECK ON THE STAND: wheels must not hit the stop /
+                                 #   servo must not buzz; if they do, go back to 0.25 or 0.2
     steer_gain: 0.5              # old P-only gain; heading_kp below replaces it
     # heading PID: angular.z = kp*err + ki*integral(err) + kd*d(err)/dt, err = heading error (rad)
     # tune live: ros2 param set /sar_mission heading_kp 0.6   (plot /sar/steer_debug: err, P, I, D, out)
@@ -99,7 +104,18 @@ sar_mission:
     steer_deadband: 0.0         # was 0.04 (= ~7 servo units): swallowed the whole trim correction
     steer_hold_time: 0.5         # s before steering may flip direction again
     stuck_time: 5.0
-    allow_reverse: false         # set true only if car_control handles negative linear.x
+    allow_reverse: true          # needs the car's patched car_control (reverse PID, 3 Dec) - false on any other
+    # ---------------- turning circle / 3-point turns (the car can't turn on the spot)
+    turn_radius: 1.5             # m at full lock - MEASURED 1.4-1.7 at max_steer 0.2; re-measure at 0.3
+    three_point_turns: true      # target inside the turning circle -> reverse with opposite lock, then go
+    three_point_min_bearing_deg: 60.0  # ... only when the target is at least this far off the nose
+    max_reverse_dist: 1.2        # m per reverse
+    stuck_reverse_dist: 0.5      # m to back out when stuck
+    reverse_speed: 0.3           # m/s (car_control reverse PID tuned at 0.3: real 0.30-0.35)
+    reverse_startup_s: 3.0       # ESC brake -> reverse delay (1.3-2.6 s measured) before reverse counts as late
+    max_reverse_turns_per_waypoint: 3
+    car_rear_offset: 0.45        # m from the camera back to the rear bumper - MEASURE
+    rear_clearance: 0.25         # no wall / map obstacle this close to the bumper while reversing (no rear camera)
 
     # ---------------- coping with a blurry / noisy camera
     depth_min_range: 0.3         # ignore depth closer than this (ZED2 min depth; closer = noise / own bumper)
