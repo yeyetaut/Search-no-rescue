@@ -38,19 +38,22 @@ from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from rclpy.time import Time
 from sensor_msgs.msg import CameraInfo, Image
-from std_msgs.msg import String
+from rcl_interfaces.msg import SetParametersResult
+from std_msgs.msg import Float32MultiArray, String
 from tf2_ros import Buffer, TransformListener
 from visualization_msgs.msg import Marker, MarkerArray
 
-from sar_mission.arena import ArenaFrame, exit_route, search_route, wrap_angle
-from sar_mission.avoidance import AvoidParams, SteeringFilter, choose_command
+from sar_mission.arena import (ArenaFrame, default_ring, exit_route, in_court, in_target_area, search_route,
+                               to_local, wrap_angle, zone_centers)
+from sar_mission.avoidance import AvoidParams, HeadingPID, SteeringFilter, choose_command
 from sar_mission.coverage import (CoverageGrid, CoverageParams, distance_field, exit_time_needed,
                                   field_distance, plan_coverage)
-from sar_mission.depth_scan import depth_to_scan
+from sar_mission.depth_scan import FloorCalibrator, FloorPlane, blind_fraction, depth_to_scan
 from sar_mission.exit_star import ExitLatch, detect_star_on_poster, detect_stars
 from sar_mission.planner import GridPlanner, lookahead_point
-from sar_mission.target_matcher import TargetMatcher, depth_at, pixel_to_camera
-from sar_mission.targets import FINAL_CLASSES, TargetRegistry
+from sar_mission.detectors import make_detector
+from sar_mission.target_matcher import depth_at, pixel_to_camera
+from sar_mission.targets import TargetRegistry
 
 ZONES = ('red', 'blue', 'green', 'yellow')
 CLASS_COLORS = {'SAFE': (0.1, 0.8, 0.1), 'INJURED': (1.0, 0.5, 0.0), 'HOSTAGE': (1.0, 0.9, 0.0),
@@ -80,49 +83,82 @@ class MissionNode(Node):
         self.pose_source = P('pose_source', 'odom')
         self.odom_frame = P('odom_frame', 'odom')
         self.base_frame = P('base_frame', 'zed_camera_link')
-        # --- arena
-        self.zones = {z: tuple(P(f'zone_{z}', list(c))) for z, c in
-                      {'red': (-8.5, 8.5), 'blue': (8.5, 8.5), 'green': (-8.5, -8.5), 'yellow': (8.5, -8.5)}.items()}
+        # --- arena (v2: ~7 x 10 m court, 1.5 m corner zones; arena frame = court centre, x across, y along)
+        self.court_w, self.court_l = (float(v) for v in P('court_size', [7.0, 10.0]))
+        self.zone_size = float(P('zone_size', 1.5))
+        default_zones = zone_centers(self.court_w, self.court_l, self.zone_size)
+        self.zones = {z: tuple(float(v) for v in P(f'zone_{z}', list(c))) for z, c in default_zones.items()}
         self.start_zone = P('start_zone', 'green')
-        start_yaw_deg = P('start_yaw_deg', 999.0)  # 999 = facing the arena centre
-        self.arena = ArenaFrame.from_start_zone(
-            self.zones[self.start_zone], None if start_yaw_deg > 360 else math.radians(start_yaw_deg))
-        self.ring = P('ring', 6.5)
+        start_yaw_deg = float(P('start_yaw_deg', 999.0))  # 999 = facing the arena centre
+        self.start_yaw = None if start_yaw_deg > 360 else math.radians(start_yaw_deg)
+        # Provisional frame (odom origin = start). Re-anchored on the car's real pose before the run starts,
+        # so a pre-built map recorded from any spot still lines up with the zones.
+        self.arena = ArenaFrame.from_start_zone(self.zones[self.start_zone], self.start_yaw)
+        self.arena_anchored = False
+        self.anchor_pose = None
+        self.anchor_to_start_pose = P('anchor_arena_to_start_pose', True)
+        self.ring = tuple(P('ring', list(default_ring(self.court_w, self.court_l, self.zone_size))))
         custom = P('custom_route', [0.0])  # flat [x1, y1, x2, y2, ...] in arena frame; [0.0] = use default
         if len(custom) >= 2:
             self.route = [(custom[i], custom[i + 1]) for i in range(0, len(custom) - 1, 2)]
         else:
-            self.route = search_route(self.zones[self.start_zone], self.ring, P('lanes', [-2.5, 0.0, 2.5]),
-                                      P('lane_half_length', 4.0))
+            self.route = search_route(self.zones[self.start_zone], self.ring, P('lanes', [-1.75, 0.0, 1.75]),
+                                      P('lane_half_length', 3.0))
         # --- coverage search on the pre-built map (route_mode 'lanes' = the fixed route above)
         self.route_mode = P('route_mode', 'coverage') if len(custom) < 2 else 'custom'   # a custom route wins
-        self.search_half_size = P('search_half_size', 5.0)    # targets are within +-this (arena frame)
-        self.drive_half_size = P('drive_half_size', 7.0)      # gap-filling moves stay within +-this
+        self.target_zone_clearance = P('target_zone_clearance', 0.8)  # targets are >= 1 m from zones (rules)
+        self.target_wall_margin = P('target_wall_margin', 0.2)        # standees can't be inside the wall
+        self.drive_wall_margin = P('drive_wall_margin', 0.4)          # gap-filling moves stay this far from walls
         self.cov_params = dict(view_range=P('view_range', 1.5), fov_deg=P('camera_fov_deg', 90.0),
                                lane_spacings=tuple(P('lane_spacings', [1.5, 2.0, 2.5])),
                                target_fraction=P('coverage_target', 0.95),
-                               search_budget_s=P('search_budget', 720.0))
+                               lane_overrun=P('lane_overrun', 0.0),
+                               search_budget_s=P('search_budget', 240.0))
         self.map_wait_timeout = P('map_wait_timeout', 20.0)
         self.wp_radius = P('waypoint_radius', 0.8)
-        self.wp_timeout = P('waypoint_timeout', 40.0)
-        # --- timing (s from mission start)
-        self.search_time_limit = P('search_time_limit', 1100.0)
-        self.exit_decision_time = P('exit_decision_time', 1020.0)
-        self.mission_time_limit = P('mission_time_limit', 1170.0)
+        self.exit_zone_radius = P('exit_zone_radius', 0.25)   # final exit waypoint: whole car inside the zone
+        self.wp_timeout = P('waypoint_timeout', 30.0)
+        # --- timing (s since the car first moves; v2: Tmax 600 s, full time points for an exit <= 300 s)
+        self.search_time_limit = P('search_time_limit', 480.0)
+        self.exit_decision_time = P('exit_decision_time', 450.0)
+        self.exit_deadline = P('exit_deadline', 540.0)         # time budget: be in the exit zone by this
+        self.mission_time_limit = P('mission_time_limit', 590.0)
         self.nominal_speed = P('nominal_speed', 0.3)          # m/s the car really drives at - MEASURE
         self.exit_safety = P('exit_safety', 1.5)              # exit drive time x this ...
-        self.exit_margin = P('exit_margin', 60.0)             # ... + this many seconds
+        self.exit_margin = P('exit_margin', 20.0)             # ... + this many seconds
         self.early_exit = P('early_exit_when_all_found', True)
+        self.num_targets = P('num_targets', 12)
+        # --- answer file: (x, y, class) per target in the judges' world frame, given at the start as the
+        #     car's start position and heading in that frame (defaults: the car's own start frame)
+        self.answer_start = (float(P('answer_start_x', 0.0)), float(P('answer_start_y', 0.0)),
+                             math.radians(float(P('answer_start_yaw_deg', 0.0))))
+        self.answer_frame = ArenaFrame(self.answer_start[:2], self.answer_start[2])
+        self.start_pose = None        # car pose (odom/map frame) when it first moved
         self.fallback_exit_color = P('fallback_exit_color', '')
         # --- perception
         self.cam_height = P('camera_height', 0.25)
-        self.obst_min_h = P('obstacle_min_height', 0.05)
+        self.obst_min_h = P('obstacle_min_height', 0.10)
         self.obst_max_h = P('obstacle_max_height', 1.0)
+        # floor plane fitted from the first depth frames (car standing still) so a tilted ZED doesn't
+        # see the far floor as an obstacle; false = assume a level camera at camera_height
+        self.floor_calib = P('floor_calibration', True)
+        self.floor_calib_frames = P('floor_calib_frames', 10)
+        self.floor_calib_timeout = P('floor_calib_timeout', 10.0)
+        self.floor_max_tilt = P('floor_max_tilt_deg', 15.0)
+        self.floor_height_tol = P('floor_height_tolerance', 0.15)
+        self.depth_min_range = P('depth_min_range', 0.3)      # ZED2 min depth: closer readings are noise
+        self.depth_blind_max = P('depth_blind_fraction', 0.5)  # more invalid than this = view blocked: stop
         self.max_target_range = P('max_target_range', 4.0)
+        self.min_poster_px = P('min_poster_px', 40.0)        # smaller = too far to trust the class
         self.perception_period = 1.0 / P('perception_hz', 3.0)
+        # detector 'matcher': feature matching on the reference JPGs; 'yolo': trained model (detectors.py)
         targets_dir = P('targets_dir', '') or os.path.join(get_package_share_directory('sar_mission'), 'targets')
-        self.matcher = TargetMatcher(targets_dir, min_score=P('min_match_score', 0.45))
-        self.get_logger().info(f'Loaded {len(self.matcher.refs)} poster references from {targets_dir}')
+        self.detector = make_detector(
+            P('detector', 'matcher'), targets_dir=targets_dir, min_score=P('min_match_score', 0.45),
+            yolo_model=os.path.expanduser(P('yolo_model', '')), yolo_conf=P('yolo_conf', 0.5),
+            yolo_imgsz=P('yolo_imgsz', 1280), yolo_class_map=P('yolo_class_map', ['']),
+            yolo_device=P('yolo_device', ''))
+        self.get_logger().info(f'Poster detector: {self.detector.describe()}')
         self.registry = TargetRegistry(P('target_merge_radius', 0.6), P('target_min_observations', 3))
         self.registry_lock = threading.Lock()
         self.latch = ExitLatch(window=P('sign_vote_window', 10), required=P('sign_votes_needed', 5))
@@ -144,15 +180,25 @@ class MissionNode(Node):
         self.still_speed = P('still_speed', 0.05)             # m/s below which the car counts as still
         self.steer_filter = SteeringFilter(P('steer_alpha', 0.4), P('steer_deadband', 0.04),
                                            P('steer_hold_time', 0.5))
+        # heading PID (kp defaults to steer_gain, ki = kd = 0 -> same behaviour as the old P-only steering)
+        self.heading_pid = HeadingPID(kp=P('heading_kp', self.avoid.steer_gain), ki=P('heading_ki', 0.0),
+                                      kd=P('heading_kd', 0.0), max_out=self.avoid.max_steer,
+                                      i_limit=P('heading_i_limit', 0.5), d_alpha=P('heading_d_alpha', 0.5),
+                                      i_zone=P('heading_i_zone', 0.15))
+        self.add_on_set_parameters_callback(self.on_set_params)
         self.stuck_time = P('stuck_time', 5.0)
         self.allow_reverse = P('allow_reverse', False)
         self.report_dir = os.path.expanduser(P('report_dir', '~/sar_reports'))
+        self.answer_path = os.path.expanduser(P('answer_file', '~/sar_reports/answers.csv'))
 
         # --- state
         self.state = 'WAIT'
         self.t0 = None
         self.pose = None              # (x, y, yaw) in odom
         self.scan = None              # (ranges, angles, stamp)
+        self.floor = None             # FloorPlane in the depth optical frame (set by calibrate_floor)
+        self.floor_cal = FloorCalibrator(self.cam_height, self.floor_calib_frames, self.floor_calib_timeout,
+                                         self.floor_max_tilt, self.floor_height_tol)
         self.K = None
         self.wp_index, self.wp_start = 0, None
         self.exit_color = None
@@ -197,6 +243,7 @@ class MissionNode(Node):
         self.cmd_pub = self.create_publisher(Twist, P('cmd_vel_topic', '/cmd_vel'), 10)
         self.report_pub = self.create_publisher(String, '/sar/report', 10)
         self.marker_pub = self.create_publisher(MarkerArray, '/sar/markers', 10)
+        self.steer_debug_pub = self.create_publisher(Float32MultiArray, '/sar/steer_debug', 10)
         self.create_timer(0.1, self.control_loop)
         self.create_timer(2.0, self.publish_report)
         threading.Thread(target=self.perception_loop, daemon=True).start()
@@ -205,6 +252,19 @@ class MissionNode(Node):
     def _param(self, name, default):
         self.declare_parameter(name, default)
         return self.get_parameter(name).value
+
+    LIVE_PID_PARAMS = {'heading_kp': 'kp', 'heading_ki': 'ki', 'heading_kd': 'kd',
+                       'heading_i_limit': 'i_limit', 'heading_d_alpha': 'd_alpha', 'heading_i_zone': 'i_zone'}
+
+    def on_set_params(self, params):
+        """Live tuning: `ros2 param set /sar_mission heading_kp 0.6` takes effect on the next control tick."""
+        for prm in params:
+            attr = self.LIVE_PID_PARAMS.get(prm.name)
+            if attr is not None:
+                setattr(self.heading_pid, attr, float(prm.value))
+                self.heading_pid.reset()
+                self.get_logger().info(f'{prm.name} = {float(prm.value)}')
+        return SetParametersResult(successful=True)
 
     # ------------------------------------------------------------------ callbacks
     def elapsed(self) -> float:
@@ -234,8 +294,21 @@ class MissionNode(Node):
         if self.cov_grid is None:
             self.get_logger().info(f'Map received: {i.width * i.resolution:.1f} x {i.height * i.resolution:.1f} m')
             self.build_zone_distances()
-        if self.route_mode == 'coverage' and not self.coverage_planned:
+        if self.route_mode == 'coverage' and not self.coverage_planned and self.arena_anchored:
             self.plan_coverage_route()
+
+    def anchor_arena(self):
+        """Fix the arena frame on the car's current pose: it stands in the start zone facing start_yaw."""
+        if self.anchor_to_start_pose:
+            self.arena = ArenaFrame.from_start_zone(self.zones[self.start_zone], self.start_yaw, tuple(self.pose))
+        self.anchor_pose = tuple(self.pose)
+        self.arena_anchored = True
+        self.get_logger().info(
+            f'Arena frame anchored: {self.start_zone} zone {self.zones[self.start_zone]} = {self.odom_frame} pose '
+            f'({self.pose[0]:.2f}, {self.pose[1]:.2f}, {math.degrees(self.pose[2]):.0f} deg), arena heading '
+            f'{math.degrees(self.arena.syaw):.0f} deg')
+        if self.planner is not None:
+            self.build_zone_distances()
 
     def build_zone_distances(self):
         """Driving-distance field from every zone, so the exit time budget is a lookup."""
@@ -256,16 +329,19 @@ class MissionNode(Node):
         start, yaw = (self.pose[:2], self.pose[2]) if self.pose else (self.arena.arena_to_odom(
             *self.zones[self.start_zone]), 0.0)
 
-        def square(half):
+        def region(test):
             def inside(X, Y):
                 ax, ay, _ = self.arena.odom_to_arena(X, Y)
-                return (np.abs(ax) <= half) & (np.abs(ay) <= half)
+                return test(ax, ay)
             return inside
+        target_area = region(lambda ax, ay: in_target_area(ax, ay, self.court_w, self.court_l, self.zone_size,
+                                                           self.target_zone_clearance, self.target_wall_margin))
+        drive_area = region(lambda ax, ay: in_court(ax, ay, self.court_w, self.court_l, self.drive_wall_margin))
 
         try:
             params = CoverageParams(speed=self.nominal_speed, pause=self.look_pause, **self.cov_params)
-            plan = plan_coverage(self.planner, start, yaw, square(self.search_half_size),
-                                 square(self.drive_half_size), params, lane_angle=-self.arena.syaw)
+            plan = plan_coverage(self.planner, start, yaw, target_area, drive_area, params,
+                                 lane_angle=-self.arena.theta)
         except Exception as e:  # noqa: BLE001 - never lose the run to the planner: keep the lane route
             self.get_logger().error(f'coverage planning failed ({e}): keeping the lane route')
             self.coverage_planned = True
@@ -311,14 +387,42 @@ class MissionNode(Node):
         depth = self.bridge.imgmsg_to_cv2(msg, desired_encoding='32FC1')
         self.depth = depth
         fx, fy, cx, cy = self.K
+        if self.floor is None and not self.calibrate_floor(depth, fx, fy, cx, cy):
+            return                    # no scan yet -> WAIT holds the car still while calibrating
         ranges, angles = depth_to_scan(depth, fx, fy, cx, cy, self.cam_height, self.obst_min_h, self.obst_max_h,
-                                       min_points=self.depth_min_points)
+                                       min_points=self.depth_min_points, floor=self.floor,
+                                       min_range=self.depth_min_range)
+        if blind_fraction(depth, self.depth_min_range) >= self.depth_blind_max:
+            self.get_logger().warn('Depth view blocked (too close to measure) - treating as obstacle',
+                                   throttle_duration_sec=2.0)
+            ranges = np.zeros_like(ranges)  # every beam blocked -> avoidance stops ('blocked')
         if self.scans and self.scans[-1].shape != ranges.shape:
             self.scans.clear()
         self.scans.append(ranges)
         # Median over the last few frames: an obstacle must persist to count, a hole must persist to vanish
         filtered = np.median(np.stack(self.scans), axis=0) if len(self.scans) > 1 else ranges
         self.scan = (filtered, angles, time.monotonic())
+
+    def calibrate_floor(self, depth, fx, fy, cx, cy) -> bool:
+        """Fit the floor plane on the first depth frames (car standing still). True once self.floor is set."""
+        if not self.floor_calib:
+            self.floor = FloorPlane.level(self.cam_height)
+            return True
+        cal = self.floor_cal
+        if not cal.add(depth, fx, fy, cx, cy, time.monotonic()):
+            self.get_logger().info('Calibrating floor plane - keep the car still with open floor in front...',
+                                   throttle_duration_sec=2.0)
+            return False
+        self.floor = cal.plane
+        if cal.fell_back:
+            self.get_logger().warn(f'Floor fit failed ({len(cal.fits)} good frames in {cal.timeout:.0f} s): '
+                                   'assuming a level camera at camera_height')
+        else:
+            self.get_logger().info(
+                f'Floor calibrated from {len(cal.fits)} frames: camera {self.floor.height:.3f} m up, '
+                f'pitch {self.floor.pitch_down_deg:+.1f} deg (+ = down), roll {self.floor.roll_deg:+.1f} deg '
+                f'(camera_height in mission.yaml is {self.cam_height:.3f})')
+        return True
 
     def on_rgb(self, msg: Image):
         self.latest_rgb = msg         # the perception thread picks up the newest frame
@@ -339,7 +443,8 @@ class MissionNode(Node):
 
     def process_frame(self, msg: Image):
         bgr = self.bridge.imgmsg_to_cv2(msg, desired_encoding='bgr8')
-        matches = self.matcher.match(bgr)
+        # 1. DETECT: posters in the frame (class + 4-corner outline), from the matcher or YOLO
+        matches = self.detector.detect(bgr)
 
         # --- exit star (prioritise star read directly from any matched SAFE poster, then full-frame)
         poster_stars = {}
@@ -362,22 +467,30 @@ class MissionNode(Node):
         depth, K, pose = self.depth, self.K, self.pose
         if depth is None or K is None or pose is None or not matches:
             return
-        R, t = self.lookup(msg.header.frame_id)
+        R, t = self.lookup(msg.header.frame_id, msg.header.stamp)
         if R is None:
             return
         scale = depth.shape[1] / bgr.shape[1]           # depth may be published at another resolution
         fx, fy, cx, cy = K
         moving = self.speed_est > self.still_speed
         for m in matches:
+            # 2. SIZE GATE: a tiny poster is far away, so its class (and depth) can't be trusted yet
+            if m.height_px < self.min_poster_px:
+                continue
+            # 3. DEPTH: median ZED depth over the middle of the poster (edges mix in the background)
             z = depth_at(depth, m.quad, scale)
             if z is None:
                 self.get_logger().info(f'poster {m.name} seen but no depth', throttle_duration_sec=2.0)
                 continue
+            # 4. PIXEL -> CAMERA 3D -> ODOM/MAP frame (TF from the camera frame at this image)
             u, v = m.center
             p_cam = pixel_to_camera(u * scale, v * scale, z, fx, fy, cx, cy)
             pos = R @ p_cam + t
+            # 5. RANGE GATE: depth error grows with distance squared
             if math.hypot(pos[0] - pose[0], pos[1] - pose[1]) > self.max_target_range:
                 continue
+            # 6. MERGE into the registry (median position, confidence-weighted class votes);
+            #    sightings made while moving count less (motion blur, image/pose timing)
             conf = m.score * (self.moving_conf_scale if moving else 1.0)  # motion blur: trust less
             ax, ay, _ = self.arena.odom_to_arena(pos[0], pos[1])
             ps = poster_stars.get(id(m))
@@ -392,14 +505,24 @@ class MissionNode(Node):
                 throttle_duration_sec=1.0,
             )
 
-    def lookup(self, frame: str):
-        """Rotation + translation from `frame` into the odom frame."""
+    def lookup(self, frame: str, stamp=None):
+        """Rotation + translation from `frame` into the odom frame.
+
+        With `stamp` (the image's capture time) the camera pose is taken at that moment, so a poster seen
+        while turning isn't placed using where the car is now (perception runs ~0.1-0.4 s behind).
+        Falls back to the latest transform if TF has nothing at that time.
+        """
         if not frame or frame == self.odom_frame:
             return np.eye(3), np.zeros(3)
-        try:
-            tf = self.tf_buffer.lookup_transform(self.odom_frame, frame, Time(), Duration(seconds=0.1))
-        except Exception as e:  # noqa: BLE001 - any TF failure just skips this message
-            self.get_logger().warn(f'TF {frame}->{self.odom_frame} unavailable: {e}', throttle_duration_sec=5.0)
+        tf, err = None, None
+        for when in ([Time.from_msg(stamp)] if stamp is not None else []) + [Time()]:
+            try:
+                tf = self.tf_buffer.lookup_transform(self.odom_frame, frame, when, Duration(seconds=0.1))
+                break
+            except Exception as e:  # noqa: BLE001 - any TF failure: try the next option
+                err = e
+        if tf is None:
+            self.get_logger().warn(f'TF {frame}->{self.odom_frame} unavailable: {err}', throttle_duration_sec=5.0)
             return None, None
         tr = tf.transform.translation
         return quat_to_matrix(tf.transform.rotation), np.array([tr.x, tr.y, tr.z])
@@ -427,6 +550,11 @@ class MissionNode(Node):
             self.send(0.0, 0.0)
             return
         if self.state == 'WAIT':
+            if self.pose is not None and not self.arena_anchored:
+                self.anchor_arena()
+            if self.arena_anchored and self.planner is not None and self.route_mode == 'coverage' \
+                    and not self.coverage_planned:
+                self.plan_coverage_route()
             if self.route_mode == 'coverage' and not self.coverage_planned and self.use_planner:
                 now = time.monotonic()
                 self.wait_since = self.wait_since or now
@@ -436,7 +564,18 @@ class MissionNode(Node):
                 self.get_logger().warn(f'No map after {self.map_wait_timeout:.0f} s: starting on the lane route',
                                        throttle_duration_sec=60.0)
             if self.pose is not None and self.scan is not None:
+                ax, ay, ayaw = self.anchor_pose
+                if self.anchor_to_start_pose and (math.dist(self.pose[:2], (ax, ay)) > 0.2 or
+                                                  abs(wrap_angle(self.pose[2] - ayaw)) > math.radians(5)):
+                    # localisation jumped while waiting (e.g. RTAB-Map relocalised): the anchor was wrong
+                    self.get_logger().warn('Pose moved since the arena frame was anchored: re-anchoring')
+                    self.anchor_arena()
+                    if self.route_mode == 'coverage' and self.planner is not None:
+                        self.coverage_planned = False
+                        self.plan_coverage_route()
                 self.t0 = time.monotonic()
+                self.start_pose = tuple(self.pose)
+                self.write_answers()      # a (re)start clears the answer file
                 self.set_state('SEARCH')
                 self.wp_start = self.t0
             else:
@@ -450,9 +589,9 @@ class MissionNode(Node):
             self.start_exit(f'time budget (exit drive needs ~{self.exit_need:.0f} s)', force=True)
         if self.state == 'SEARCH':
             with self.registry_lock:
-                all_found = set(FINAL_CLASSES) <= self.registry.classes_found()
+                all_found = len(self.registry.report()) >= self.num_targets
             if self.early_exit and all_found and self.exit_color:
-                self.start_exit('all target classes found')
+                self.start_exit(f'all {self.num_targets} targets found')
             elif t > self.search_time_limit:
                 self.start_exit('search time limit')
             elif self.wp_index >= len(self.route):
@@ -494,8 +633,8 @@ class MissionNode(Node):
                 self.last_budget_log = now
                 self.get_logger().info(
                     f'Time budget: t={t:.0f} s, exit {dist:.1f} m away at {v:.2f} m/s -> needs {self.exit_need:.0f} s, '
-                    f'{self.mission_time_limit - t - self.exit_need:.0f} s of search left')
-        return t + self.exit_need >= self.mission_time_limit
+                    f'{self.exit_deadline - t - self.exit_need:.0f} s of search left')
+        return t + self.exit_need >= self.exit_deadline
 
     def start_exit(self, why: str, force: bool = False):
         """force: time is up, so guess the exit now if the sign hasn't been seen."""
@@ -552,14 +691,16 @@ class MissionNode(Node):
         path = self.path if self.path and self.path_wp == self.wp_index else None
         if path:
             goal = path[-1]          # waypoint snapped out of an obstacle by the planner
-        if math.dist(goal, (x, y)) < self.wp_radius:
+        final_exit = self.state == 'EXIT' and self.wp_index == len(self.route) - 1
+        if math.dist(goal, (x, y)) < (self.exit_zone_radius if final_exit else self.wp_radius):
             self.get_logger().info(f'Reached waypoint {self.wp_index} ({gx}, {gy})')
             return self.next_waypoint()
-        if now - self.wp_start > self.wp_timeout:
+        if now - self.wp_start > self.wp_timeout and not final_exit:   # never 'skip' into the exit zone
             self.get_logger().warn(f'Waypoint {self.wp_index} ({gx}, {gy}) timed out - skipping')
             return self.next_waypoint()
 
         if now < self.reverse_until:
+            self.heading_pid.soft_reset()
             return self.send(-self.avoid.speed, self.reverse_steer)
 
         # Stop-and-look: the camera blurs while moving, so pause regularly for sharp frames
@@ -572,17 +713,28 @@ class MissionNode(Node):
 
         tx, ty = lookahead_point(path, (x, y), self.lookahead) if path else goal
         bearing = wrap_angle(math.atan2(ty - y, tx - x) - yaw)
-        v, steer, mode, _ = choose_command(bearing, self.scan[0], self.scan[1], self.avoid)
+        v, _, mode, heading = choose_command(bearing, self.scan[0], self.scan[1], self.avoid)
         if mode != self.mode:
             self.get_logger().info(f'Drive mode: {mode}')
             self.mode = mode
-        if mode != 'blocked':
-            steer = self.steer_filter(steer, now)
+            self.heading_pid.soft_reset()  # the target heading jumps: no derivative kick (trim kept)
+        if mode == 'blocked':
+            steer = 0.0
+            self.heading_pid.soft_reset()
+        else:
+            steer = self.steer_filter(self.heading_pid(heading, now), now)
+            self.publish_steer_debug(heading, steer)
         self.check_stuck(now, v, steer)
         self.send(v, steer)
 
+    def publish_steer_debug(self, error, out):
+        """/sar/steer_debug = [heading error (rad), P, I, D, steering sent] - plot with rqt_plot."""
+        p, i, d = self.heading_pid.terms
+        self.steer_debug_pub.publish(Float32MultiArray(data=[float(error), p, i, d, float(out)]))
+
     def start_pause(self, now):
         self.steer_filter.reset()
+        self.heading_pid.soft_reset()
         self.pause_until = now + self.look_pause
         self.last_pause = self.pause_until
         self.send(0.0, 0.0)
@@ -618,11 +770,37 @@ class MissionNode(Node):
         self.cmd_pub.publish(cmd)
 
     # ------------------------------------------------------------------ reporting
+    def to_answer_frame(self, mx: float, my: float):
+        """odom/map position -> judges' world frame (via the car's pose when it first moved)."""
+        lx, ly = to_local(self.start_pose, mx, my)
+        wx, wy, _ = self.answer_frame.odom_to_arena(lx, ly)
+        return wx, wy
+
+    def answers(self):
+        if self.start_pose is None:
+            return []
+        with self.registry_lock:
+            return self.registry.answers(self.to_answer_frame, self.num_targets)
+
+    def write_answers(self):
+        """The judged answer file: one 'x, y, CLASS' line per target, most-seen first, at most num_targets."""
+        os.makedirs(os.path.dirname(self.answer_path) or '.', exist_ok=True)
+        tmp = self.answer_path + '.tmp'
+        with open(tmp, 'w') as f:
+            for x, y, cls in self.answers():
+                f.write(f'{x:.2f}, {y:.2f}, {cls}\n')
+        os.replace(tmp, self.answer_path)       # judges never see a half-written file
+
     def report_json(self) -> str:
+        answers = [{'x': x, 'y': y, 'class': c} for x, y, c in self.answers()]
         with self.registry_lock:
             return self.registry.to_json(exit_color=self.exit_color, state=self.state,
                                          elapsed_s=round(self.elapsed(), 1), start_zone=self.start_zone,
-                                         frame='arena: origin at centre, x right, y up, metres')
+                                         frame='arena: origin at court centre, x across, y along, metres',
+                                         answers=answers,
+                                         answer_frame=f'world: car started at ({self.answer_start[0]:.2f}, '
+                                                      f'{self.answer_start[1]:.2f}) heading '
+                                                      f'{math.degrees(self.answer_start[2]):.0f} deg')
 
     def publish_report(self):
         if self.t0 is None:
@@ -634,6 +812,7 @@ class MissionNode(Node):
             self.report_path = os.path.join(self.report_dir, time.strftime('sar_report_%Y%m%d_%H%M%S.json'))
         with open(self.report_path, 'w') as f:
             f.write(js)
+        self.write_answers()
         self.publish_markers(json.loads(js)['targets'])
 
     def publish_markers(self, targets):

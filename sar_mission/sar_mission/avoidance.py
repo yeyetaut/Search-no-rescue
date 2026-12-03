@@ -71,6 +71,61 @@ def choose_command(goal_bearing: float, ranges: Sequence[float], angles: Sequenc
     return p.speed, steer, mode, heading
 
 
+class HeadingPID:
+    """PID on heading error (rad, left positive) -> angular.z for car_control.
+
+    - P: same role as the old `steer_gain` (kp = steer_gain, ki = kd = 0 reproduces it exactly)
+    - I: removes a steady drift, e.g. a steering servo trim that isn't quite centred
+    - D: damps zig-zag; low-pass filtered (d_alpha) and skipped on the first sample after reset(),
+         so a jump in the target heading (new waypoint, clear <-> avoid) doesn't kick the steering
+    Anti-windup: the integral is clamped to +-i_limit and does not grow while the output is saturated
+    in the same direction as the error.
+    i_zone (rad): the integral only runs while |error| < i_zone, so a turn can't wind it up (that caused
+    the overshoot); it then only learns the steering trim on near-straight driving, and soft_reset()
+    keeps it across waypoints and pauses. i_zone = inf reproduces the old behaviour.
+    """
+
+    def __init__(self, kp: float = 0.5, ki: float = 0.0, kd: float = 0.0, max_out: float = 0.2,
+                 i_limit: float = 0.5, d_alpha: float = 0.5, max_dt: float = 0.5, i_zone: float = math.inf):
+        self.kp, self.ki, self.kd, self.i_zone = kp, ki, kd, i_zone
+        self.max_out, self.i_limit, self.d_alpha, self.max_dt = max_out, i_limit, d_alpha, max_dt
+        self.reset()
+
+    def reset(self):
+        self.integral = 0.0
+        self.soft_reset()
+
+    def soft_reset(self):
+        """Target heading jumps (new waypoint, mode change, pause): drop the D history. The integral is
+        kept when i_zone is finite (it is then a learned steering trim, not turn wind-up)."""
+        if not math.isfinite(self.i_zone):
+            self.integral = 0.0
+        self.d_filt = 0.0
+        self.prev_error = None
+        self.prev_t = None
+        self.terms = (0.0, 0.0, 0.0)   # last (p, i, d) contributions, for debugging
+
+    def __call__(self, error: float, now: float) -> float:
+        dt = None if self.prev_t is None else now - self.prev_t
+        if dt is not None and not (0.0 < dt <= self.max_dt):
+            self.soft_reset()          # stalled loop or clock jump: don't differentiate/integrate across it
+            dt = None
+        p = self.kp * error
+        if dt is not None:
+            raw_d = (error - self.prev_error) / dt
+            self.d_filt = self.d_alpha * raw_d + (1 - self.d_alpha) * self.d_filt
+            new_int = max(-self.i_limit, min(self.i_limit, self.integral + error * dt))
+            unclamped = p + self.ki * new_int + self.kd * self.d_filt
+            saturated_same_way = abs(unclamped) > self.max_out and _sign(unclamped) == _sign(error)
+            if not saturated_same_way and abs(error) < self.i_zone:
+                self.integral = new_int
+        i = self.ki * self.integral
+        d = self.kd * self.d_filt
+        self.prev_error, self.prev_t = error, now
+        self.terms = (p, i, d)
+        return max(-self.max_out, min(self.max_out, p + i + d))
+
+
 class SteeringFilter:
     """Stops steering jitter on a car whose steering is effectively left / straight / right.
 

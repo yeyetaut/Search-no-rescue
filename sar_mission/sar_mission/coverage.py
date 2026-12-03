@@ -410,7 +410,8 @@ def plan_coverage(planner: GridPlanner, start: Point, start_yaw: float, region_f
                 leg = _path_length(path)
                 if math.dist(path[-1], pos) > 0.3:
                     yaw = math.atan2(path[-1][1] - pos[1], path[-1][0] - pos[0])
-                cand.viewpoints.append(Viewpoint(w[0], w[1], yaw, None, (covered.mean() - before) * plan.area_m2,
+                end = path[-1]                    # where the planner really gets to (lane end snapped off walls)
+                cand.viewpoints.append(Viewpoint(end[0], end[1], yaw, None, (covered.mean() - before) * plan.area_m2,
                                                  float(covered.mean()), leg))
                 cand.length_m += leg
                 pos = path[-1]

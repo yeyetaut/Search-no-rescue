@@ -1,10 +1,15 @@
-"""Accumulates per-frame poster recognitions into a de-duplicated list of targets with locations."""
+"""Accumulates per-frame poster recognitions into a de-duplicated list of targets with locations.
+
+A target's position is the per-axis MEDIAN of its sightings (not the mean), so one bad depth reading or
+a sighting taken mid-turn can't drag the reported position away.
+"""
 
 import json
 import math
+import statistics
 from collections import defaultdict
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 SAFE, INJURED, HOSTAGE, THREAT = 'SAFE', 'INJURED', 'HOSTAGE', 'THREAT'
 FINAL_CLASSES = (SAFE, INJURED, HOSTAGE, THREAT)
@@ -21,19 +26,23 @@ class Target:
     posters: Dict[str, float] = field(default_factory=lambda: defaultdict(float))
     n_obs: int = 0
     first_seen: float = 0.0
+    xs: List[float] = field(default_factory=list)
+    ys: List[float] = field(default_factory=list)
+    map_xs: List[float] = field(default_factory=list)
+    map_ys: List[float] = field(default_factory=list)
 
     def add(self, label: str, conf: float, x: float, y: float, poster: str = '',
             map_x: Optional[float] = None, map_y: Optional[float] = None):
         self.n_obs += 1
-        a = 1.0 / self.n_obs          # running mean of position
-        self.x += a * (x - self.x)
-        self.y += a * (y - self.y)
+        self.xs.append(x)
+        self.ys.append(y)
+        self.x = statistics.median(self.xs)
+        self.y = statistics.median(self.ys)
         if map_x is not None and map_y is not None:
-            if self.map_x is None:
-                self.map_x, self.map_y = map_x, map_y
-            else:
-                self.map_x += a * (map_x - self.map_x)
-                self.map_y += a * (map_y - self.map_y)
+            self.map_xs.append(map_x)
+            self.map_ys.append(map_y)
+            self.map_x = statistics.median(self.map_xs)
+            self.map_y = statistics.median(self.map_ys)
         w = max(conf, 0.05)
         self.votes[label] += w
         if poster:
@@ -84,6 +93,17 @@ class TargetRegistry:
                 row['map_y'] = round(t.map_y, 2)
             out.append(row)
         return sorted(out, key=lambda r: r['first_seen_s'])
+
+    def answers(self, to_world, max_n: int = 12) -> List[Tuple[float, float, str]]:
+        """(x, y, class) for the judged answer file: confirmed targets, most observations first (only the
+        first max_n entries count), positioned with to_world(map_x, map_y) -> (x, y)."""
+        rows = []
+        for t in sorted(self.targets, key=lambda t: -t.n_obs):
+            if t.n_obs < self.min_obs or t.map_x is None or t.map_y is None:
+                continue
+            x, y = to_world(t.map_x, t.map_y)
+            rows.append((round(float(x), 2), round(float(y), 2), t.label))
+        return rows[:max_n]
 
     def classes_found(self) -> set:
         return {r['class'] for r in self.report()}

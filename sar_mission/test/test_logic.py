@@ -5,33 +5,67 @@ import math
 import numpy as np
 import pytest
 
-from sar_mission.arena import ArenaFrame, DEFAULT_ZONE_CENTERS, exit_route, search_route
+from sar_mission.arena import (ArenaFrame, DEFAULT_ZONE_CENTERS, exit_route, in_court, in_target_area,
+                               search_route, to_local)
 from sar_mission.avoidance import AvoidParams, choose_command
 from sar_mission.depth_scan import depth_to_scan
 from sar_mission.targets import HOSTAGE, INJURED, SAFE, THREAT, TargetRegistry
 
 
 # ---------------------------------------------------------------- arena
+def test_v2_zone_centres_are_in_the_corners_of_a_7x10_court():
+    assert DEFAULT_ZONE_CENTERS == {'red': (-2.75, 4.25), 'blue': (2.75, 4.25),
+                                    'green': (-2.75, -4.25), 'yellow': (2.75, -4.25)}
+
+
 def test_arena_frame_round_trip_and_start_heading():
-    f = ArenaFrame.from_start_zone(DEFAULT_ZONE_CENTERS['green'])       # (-8.5, -8.5), faces centre
-    assert math.isclose(f.syaw, math.radians(45))
-    ax, ay, ayaw = f.odom_to_arena(math.sqrt(2), 0.0, 0.0)              # drive 1.41 m forward
-    assert (round(ax, 6), round(ay, 6)) == (-7.5, -7.5)
+    f = ArenaFrame.from_start_zone(DEFAULT_ZONE_CENTERS['green'])       # (-2.75, -4.25), faces centre
+    assert math.isclose(f.syaw, math.atan2(4.25, 2.75))
+    ax, ay, ayaw = f.odom_to_arena(1.0, 0.0, 0.0)                       # drive 1 m forward
+    assert ax == pytest.approx(-2.75 + math.cos(f.syaw)) and ay == pytest.approx(-4.25 + math.sin(f.syaw))
     ox, oy = f.arena_to_odom(ax, ay)
-    assert math.isclose(ox, math.sqrt(2)) and abs(oy) < 1e-9
+    assert ox == pytest.approx(1.0) and abs(oy) < 1e-9
+
+
+def test_arena_frame_anchored_on_a_map_pose():
+    """Pre-built map recorded elsewhere: the car's map pose at the start is (3, 1, 90 deg)."""
+    f = ArenaFrame.from_start_zone((-2.75, -4.25), math.radians(90), odom_pose=(3.0, 1.0, math.radians(90)))
+    assert f.odom_to_arena(3.0, 1.0)[:2] == pytest.approx((-2.75, -4.25))
+    ax, ay, ayaw = f.odom_to_arena(3.0, 2.0, math.radians(90))          # 1 m ahead of the car in the map
+    assert (ax, ay) == pytest.approx((-2.75, -3.25)) and ayaw == pytest.approx(math.radians(90))
+    assert f.arena_to_odom(ax, ay) == pytest.approx((3.0, 2.0))
+
+
+def test_target_area_keeps_targets_off_zones_and_inside_the_court():
+    assert in_target_area(0.0, 0.0)
+    assert not in_target_area(-2.75, -4.25)                             # in the green zone
+    assert not in_target_area(-1.5, -3.0, zone_clearance=1.0)           # 0.5 m from the zone corner
+    assert in_target_area(0.0, -4.5, zone_clearance=1.0)                # mid end wall: 1.5 m from zones
+    assert not in_target_area(3.6, 0.0) and not in_court(0.0, 5.2)      # outside the walls
+    xs = np.array([0.0, -2.75])
+    assert list(in_target_area(xs, np.array([0.0, -4.25]))) == [True, False]   # works on arrays
 
 
 def test_search_route_starts_at_nearest_corner_and_covers_lanes():
     route = search_route(DEFAULT_ZONE_CENTERS['yellow'])                 # bottom-right
-    assert route[0] == (6.5, -6.5) and route[4] == (6.5, -6.5)          # closed loop
+    assert route[0] == (2.0, -3.5) and route[4] == (2.0, -3.5)          # closed loop, inside the court
     lane_xs = [p[0] for p in route[5:]]
-    assert lane_xs == [2.5, 2.5, 0.0, 0.0, -2.5, -2.5]                  # nearest lane first
-    assert route[5][1] == -4.0                                         # starts on its own side
+    assert lane_xs == [1.75, 1.75, 0.0, 0.0, -1.75, -1.75]              # nearest lane first
+    assert route[5][1] == -3.0                                         # starts on its own side
+    assert all(in_court(x, y, margin=0.5) for x, y in route)
 
 
-def test_exit_route_goes_via_corridor_corner():
-    assert exit_route((0, 0), (8.5, 8.5)) == [(6.5, 6.5), (8.5, 8.5)]
-    assert exit_route((8.0, 8.0), (8.5, 8.5)) == [(8.5, 8.5)]
+def test_exit_route_goes_via_loop_corner():
+    assert exit_route((0, 0), (2.75, 4.25)) == [(2.0, 3.5), (2.75, 4.25)]
+    assert exit_route((2.6, 4.0), (2.75, 4.25)) == [(2.75, 4.25)]
+
+
+def test_to_local_and_answer_frame():
+    start = (3.0, 1.0, math.radians(90))                                # car's map pose when it first moved
+    assert to_local(start, 3.0, 3.0) == pytest.approx((2.0, 0.0))       # 2 m straight ahead
+    assert to_local(start, 2.0, 1.0) == pytest.approx((0.0, 1.0))       # 1 m to its left
+    world = ArenaFrame((0.75, 0.75), math.radians(90))                  # judges: start (0.75, 0.75), facing +y
+    assert world.odom_to_arena(2.0, 0.0)[:2] == pytest.approx((0.75, 2.75))
 
 
 # ---------------------------------------------------------------- depth -> scan
@@ -97,6 +131,17 @@ def test_registry_merges_same_class_but_not_different_classes():
     assert next(r for r in rep if r['class'] == THREAT)['poster'] == 'Threat 4'
 
 
+def test_registry_position_is_median_so_one_bad_depth_does_not_move_it():
+    reg = TargetRegistry(merge_radius=0.6, min_obs=3)
+    for x in (2.00, 2.05, 1.95, 2.02):
+        reg.add(HOSTAGE, 0.9, x, 3.0, t=0, map_x=x, map_y=3.0)
+    reg.add(HOSTAGE, 0.9, 2.55, 3.0, t=1, map_x=2.55, map_y=3.0)      # bad depth, still within merge radius
+    (r,) = reg.report()
+    assert r['x'] == pytest.approx(2.02, abs=0.01)       # a mean would be 2.11
+    assert r['map_x'] == pytest.approx(2.02, abs=0.01)
+    assert r['observations'] == 5
+
+
 # ---------------------------------------------------------------- global planner
 from sar_mission.planner import GridPlanner, lookahead_point  # noqa: E402
 
@@ -157,3 +202,106 @@ def test_steering_filter_kills_zigzag():
     assert f(0.2, 0.0) == 0.2
     assert f(-0.2, 0.1) == 0.2                                        # flip too soon -> held
     assert f(-0.2, 0.7) == -0.2                                       # after hold time -> allowed
+
+
+# ---------------------------------------------------------------- heading PID
+from sar_mission.avoidance import HeadingPID  # noqa: E402
+from sar_mission.tuning import heading_step_metrics, speed_step_metrics, straight_metrics  # noqa: E402
+
+
+def test_heading_pid_p_only_matches_old_steer_gain():
+    pid = HeadingPID(kp=0.5, max_out=0.2)
+    for k, err in enumerate([0.0, 0.1, -0.3, 0.9, -2.0]):
+        _, old, _, _ = choose_command(err, *_scan_with_obstacle(np.inf, 0))
+        if abs(err) <= math.radians(AvoidParams().candidate_span_deg):
+            assert pid(err, 0.1 * k) == pytest.approx(old)
+
+
+def _simulate(pid, steer_offset=0.0, yaw0=0.0, target=0.0, v=0.5, wheelbase=0.5, dt=0.1, steps=300):
+    """Kinematic bicycle at constant speed; the servo trim adds `steer_offset` to every command.
+    angular.z -> steering angle as car_control does it at low speed: atan(wheelbase * wz / 0.1)."""
+    yaw, errs = yaw0, []
+    for k in range(steps):
+        err = wrap = math.atan2(math.sin(target - yaw), math.cos(target - yaw))
+        wz = pid(wrap, k * dt)
+        delta = math.atan(wheelbase * wz / 0.1) * 0.5 + steer_offset   # real wheels turn less than commanded
+        yaw += v / wheelbase * math.tan(delta) * dt
+        errs.append(err)
+    return errs
+
+
+def test_heading_pid_integral_removes_steering_trim_drift():
+    offset = math.radians(2.0)
+    p_only = _simulate(HeadingPID(kp=0.3, max_out=0.2), steer_offset=offset)
+    with_i = _simulate(HeadingPID(kp=0.3, ki=0.15, max_out=0.2), steer_offset=offset)
+    assert abs(p_only[-1]) > math.radians(1.0)          # P alone leaves a steady heading error
+    assert abs(with_i[-1]) < math.radians(0.2)          # the integral removes it
+
+
+def test_heading_pid_derivative_reduces_overshoot():
+    step = math.radians(40)
+    no_d = _simulate(HeadingPID(kp=1.0, max_out=0.2), target=step, steps=150)
+    with_d = _simulate(HeadingPID(kp=1.0, kd=0.3, max_out=0.2), target=step, steps=150)
+    assert max(-e for e in with_d) < max(-e for e in no_d)
+
+
+def test_heading_pid_anti_windup_and_limits():
+    pid = HeadingPID(kp=0.5, ki=1.0, max_out=0.2, i_limit=10.0)
+    for k in range(50):                                 # big error, output saturated the whole time
+        assert pid(1.5, 0.1 * k) == pytest.approx(0.2)
+    assert pid.integral == pytest.approx(0.0)           # integral did not wind up
+    pid2 = HeadingPID(kp=0.0, ki=1.0, max_out=10.0, i_limit=0.3)
+    for k in range(50):
+        pid2(1.0, 0.1 * k)
+    assert pid2.integral == pytest.approx(0.3)          # clamp
+
+
+def test_heading_pid_no_derivative_kick_after_reset_or_gap():
+    pid = HeadingPID(kp=0.0, kd=1.0, max_out=10.0)
+    pid(0.0, 0.0)
+    pid(0.0, 0.1)
+    pid.reset()
+    assert pid(1.0, 0.2) == 0.0                         # first sample after reset: no D
+    pid(0.0, 0.3)
+    assert pid(1.0, 5.0) == 0.0                         # long gap (> max_dt) resets too
+
+
+def test_drive_test_metrics():
+    step = math.radians(30)
+    samples = [(0.1 * k, step * math.exp(-0.5 * k) * math.cos(0.8 * k)) for k in range(60)]
+    m = heading_step_metrics(samples, step)
+    assert m['overshoot_deg'] > 0 and m['settle_s'] is not None and m['steady_err_deg'] < 1.0
+    s = straight_metrics([(0.0, 0.0, 0.0), (1.0, 0.01, 0.1), (2.0, 0.02, -0.2)])
+    assert s['cross_max_m'] == pytest.approx(0.2) and s['cross_end_m'] == pytest.approx(-0.2)
+    v = speed_step_metrics([(0.1 * k, min(0.55, 0.1 * k)) for k in range(50)], 0.5)
+    assert v['rise_s'] == pytest.approx(0.5) and v['overshoot_pct'] == pytest.approx(10.0)
+
+
+def test_registry_answers_most_seen_first_capped_and_in_world_frame():
+    reg = TargetRegistry(merge_radius=0.6, min_obs=2)
+    for i in range(14):                                             # 14 targets 1 m apart, i+2 sightings each
+        for _ in range(i + 2):
+            reg.add(SAFE if i % 2 else THREAT, 0.9, float(i), 0.0, 0.0, map_x=float(i), map_y=0.0)
+    reg.add(HOSTAGE, 0.9, 50.0, 0.0, 0.0, map_x=50.0, map_y=0.0)      # seen once: not confirmed
+    rows = reg.answers(lambda mx, my: (mx + 10.0, my - 1.0), max_n=12)
+    assert len(rows) == 12                                          # only the first 12 entries count
+    assert rows[0] == (23.0, -1.0, SAFE)                            # most-seen first (target 13: 15 sightings)
+    assert all(r[2] != HOSTAGE for r in rows)
+
+
+def test_heading_pid_i_zone_stops_turn_windup_and_keeps_trim():
+    """30 deg step on a car that needs a steady right trim: the i_zone PID overshoots less and still
+    removes the steady error; soft_reset keeps the learned trim."""
+    step, offset = math.radians(30), -0.06
+    plain = _simulate(HeadingPID(kp=0.5, ki=0.3, max_out=0.2, i_limit=0.3), steer_offset=offset, target=step, steps=200)
+    zoned_pid = HeadingPID(kp=0.5, ki=0.3, max_out=0.2, i_limit=0.3, i_zone=0.15)
+    zoned = _simulate(zoned_pid, steer_offset=offset, target=step, steps=200)
+    assert -min(zoned) < -min(plain)                                   # less overshoot past the target
+    assert abs(zoned[-1]) < math.radians(1.0)                          # trim learned: no steady error
+    trim = zoned_pid.integral
+    zoned_pid.soft_reset()
+    assert zoned_pid.integral == trim and zoned_pid.prev_t is None
+    old = HeadingPID(kp=0.5, ki=0.3)                                   # i_zone = inf: soft_reset = full reset
+    old.integral = 0.1
+    old.soft_reset()
+    assert old.integral == 0.0

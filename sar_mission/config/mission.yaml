@@ -1,33 +1,40 @@
 sar_mission:
   ros__parameters:
-    # ---------------- where we start (same spot as where the pre-map was recorded)
+    # ---------------- where we start (drawn on the day; launch with start_zone:=... start_yaw_deg:=...)
     start_zone: green            # red | blue | green | yellow
     start_yaw_deg: 999.0         # car heading in the arena frame; 999 = facing the arena centre
+    anchor_arena_to_start_pose: true  # arena frame = the car's pose just before it moves (any pre-map origin works)
 
-    # ---------------- arena (frame: origin at arena centre, x right, y up, metres)
-    # Defaults follow the brief's diagram. Measure the real zone centres with the rviz
-    # "Publish Point" tool (the node prints arena coordinates of clicked points) and update.
-    zone_red: [-8.5, 8.5]
-    zone_blue: [8.5, 8.5]
-    zone_green: [-8.5, -8.5]
-    zone_yellow: [8.5, -8.5]
-    ring: 6.5                    # half-size of the corridor loop (also used when the exit sign isn't seen yet)
+    # ---------------- arena (v2 sheet: ~7 x 10 m squash court, four 1.5 x 1.5 m corner zones)
+    # Frame: origin at the court centre, x across the court (7 m), y along it (10 m), metres.
+    # Zone centres = 0.75 m in from both walls. Check the real ones with the rviz "Publish Point" tool
+    # (the node prints arena coordinates of clicked points) and which colour is in which corner.
+    court_size: [7.0, 10.0]      # [width (x), length (y)] m
+    zone_size: 1.5
+    zone_red: [-2.75, 4.25]
+    zone_blue: [2.75, 4.25]
+    zone_green: [-2.75, -4.25]
+    zone_yellow: [2.75, -4.25]
+    ring: [2.0, 3.5]             # half-sizes of the loop through the zones' inner corners (exit approach,
+                                 #   and the loop repeated while the exit sign hasn't been seen)
 
     # ---------------- search route
     # coverage: planned on the pre-built map at start-up (lanes + gap filling) so the camera sees the
     #           whole search area; check it in rviz (/sar/markers, blue line) with motor power OFF
     # lanes:    the fixed loop + 3 lanes below (fallback; also used if no map arrives)
     route_mode: coverage
-    search_half_size: 5.0        # targets are within +-this of the arena centre (m)
-    drive_half_size: 7.0         # gap-filling moves stay within +-this (m)
+    target_zone_clearance: 0.8   # search area excludes this much around each zone (rules: targets >= 1 m away)
+    target_wall_margin: 0.2      # ... and this strip along the walls
+    drive_wall_margin: 0.4       # gap-filling moves stay this far from the walls (m)
     view_range: 1.5              # posters recognised up to here (m) - set from the range test
     camera_fov_deg: 90.0         # usable horizontal field of view (ZED2 ~110)
     lane_spacings: [1.5, 2.0, 2.5]   # lane patterns tried; the best that fits search_budget is used
+    lane_overrun: 0.0            # lanes end this far past the search area (walled court: 0)
     coverage_target: 0.95        # fraction of the search area the plan must let the camera see
-    search_budget: 720.0         # s the search route may take at nominal_speed
+    search_budget: 240.0         # s the planned search route may take at nominal_speed (aim: exit by 5 min)
     map_wait_timeout: 20.0       # s to wait for /map before starting on the lane route
-    lanes: [-2.5, 0.0, 2.5]      # route_mode lanes: x of the serpentine lanes
-    lane_half_length: 4.0
+    lanes: [-1.75, 0.0, 1.75]    # route_mode lanes: x of the serpentine lanes
+    lane_half_length: 3.0
     custom_route: [0.0]          # route_mode lanes: optional [x1, y1, x2, y2, ...] in arena frame
 
     # ---------------- localisation / frames
@@ -44,37 +51,59 @@ sar_mission:
     replan_period: 1.0
     lookahead: 0.8
 
-    # ---------------- waypoints & timing (s since mission start; hard cap is 20 min = 1200 s)
+    # ---------------- waypoints & timing (s since the car first moves; v2: Tmax = 600 s)
+    # Scoring: exit <= 300 s = 20 time points, then -2 per minute down to 10 at 600 s; no exit by 600 s =
+    # 0 time points and no +5 evacuation bonus. A target is worth 6.67, so searching an extra minute pays if
+    # it finds a target. Plan: search route sized to finish ~4-5 min (search_budget), exit when it's done;
+    # the time budget only forces the exit if the route runs long.
     waypoint_radius: 0.8
-    waypoint_timeout: 40.0
+    exit_zone_radius: 0.25       # final exit waypoint: camera this close to the zone centre (whole car inside)
+    waypoint_timeout: 30.0
     nominal_speed: 0.3           # m/s the car REALLY drives at `speed` - MEASURE (time it over 5 m)
     exit_safety: 1.5             # time budget: leave when elapsed + exit drive time * exit_safety
-    exit_margin: 60.0            #   + exit_margin reaches mission_time_limit (distance from the map)
-    search_time_limit: 1100.0    # backstop only; the time budget above normally decides
-    exit_decision_time: 1020.0   # route done but no exit sign: keep looping until then, then guess
-    mission_time_limit: 1170.0   # hard stop at 19.5 min
-    early_exit_when_all_found: true
+    exit_margin: 20.0            #   + exit_margin reaches exit_deadline (distance from the map)
+    exit_deadline: 540.0         # be inside the exit zone by 9 min (1 min spare before Tmax)
+    search_time_limit: 480.0     # backstop only; the time budget above normally decides
+    exit_decision_time: 450.0    # route done but no exit sign: keep looping until then, then guess
+    mission_time_limit: 590.0    # hard stop just before Tmax = 600 s
+    early_exit_when_all_found: true  # leave as soon as num_targets are confirmed and the exit sign is known
+    num_targets: 12
     fallback_exit_color: ''      # colour to use if the sign is never seen ('' = nearest other zone)
 
     # ---------------- obstacle avoidance (depth camera)
     depth_topic: /zed/zed_node/depth/depth_registered
     depth_info_topic: /zed/zed_node/depth/camera_info
-    camera_height: 0.25          # ZED lens height above the floor (m) - MEASURE
-    obstacle_min_height: 0.05
+    camera_height: 0.18          # ZED lens height (m); 3 Dec RANSAC floor fit: 0.177 (median of 10 frames). Fallback + fit window centre
+    obstacle_min_height: 0.10    # 3 Dec: clear flat floor read 5-7 cm high at 0.4 m; crates/boxes/cones are taller
     obstacle_max_height: 1.0
+    floor_calibration: true      # fit the floor plane at startup (car still, open floor ahead) - fixes a tilted ZED
+    floor_calib_frames: 10       # depth frames to fit (median); ~0.5 s at 15-30 Hz
+    floor_calib_timeout: 10.0    # s; then fall back to a level camera at camera_height
+    floor_max_tilt_deg: 15.0     # reject planes tilted more than this (walls, ramps)
+    floor_height_tolerance: 0.15 # fitted camera height must be within this of camera_height (m)
     car_half_width: 0.30
     clear_dist: 1.2
     stop_dist: 0.45
     speed: 0.5                   # 0.1-0.6 = car's slow throttle
     max_steer: 0.2               # car_control accepts |angular.z| < 0.2
-    steer_gain: 0.5
+    steer_gain: 0.5              # old P-only gain; heading_kp below replaces it
+    # heading PID: angular.z = kp*err + ki*integral(err) + kd*d(err)/dt, err = heading error (rad)
+    # tune live: ros2 param set /sar_mission heading_kp 0.6   (plot /sar/steer_debug: err, P, I, D, out)
+    heading_kp: 0.5
+    heading_ki: 0.3              # tuned 2 Dec: removes the left pull left over after steer_center 92
+    heading_kd: 0.0              # add to damp overshoot / zig-zag
+    heading_i_limit: 0.3         # 3 Dec: I up to 0.09 - holding straight at 0.5 m/s needs ~0.07 right steer
+    heading_i_zone: 0.15         # 3 Dec: integrate only within ~9 deg of the target (no turn wind-up; trim kept)
+    heading_d_alpha: 0.5         # D-term low-pass (1 = unfiltered)
     steer_alpha: 0.4             # steering low-pass (1 = no smoothing)
-    steer_deadband: 0.04         # |angular.z| below this -> straight (~5 deg heading error)
+    steer_deadband: 0.0         # was 0.04 (= ~7 servo units): swallowed the whole trim correction
     steer_hold_time: 0.5         # s before steering may flip direction again
     stuck_time: 5.0
     allow_reverse: false         # set true only if car_control handles negative linear.x
 
     # ---------------- coping with a blurry / noisy camera
+    depth_min_range: 0.3         # ignore depth closer than this (ZED2 min depth; closer = noise / own bumper)
+    depth_blind_fraction: 0.5    # >= this share of the central depth invalid = view blocked -> stop (clear: 0-4 %)
     depth_min_points: 3          # depth pixels needed in a column to believe an obstacle (speckle filter)
     scan_median_frames: 3        # per-beam median over this many depth frames (flicker filter)
     look_pause: 1.5              # s to stop for sharp frames (at each waypoint and every look_interval)
@@ -83,9 +112,19 @@ sar_mission:
     still_speed: 0.05            # m/s below which the car counts as still
 
     # ---------------- targets (poster recognition on the RGB image, position from depth)
+    # Pipeline per frame: DETECT -> size gate -> median depth -> pixel->camera->map (TF at the image
+    # time) -> range gate -> merge into targets (median position, class votes) -> report JSON
+    detector: matcher            # 'matcher' = feature matching on targets_dir JPGs; 'yolo' = trained model
     targets_dir: ''              # reference posters; '' = the package's installed targets/ folder
+    min_match_score: 0.45        # matcher: verification score needed to accept a poster match (0..1)
+    yolo_model: ''               # yolo: path to trained weights (.pt / .onnx / .engine), e.g. ~/models/posters.pt
+    yolo_conf: 0.5               # yolo: minimum box confidence
+    yolo_imgsz: 1280             # yolo: inference size; 1280 keeps far posters visible, 960/640 = faster
+    yolo_device: ''              # yolo: '' = auto, 'cpu', or '0' for the GPU
+    yolo_class_map: ['']         # yolo: only if class names lack survivor/injured/hostage/threat,
+                                 #   e.g. ['person_star=SAFE', 'gunman=THREAT']
     perception_hz: 3.0           # poster + exit star checks per second (runs in a background thread)
-    min_match_score: 0.45        # verification score needed to accept a poster match (0..1)
+    min_poster_px: 40.0          # ignore posters whose longest side is shorter than this (too far to classify)
     max_target_range: 4.0        # ignore matches further than this (m); reliable range is ~2 m at HD720
     target_merge_radius: 0.6
     target_min_observations: 3
@@ -98,3 +137,11 @@ sar_mission:
     # ---------------- output
     cmd_vel_topic: /cmd_vel
     report_dir: ~/sar_reports
+    # Judged answer file: 'x, y, CLASS' per line, most-seen first, at most num_targets lines, cleared
+    # when a run starts. Positions are in the judges' world frame: give the car's start position and
+    # heading in that frame at launch (answer_start_x:=... answer_start_y:=... answer_start_yaw_deg:=...).
+    # Defaults 0/0/0 = the car's own start frame (x forward, y left).
+    answer_file: ~/sar_reports/answers.csv
+    answer_start_x: 0.0
+    answer_start_y: 0.0
+    answer_start_yaw_deg: 0.0
