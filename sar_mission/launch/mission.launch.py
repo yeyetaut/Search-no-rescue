@@ -12,11 +12,22 @@ def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument('config', default_value=default_config),
         DeclareLaunchArgument('start_zone', default_value='green'),
+        DeclareLaunchArgument('start_yaw_deg', default_value='999.0'),       # arena heading; 999 = face centre
+        # the judges' world frame for the answer file: car start position + heading in it (use decimals)
+        DeclareLaunchArgument('answer_start_x', default_value='0.0'),
+        DeclareLaunchArgument('answer_start_y', default_value='0.0'),
+        DeclareLaunchArgument('answer_start_yaw_deg', default_value='0.0'),
         Node(
             package='sar_mission',
             executable='mission',
             name='sar_mission',
             output='screen',
-            parameters=[LaunchConfiguration('config'), {'start_zone': LaunchConfiguration('start_zone')}],
+            parameters=[LaunchConfiguration('config'), {
+                'start_zone': LaunchConfiguration('start_zone'),
+                'start_yaw_deg': LaunchConfiguration('start_yaw_deg'),
+                'answer_start_x': LaunchConfiguration('answer_start_x'),
+                'answer_start_y': LaunchConfiguration('answer_start_y'),
+                'answer_start_yaw_deg': LaunchConfiguration('answer_start_yaw_deg'),
+            }],
         ),
     ])

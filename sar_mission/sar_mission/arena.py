@@ -1,26 +1,57 @@
 """Arena geometry: frames, zone positions and the search route.
 
-Arena frame (from the challenge brief layout): origin at the arena centre, x to the right, y up,
-units in metres. The 20 x 20 m arena spans [-10, 10] in x and y. The 10 x 10 m central search area
-spans [-5, 5]. The four 3 x 3 m start/exit zones sit in the corners:
+Arena frame: origin at the court centre, x across the court (width), y along it (length), metres.
+v2 rules (27 Nov 2026): a ~7 x 10 m court (squash court) with four 1.5 x 1.5 m corner zones, targets at
+least 1 m from any zone:
 
     red (top-left)      blue (top-right)
     green (bottom-left) yellow (bottom-right)
 
-All of this is configurable in config/mission.yaml - measure the real arena on the day.
+All of this is configurable in config/mission.yaml - measure the real court on the day.
 """
 
 import math
-from typing import Dict, List, Sequence, Tuple
+from typing import Dict, List, Sequence, Tuple, Union
+
+import numpy as np
 
 Point = Tuple[float, float]
+Pose = Tuple[float, float, float]
 
-DEFAULT_ZONE_CENTERS: Dict[str, Point] = {
-    'red': (-8.5, 8.5),
-    'blue': (8.5, 8.5),
-    'green': (-8.5, -8.5),
-    'yellow': (8.5, -8.5),
-}
+COURT_WIDTH, COURT_LENGTH, ZONE_SIZE = 7.0, 10.0, 1.5
+
+
+def zone_centers(width: float = COURT_WIDTH, length: float = COURT_LENGTH,
+                 zone_size: float = ZONE_SIZE) -> Dict[str, Point]:
+    hx, hy = width / 2 - zone_size / 2, length / 2 - zone_size / 2
+    return {'red': (-hx, hy), 'blue': (hx, hy), 'green': (-hx, -hy), 'yellow': (hx, -hy)}
+
+
+DEFAULT_ZONE_CENTERS: Dict[str, Point] = zone_centers()
+
+
+def default_ring(width: float = COURT_WIDTH, length: float = COURT_LENGTH, zone_size: float = ZONE_SIZE) -> Point:
+    """Half-sizes of the corridor loop: its corners sit at the inner corners of the zones."""
+    return width / 2 - zone_size, length / 2 - zone_size
+
+
+def _ring(ring: Union[float, Sequence[float]]) -> Point:
+    if isinstance(ring, (int, float)):
+        return float(ring), float(ring)
+    return float(ring[0]), float(ring[1])
+
+
+def in_court(ax, ay, width: float = COURT_WIDTH, length: float = COURT_LENGTH, margin: float = 0.0):
+    """True where (ax, ay) is inside the court, at least `margin` from the walls (works on arrays)."""
+    return (np.abs(ax) <= width / 2 - margin) & (np.abs(ay) <= length / 2 - margin)
+
+
+def in_target_area(ax, ay, width: float = COURT_WIDTH, length: float = COURT_LENGTH,
+                   zone_size: float = ZONE_SIZE, zone_clearance: float = 1.0, wall_margin: float = 0.0):
+    """True where a target may stand: inside the court and at least zone_clearance from every zone."""
+    dx = np.maximum(0.0, (width / 2 - zone_size) - np.abs(ax))    # distance to the nearest zone square
+    dy = np.maximum(0.0, (length / 2 - zone_size) - np.abs(ay))
+    return in_court(ax, ay, width, length, wall_margin) & (np.hypot(dx, dy) >= zone_clearance)
 
 
 def wrap_angle(a: float) -> float:
@@ -28,48 +59,62 @@ def wrap_angle(a: float) -> float:
     return math.atan2(math.sin(a), math.cos(a))
 
 
-class ArenaFrame:
-    """Converts between the robot's odometry frame and the arena frame.
+def to_local(origin: Pose, x: float, y: float) -> Point:
+    """(x, y) expressed in the frame of `origin` (x forward, y left of that pose)."""
+    dx, dy = x - origin[0], y - origin[1]
+    c, s = math.cos(origin[2]), math.sin(origin[2])
+    return c * dx + s * dy, -s * dx + c * dy
 
-    The ZED odometry starts at (0, 0, yaw 0) wherever the camera was switched on, so we only need to
-    know where the robot was (start_xy) and which way it faced (start_yaw) in the arena at that moment.
+
+class ArenaFrame:
+    """Converts between the robot's odometry/map frame and the arena frame.
+
+    Anchored by one pose known in both frames: the car stands at `start_xy` facing `start_yaw` in the
+    arena, and at `odom_pose` in the odometry/map frame. ZED odometry starts at (0, 0, 0), which is the
+    default; with RTAB-Map localization the map pose at the start is used, so the pre-built map may have
+    been recorded from any spot.
     """
 
-    def __init__(self, start_xy: Point, start_yaw: float):
+    def __init__(self, start_xy: Point, start_yaw: float, odom_pose: Pose = (0.0, 0.0, 0.0)):
         self.sx, self.sy = start_xy
         self.syaw = start_yaw
-        self._c, self._s = math.cos(start_yaw), math.sin(start_yaw)
+        self.ox, self.oy, oyaw = odom_pose
+        self.theta = wrap_angle(start_yaw - oyaw)       # rotation odom -> arena
+        self._c, self._s = math.cos(self.theta), math.sin(self.theta)
 
     @classmethod
-    def from_start_zone(cls, zone_center: Point, start_yaw: float = None) -> 'ArenaFrame':
+    def from_start_zone(cls, zone_center: Point, start_yaw: float = None,
+                        odom_pose: Pose = (0.0, 0.0, 0.0)) -> 'ArenaFrame':
         """start_yaw=None means the robot starts facing the arena centre."""
         if start_yaw is None:
             start_yaw = math.atan2(-zone_center[1], -zone_center[0])
-        return cls(zone_center, start_yaw)
+        return cls(zone_center, start_yaw, odom_pose)
 
     def odom_to_arena(self, x: float, y: float, yaw: float = 0.0) -> Tuple[float, float, float]:
+        x, y = x - self.ox, y - self.oy
         ax = self.sx + self._c * x - self._s * y
         ay = self.sy + self._s * x + self._c * y
-        return ax, ay, wrap_angle(yaw + self.syaw)
+        return ax, ay, wrap_angle(yaw + self.theta)
 
     def arena_to_odom(self, ax: float, ay: float) -> Point:
         dx, dy = ax - self.sx, ay - self.sy
-        return self._c * dx + self._s * dy, -self._s * dx + self._c * dy
+        return self.ox + self._c * dx + self._s * dy, self.oy - self._s * dx + self._c * dy
 
 
 def _nearest_index(points: Sequence[Point], p: Point) -> int:
     return min(range(len(points)), key=lambda i: math.dist(points[i], p))
 
 
-def search_route(start: Point, ring: float = 6.5, lanes: Sequence[float] = (-2.5, 0.0, 2.5),
-                 lane_half_length: float = 4.0) -> List[Point]:
+def search_route(start: Point, ring=default_ring(), lanes: Sequence[float] = (-1.75, 0.0, 1.75),
+                 lane_half_length: float = 3.0) -> List[Point]:
     """Default search route, starting from the start zone.
 
-    1. A loop around the central search area in the buffer corridor (square of half-size `ring`),
-       starting at the corner nearest the start zone - the camera sees into the search area from all sides.
-    2. A serpentine through the search area along vertical lanes at x = `lanes`.
+    1. A loop (rectangle of half-sizes `ring` = (rx, ry)) starting at the corner nearest the start zone -
+       the camera sees into the middle of the court from all sides.
+    2. A serpentine along the court (y) on lanes at x = `lanes`.
     """
-    corners = [(-ring, ring), (ring, ring), (ring, -ring), (-ring, -ring)]  # clockwise
+    rx, ry = _ring(ring)
+    corners = [(-rx, ry), (rx, ry), (rx, -ry), (-rx, -ry)]  # clockwise
     i0 = _nearest_index(corners, start)
     loop = [corners[(i0 + k) % 4] for k in range(4)] + [corners[i0]]
 
@@ -85,12 +130,13 @@ def search_route(start: Point, ring: float = 6.5, lanes: Sequence[float] = (-2.5
     return loop + serp
 
 
-def exit_route(current: Point, exit_zone: Point, ring: float = 6.5) -> List[Point]:
-    """Route to the exit zone: go to the buffer-corridor corner in front of the exit zone, then into it.
+def exit_route(current: Point, exit_zone: Point, ring=default_ring()) -> List[Point]:
+    """Route to the exit zone: go to the loop corner in front of the exit zone, then into it.
 
-    The corridor corner is skipped if the robot is already closer to the zone than the corner is.
+    The corner is skipped if the robot is already closer to the zone than the corner is.
     """
-    corner = (math.copysign(ring, exit_zone[0]), math.copysign(ring, exit_zone[1]))
+    rx, ry = _ring(ring)
+    corner = (math.copysign(rx, exit_zone[0]), math.copysign(ry, exit_zone[1]))
     route = []
     if math.dist(current, exit_zone) > math.dist(corner, exit_zone):
         route.append(corner)
