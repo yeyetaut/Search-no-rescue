@@ -1,0 +1,7 @@
+/**:
+    ros__parameters:
+        general:
+            pub_resolution: "CUSTOM"
+            pub_downscale_factor: 2.0
+        object_detection:
+            od_enabled: false

@@ -1,0 +1,37 @@
+--- sar_mission/config/mission.yaml.bak_20261202	2026-12-02 16:26:23.576108769 +0800
++++ sar_mission/config/mission.yaml	2026-12-02 16:26:23.756109849 +0800
+@@ -59,7 +59,7 @@
+     # ---------------- obstacle avoidance (depth camera)
+     depth_topic: /zed/zed_node/depth/depth_registered
+     depth_info_topic: /zed/zed_node/depth/camera_info
+-    camera_height: 0.25          # ZED lens height above the floor (m) - MEASURE
++    camera_height: 0.15          # ZED lens height above the floor (m) - measured 2 Dec from a floor-plane fit
+     obstacle_min_height: 0.05
+     obstacle_max_height: 1.0
+     car_half_width: 0.30
+@@ -71,12 +71,12 @@
+     # heading PID: angular.z = kp*err + ki*integral(err) + kd*d(err)/dt, err = heading error (rad)
+     # tune live: ros2 param set /sar_mission heading_kp 0.6   (plot /sar/steer_debug: err, P, I, D, out)
+     heading_kp: 0.5
+-    heading_ki: 0.0              # add last, small, to remove steady drift on a straight run
++    heading_ki: 0.3              # tuned 2 Dec: removes the left pull left over after steer_center 92
+     heading_kd: 0.0              # add to damp overshoot / zig-zag
+-    heading_i_limit: 0.5         # clamp on the integral (rad*s)
++    heading_i_limit: 0.15         # tuned 2 Dec: caps I at ki*0.15=0.045 so turns overshoot ~7 deg, not 14+
+     heading_d_alpha: 0.5         # D-term low-pass (1 = unfiltered)
+     steer_alpha: 0.4             # steering low-pass (1 = no smoothing)
+-    steer_deadband: 0.04         # |angular.z| below this -> straight (~5 deg heading error)
++    steer_deadband: 0.0         # was 0.04 (= ~7 servo units): swallowed the whole trim correction
+     steer_hold_time: 0.5         # s before steering may flip direction again
+     stuck_time: 5.0
+     allow_reverse: false         # set true only if car_control handles negative linear.x
+--- car_control/launch/car_control.launch.py.bak_20261202	2026-12-02 16:26:23.716109609 +0800
++++ car_control/launch/car_control.launch.py	2026-12-02 16:26:24.036111529 +0800
+@@ -24,6 +24,7 @@
+ 			executable='car_control_test',
+ 			name='car_control_node',
+ 			output='screen',
++			parameters=[{'steer_center': 92}],  # tuned 2 Dec: 97 curves left ~14 deg/m
+ 			# remappings=[('/camera/odom', '/zed/zed_node/odom')]
+ 		
+ 			)
