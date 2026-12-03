@@ -183,11 +183,14 @@ def blind_fraction(depth: np.ndarray, min_range: float = 0.3) -> float:
 
     A clear scene has 0-4 % (3 Dec, live ZED). Something closer than the ZED's minimum depth fills the view
     with invalid pixels; depth_to_scan then sees *nothing* there, so callers treat a high value as 'blind'.
+    The ZED marks 'too far / no match' as +inf: that is open space (e.g. the plain white far wall of the
+    court, ~40 % of the view from a corner, 3 Dec), not a blocked view, so +inf is not counted. 'Too close'
+    is -inf (or a value below min_range); NaN (occluded / unknown) still counts.
     """
     H, W = depth.shape
     c = depth[int(0.25 * H):int(0.9 * H), int(0.25 * W):int(0.75 * W)]
     with np.errstate(invalid='ignore'):
-        bad = ~np.isfinite(c) | (c <= min_range)
+        bad = np.isnan(c) | np.isneginf(c) | (c <= min_range)
     return float(bad.mean())
 
 

@@ -76,6 +76,23 @@ def choose_command(goal_bearing: float, ranges: Sequence[float], angles: Sequenc
 # at max_steer 0.2). A target inside that circle can't be reached going forward - the car orbits it.
 # Reversing with the wheels turned the OTHER way swings the nose towards the target (a 3-point turn).
 
+def blocked_turn_side(goal_bearing: float, ranges: Sequence[float], angles: Sequence[float],
+                      min_bearing: float = math.radians(20.0)) -> int:
+    """Blocked (e.g. nose to a wall): which way the nose should swing while reversing, +1 = left.
+
+    Towards the goal when it is clearly to one side, else towards the more open half of the scan.
+    Reverse with the wheels turned the other way (wheel = -side) to swing the nose that way.
+    """
+    if abs(goal_bearing) >= min_bearing:
+        return 1 if goal_bearing > 0 else -1
+    r = np.nan_to_num(np.asarray(ranges, dtype=np.float32), nan=0.0, posinf=20.0, neginf=0.0)
+    a = np.asarray(angles, dtype=np.float32)
+    left, right = r[a > 0], r[a < 0]
+    lm = float(np.median(left)) if left.size else 0.0
+    rm = float(np.median(right)) if right.size else 0.0
+    return 1 if lm >= rm else -1
+
+
 def turn_center(x: float, y: float, yaw: float, radius: float, side: int) -> Tuple[float, float]:
     """Centre of the full-lock circle; side +1 = turning left, -1 = right."""
     return x - side * radius * math.sin(yaw), y + side * radius * math.cos(yaw)

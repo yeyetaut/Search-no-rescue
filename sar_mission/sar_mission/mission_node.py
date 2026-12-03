@@ -20,9 +20,11 @@ Perception (poster recognition + exit star) runs in a background thread on the l
 the ~0.1-0.4 s it takes per frame never stalls the 10 Hz drive loop.
 """
 
+import dataclasses
 import json
 import math
 import os
+import signal
 import threading
 import time
 from collections import deque
@@ -43,15 +45,16 @@ from std_msgs.msg import Float32MultiArray, String
 from tf2_ros import Buffer, TransformListener
 from visualization_msgs.msg import Marker, MarkerArray
 
-from sar_mission.arena import (ArenaFrame, default_ring, exit_route, in_court, in_target_area, search_route,
+from sar_mission.arena import (ArenaFrame, court_wall_ranges, default_ring, exit_route, in_court, in_target_area, search_route,
                                to_local, wrap_angle, zone_centers)
-from sar_mission.avoidance import (AvoidParams, HeadingPID, SteeringFilter, arc_pose, choose_command,
+from sar_mission.avoidance import (blocked_turn_side, AvoidParams, HeadingPID, SteeringFilter, arc_pose, choose_command,
                                    reverse_turn_done, reverse_turn_side)
 from sar_mission.coverage import (CoverageGrid, CoverageParams, distance_field, exit_time_needed,
                                   field_distance, plan_coverage)
 from sar_mission.depth_scan import FloorCalibrator, FloorPlane, blind_fraction, depth_to_scan
 from sar_mission.exit_star import ExitLatch, detect_star_on_poster, detect_stars
 from sar_mission.planner import GridPlanner, lookahead_point
+from sar_mission.semantic_map import save_semantic_map
 from sar_mission.detectors import make_detector
 from sar_mission.target_matcher import depth_at, pixel_to_camera
 from sar_mission.targets import TargetRegistry
@@ -84,6 +87,15 @@ class MissionNode(Node):
         self.pose_source = P('pose_source', 'odom')
         self.odom_frame = P('odom_frame', 'odom')
         self.base_frame = P('base_frame', 'zed_camera_link')
+        # map_mode 'prebuilt': /map was recorded before the run (RTAB-Map localization mode)
+        # map_mode 'live':     /map is built during this run (RTAB-Map SLAM, fresh database): it starts
+        #                      empty and grows, so the search starts on the lane route at once, A* runs on
+        #                      whatever has been mapped so far, and the semantic map is saved for the bonus
+        self.map_mode = P('map_mode', 'prebuilt')
+        self.live_map = self.map_mode == 'live'
+        self.unknown_cost = P('unknown_cost', 3.0)            # A* cost of an unmapped cell (known free = 1)
+        self.semantic_map_period = P('semantic_map_period', 10.0)
+        self.zone_refresh_period = P('zone_refresh_period', 10.0)   # live map: rebuild exit distances
         # --- arena (v2: ~7 x 10 m court, 1.5 m corner zones; arena frame = court centre, x across, y along)
         self.court_w, self.court_l = (float(v) for v in P('court_size', [7.0, 10.0]))
         self.zone_size = float(P('zone_size', 1.5))
@@ -107,6 +119,10 @@ class MissionNode(Node):
                                       P('lane_half_length', 3.0))
         # --- coverage search on the pre-built map (route_mode 'lanes' = the fixed route above)
         self.route_mode = P('route_mode', 'coverage') if len(custom) < 2 else 'custom'   # a custom route wins
+        if self.live_map and self.route_mode == 'coverage':
+            # coverage planning needs the whole map up front; a live map is empty at the start
+            self.get_logger().warn('map_mode live: no map yet to plan coverage on - using the lane route')
+            self.route_mode = 'lanes'
         self.target_zone_clearance = P('target_zone_clearance', 0.8)  # targets are >= 1 m from zones (rules)
         self.target_wall_margin = P('target_wall_margin', 0.2)        # standees can't be inside the wall
         self.drive_wall_margin = P('drive_wall_margin', 0.4)          # gap-filling moves stay this far from walls
@@ -199,6 +215,15 @@ class MissionNode(Node):
         self.three_point_min_bearing = math.radians(P('three_point_min_bearing_deg', 60.0))
         self.max_reverse_dist = P('max_reverse_dist', 1.2)    # m per reverse
         self.stuck_reverse_dist = P('stuck_reverse_dist', 0.5)
+        # nose to a wall / obstacle ('blocked'): reverse at once, swinging towards the goal, instead of
+        # waiting stuck_time and then backing out straight (the car sat at the front wall for 90 s, 3 Dec)
+        self.blocked_reverse_after = P('blocked_reverse_after', 1.0)    # s blocked before reversing
+        self.max_blocked_reverses = P('max_blocked_reverses_per_waypoint', 4)
+        # virtual court walls merged into the depth scan: a plain wall can give no depth at all (3 Dec)
+        self.virtual_walls = P('virtual_walls', True)
+        self.virtual_wall_inset = P('virtual_wall_inset', 0.0)          # m; > 0 pulls the walls in
+        # the plain end walls: visual tracking drifts with the camera close to them (3 Dec, run 5)
+        self.virtual_end_wall_inset = P('virtual_end_wall_inset', 0.0)
         self.reverse_startup = P('reverse_startup_s', 3.0)    # ESC brake -> reverse takes 1.3-2.6 s (3 Dec)
         self.max_reverse_turns = P('max_reverse_turns_per_waypoint', 3)
         self.car_rear_offset = P('car_rear_offset', 0.45)     # camera -> rear bumper (m) - MEASURE
@@ -222,6 +247,8 @@ class MissionNode(Node):
         self.progress_ref = None      # (time, x, y) for stuck detection
         self.reversing = None         # active reverse manoeuvre (dict), see start_reverse()
         self.reverse_turns_used = 0   # 3-point turns at the current waypoint
+        self.blocked_since = None     # time the avoidance first reported 'blocked'
+        self.blocked_reverses = 0     # blocked -> reverse manoeuvres at the current waypoint
         self.mode = ''
         self.report_path = None
         self.planner = None           # GridPlanner built from the map
@@ -240,6 +267,10 @@ class MissionNode(Node):
         self.exit_need = None         # s to keep in reserve for the exit drive
         self.last_budget_check = 0.0
         self.last_budget_log = 0.0
+        self.last_map = None          # latest OccupancyGrid (live map: saved as the semantic map)
+        self.last_zone_refresh = 0.0
+        self.trail = []               # car path in the map frame, for the semantic map picture
+        self.map_prefix = os.path.join(self.report_dir, time.strftime('sar_map_%Y%m%d_%H%M%S'))
         self.bridge = CvBridge()
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
@@ -262,11 +293,23 @@ class MissionNode(Node):
         self.steer_debug_pub = self.create_publisher(Float32MultiArray, '/sar/steer_debug', 10)
         self.create_timer(0.1, self.control_loop)
         self.create_timer(2.0, self.publish_report)
+        if self.live_map:
+            if self.pose_source != 'tf' or self.odom_frame != 'map':
+                self.get_logger().warn('map_mode live works best with pose_source: tf, odom_frame: map '
+                                       '(pose from the SLAM map, corrected by loop closures)')
+            if not self.use_planner:
+                self.get_logger().warn('map_mode live with use_global_planner false: /map is not '
+                                       'subscribed, so no semantic map will be saved')
+            # saved during the run too, so a crash or an e-stop still leaves a map on board
+            self.create_timer(self.semantic_map_period, self.save_semantic_map)
         threading.Thread(target=self.perception_loop, daemon=True).start()
         self.get_logger().info(f'Start zone {self.start_zone}, {len(self.route)} search waypoints: {self.route}')
 
     def _param(self, name, default):
-        self.declare_parameter(name, default)
+        # a setting may be read in more than one place (e.g. allow_reverse): declare it only once,
+        # ROS raises ParameterAlreadyDeclaredException on the second declare
+        if not self.has_parameter(name):
+            self.declare_parameter(name, default)
         return self.get_parameter(name).value
 
     LIVE_PID_PARAMS = {'heading_kp': 'kp', 'heading_ki': 'ki', 'heading_kd': 'kd',
@@ -303,12 +346,19 @@ class MissionNode(Node):
 
     def on_map(self, msg: OccupancyGrid):
         i = msg.info
+        if i.width == 0 or i.height == 0:
+            return                       # a live map can be empty for the first second
+        self.last_map = msg
         self.planner = GridPlanner(msg.data, i.width, i.height, i.resolution,
                                    (i.origin.position.x, i.origin.position.y),
-                                   self.inflation_radius, self.plan_resolution)
+                                   self.inflation_radius, self.plan_resolution, unknown_cost=self.unknown_cost)
         self.path_wp = -1  # force replan on the new map
-        if self.cov_grid is None:
-            self.get_logger().info(f'Map received: {i.width * i.resolution:.1f} x {i.height * i.resolution:.1f} m')
+        now = time.monotonic()
+        if self.cov_grid is None or (self.live_map and now - self.last_zone_refresh >= self.zone_refresh_period):
+            if self.cov_grid is None:
+                self.get_logger().info(f'Map received ({self.map_mode}): '
+                                       f'{i.width * i.resolution:.1f} x {i.height * i.resolution:.1f} m')
+            self.last_zone_refresh = now
             self.build_zone_distances()
         if self.route_mode == 'coverage' and not self.coverage_planned and self.arena_anchored:
             self.plan_coverage_route()
@@ -562,6 +612,9 @@ class MissionNode(Node):
         if self.pose_source == 'tf':
             self.update_pose_from_tf()
         self.update_speed_estimate()
+        if self.t0 is not None and self.pose is not None and (
+                not self.trail or math.dist(self.trail[-1], self.pose[:2]) > 0.2):
+            self.trail.append((float(self.pose[0]), float(self.pose[1])))
         if self.state == 'DONE':
             self.send(0.0, 0.0)
             return
@@ -681,6 +734,7 @@ class MissionNode(Node):
         self.set_state('DONE')
         self.get_logger().info(f'MISSION DONE ({why}) at t={self.elapsed():.0f}s')
         self.publish_report()
+        self.save_semantic_map(final=True)
         self.get_logger().info('FINAL REPORT:\n' + self.report_json())
 
     def set_state(self, s: str):
@@ -735,7 +789,14 @@ class MissionNode(Node):
                 self.reverse_turns_used += 1
                 return
         bearing = wrap_angle(math.atan2(ty - y, tx - x) - yaw)
-        v, _, mode, heading = choose_command(bearing, self.scan[0], self.scan[1], self.avoid)
+        ranges, angles = self.scan_with_walls()
+        # near the waypoint only the stretch up to it must be clear: a zone centre is 0.75 m from two
+        # walls, and asking for the full clear_dist there would make the car swerve away from the zone
+        avoid = self.avoid
+        need = math.dist(goal, (x, y)) + avoid.stop_dist
+        if need < avoid.clear_dist:
+            avoid = dataclasses.replace(avoid, clear_dist=need)
+        v, _, mode, heading = choose_command(bearing, ranges, angles, avoid)
         if mode != self.mode:
             self.get_logger().info(f'Drive mode: {mode}')
             self.mode = mode
@@ -743,12 +804,49 @@ class MissionNode(Node):
         if mode == 'blocked':
             steer = 0.0
             self.heading_pid.soft_reset()
+            if self.reverse_when_blocked(now, bearing, ranges, angles):
+                return
         else:
+            self.blocked_since = None
             steer = self.steer_filter(self.heading_pid(heading, now), now)
             self.publish_steer_debug(heading, steer)
         if self.check_stuck(now, v, steer):
             return                        # started reversing or skipped the waypoint
         self.send(v, steer)
+
+    def scan_with_walls(self):
+        """Depth scan, with the court walls added as obstacles (virtual_walls)."""
+        ranges, angles = self.scan[0], self.scan[1]
+        if not self.virtual_walls:
+            return ranges, angles
+        ax, ay, ayaw = self.arena_pose()
+        if not in_court(ax, ay, self.court_w, self.court_l, -0.5):
+            # well outside the court: the arena frame is off (wrong start zone / pose jump), don't trust it
+            self.get_logger().warn(f'Pose ({ax:.1f}, {ay:.1f}) is outside the court: virtual walls off',
+                                   throttle_duration_sec=5.0)
+            return ranges, angles
+        final_exit = self.state == 'EXIT' and self.wp_index == len(self.route) - 1
+        end_inset = 0.0 if final_exit else self.virtual_end_wall_inset   # the exit zone is near an end wall
+        walls = court_wall_ranges(ax, ay, ayaw, angles, self.court_w, self.court_l, self.virtual_wall_inset,
+                                  end_inset=end_inset)
+        return np.minimum(np.nan_to_num(ranges, nan=np.inf), walls), angles
+
+    def reverse_when_blocked(self, now: float, bearing: float, ranges, angles) -> bool:
+        """Blocked for blocked_reverse_after s: back out at full lock so the nose swings towards the goal
+        (or the open side). True if a reverse started."""
+        if not self.allow_reverse or self.blocked_reverses >= self.max_blocked_reverses:
+            return False                  # check_stuck skips the waypoint after stuck_time
+        self.blocked_since = self.blocked_since or now
+        if now - self.blocked_since < self.blocked_reverse_after:
+            return False
+        self.blocked_since = None
+        side = blocked_turn_side(bearing, ranges, angles)
+        if not self.start_reverse(now, wheel=-side, side=0, dist=self.max_reverse_dist,
+                                  why=f'Blocked ahead ({self.blocked_reverses + 1}/{self.max_blocked_reverses}), '
+                                      f'swinging {"left" if side > 0 else "right"}'):
+            return False
+        self.blocked_reverses += 1
+        return True
 
     def publish_steer_debug(self, error, out):
         """/sar/steer_debug = [heading error (rad), P, I, D, steering sent] - plot with rqt_plot."""
@@ -834,6 +932,8 @@ class MissionNode(Node):
         if self.look_pause > 0:
             self.start_pause(time.monotonic())
         self.reverse_turns_used = 0
+        self.blocked_reverses = 0
+        self.blocked_since = None
         self.wp_index += 1
         self.wp_start = time.monotonic()
         self.progress_ref = None
@@ -906,6 +1006,35 @@ class MissionNode(Node):
         self.write_answers()
         self.publish_markers(json.loads(js)['targets'])
 
+    def save_semantic_map(self, final: bool = False):
+        """Live SLAM only: save the map built during this run with every target's class and location."""
+        if not self.live_map or self.t0 is None:
+            return
+        msg = self.last_map
+        if msg is None:
+            if final:
+                self.get_logger().error('No /map received from RTAB-Map: semantic map NOT saved')
+            return
+        i = msg.info
+        grid = dict(data=msg.data, width=i.width, height=i.height, resolution=i.resolution,
+                    origin=(i.origin.position.x, i.origin.position.y, yaw_from_quat(i.origin.orientation)))
+        with self.registry_lock:
+            targets = self.registry.report()
+        try:
+            paths = save_semantic_map(
+                self.map_prefix, grid, targets, self.trail,
+                to_world=self.to_answer_frame if self.start_pose is not None else None,
+                extra=dict(map_frame=msg.header.frame_id, exit_color=self.exit_color, state=self.state,
+                           elapsed_s=round(self.elapsed(), 1), start_zone=self.start_zone,
+                           world_frame=f'judges\' world frame (world_x, world_y): car started at '
+                                       f'({self.answer_start[0]:.2f}, {self.answer_start[1]:.2f}) heading '
+                                       f'{math.degrees(self.answer_start[2]):.0f} deg'))
+        except Exception as e:  # noqa: BLE001 - never lose the run over a file write
+            self.get_logger().error(f'semantic map save failed: {e}')
+            return
+        if final:
+            self.get_logger().info(f'Semantic map saved ({len(targets)} targets): ' + ', '.join(paths))
+
     def publish_markers(self, targets):
         arr = MarkerArray()
         stamp = self.get_clock().now().to_msg()
@@ -949,10 +1078,14 @@ def main(args=None):
     except KeyboardInterrupt:
         pass
     finally:
+        # Ctrl-C usually arrives twice (the terminal signals the whole process group and ros2 launch
+        # forwards it again): ignore the repeats so the stop commands, report and map save finish
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
         for _ in range(5):
             node.send(0.0, 0.0)
         if node.t0 is not None:
             node.publish_report()
+            node.save_semantic_map(final=True)
             print(node.report_json())
         node.destroy_node()
         if rclpy.ok():

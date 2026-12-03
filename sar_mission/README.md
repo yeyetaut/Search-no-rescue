@@ -161,6 +161,87 @@ requires).
 
 Without a map: `pose_source:=odom odom_frame:=odom use_global_planner:=false` (reactive only, drifts).
 
+## Live SLAM (no pre-built map; mapping bonus)
+
+RTAB-Map builds a **new map during the run** instead of loading one, so steps 1-2 are not needed. The
+scoring sheet gives +5 for a map built on board during the scored run that marks each target's class
+and location; a map recorded before the run does not count.
+
+Put the car in its start corner **first**, then start everything, and don't move the car by hand while the
+ZED runs (carrying it made the ZED odometry jump 60 m on 3 Dec; restart the ZED after moving the car).
+
+```bash
+ros2 launch zed_wrapper zed_camera.launch.py camera_model:=zed2 publish_map_tf:=false   ros_params_override_path:=$HOME/tune/zed_tune.yaml       # publish_map_tf:=false: RTAB-Map owns map -> odom
+remote_control                                    # then press reset on the Arduino
+ros2 launch car_control car_control.launch.py     # motor power ON
+ros2 launch sar_mission live_slam.launch.py start_zone:=yellow start_yaw_deg:=90.0
+```
+
+- `start_yaw_deg`: the car's heading in the arena frame (x across, y along the court). 90 = facing up the court.
+- `mission:=false rviz:=true` only builds the map (the car doesn't drive), to check the grid first.
+- `camera_height:=0.18` sets the floor height for RTAB-Map's grid (keep it equal to `camera_height` in
+  `mission.yaml`).
+
+What changes with `map_mode: live` (`config/live_slam.yaml`, loaded on top of `mission.yaml`):
+- The car starts at once on the lane route (`route_mode: lanes`, or `custom_route`): coverage planning
+  needs the whole map up front. The live route keeps 2 m from the end walls and uses 2 lanes 3.5 m apart
+  (U-turns without reversing).
+- Pose comes from TF `map -> zed_camera_link`; the map frame starts at the car's start pose. The map is on
+  `/rtabmap/map` (zed_wrapper's rtabmap.launch.py runs RTAB-Map in the `rtabmap` namespace).
+- A* runs on what has been mapped so far; unmapped cells are allowed (`unknown_cost: 1.5`), and the depth
+  avoidance handles obstacles not yet in the map. Exit distances are rebuilt every 10 s as the map grows.
+- **Semantic map** saved to `~/sar_reports/` every 10 s and at the end (also on Ctrl-C):
+  `sar_map_<time>.pgm/.yaml` (the grid), `sar_map_<time>_semantic.json` (each target's class, map x, y and
+  judges' world x, y), `sar_map_<time>_semantic.png` (map with the targets, start pose and path drawn).
+  RTAB-Map's database is kept as `~/sar_reports/live_map_<time>.db`.
+
+Walls (all modes, `mission.yaml`):
+- **Virtual court walls** (`virtual_walls`): the court walls, from `court_size` and the car's pose, are added
+  to the depth scan, because a plain wall can give the ZED no depth at all. `virtual_end_wall_inset` pulls the
+  end walls in further (0.5 m in live mode; off on the final drive into the exit zone).
+- **Blocked -> reverse** (`blocked_reverse_after`, `max_blocked_reverses_per_waypoint`): nose to a wall, the
+  car backs out at full lock towards the goal side after 1 s instead of sitting there.
+- Near a waypoint only the stretch up to it must be clear, so the car still drives into a corner exit zone.
+
+### Live SLAM test results (3 Dec, empty squash court, yellow start)
+| Run | Result |
+|---|---|
+| 4 | Mapped the court well in 3 min; got stuck nose-to-wall at the front wall for 90 s (no reversing yet) |
+| 5 | Reversing worked, no wall contact. The ZED position went 2.4 m *through* the plain front wall while the car manoeuvred close to it, heading off ~40 deg, then it got lost and stuck. RTAB-Map rejected its own (correct) loop closures because they disagreed with the ZED odometry |
+| 6 | Route kept 2 m from the end walls: no drift at the front wall. **Hit the glass back wall** near the end of the run, driving forwards (see Known issues) |
+
+## Known issues (open)
+
+1. **Glass back wall: the car drives into it (3 Dec run 6).** Near the end of the run the car drove forwards
+   into the glass back wall while its pose said it was ~4.5 m away (it logged "Blocked ahead" twice while
+   facing the wall). Two failures stack up:
+   - the ZED's depth sees *through* glass, so depth avoidance can't stop it, and
+   - the glass reflects the court, which most likely corrupts the ZED's visual odometry near it, so the
+     virtual walls (which depend on the pose) are in the wrong place too.
+
+   Ideas, not done yet:
+   - **Impact / stall detection** that doesn't need the pose: a jolt on the ZED accelerometer, or forward
+     speed commanded but the car not moving, triggers an immediate stop + reverse. Today `stuck_time` lets it
+     push for 5 s. (A 10 m/s^2 jolt threshold missed this hit; 6 m/s^2 fires on normal driving.)
+   - Keep the route further from the glass end (3 m instead of 2 m).
+   - Measure the effect: drive slowly straight at the glass from a known distance and compare the pose with
+     the real distance.
+   - Check whether the challenge arena has a glass wall at all (a taped area wouldn't).
+2. **Visual odometry drifts near plain walls** (run 5). Keep the camera away from plain walls; side walls with
+   scuff marks track fine. Targets and obstacles on challenge day will add texture.
+3. **Jetson CPU load.** RTAB-Map took 1.1-1.7 s per 1 s update (now lighter: half-resolution features), and
+   the mission node often logs "Depth scan stale - stopping" (16-63 times per run). On a fully mapped court one
+   A* plan takes ~0.9 s on the Jetson, long enough to stall the control loop. With no joystick receiver plugged
+   in, `joy_node` uses ~70 % of a core retrying the device (plug it in, or stop `joy_node`); also no manual
+   override then. The crash reporter `whoopsie` used a core on old reports in `/var/crash`.
+4. **`mission.launch.py` very likely ignores `start_zone` / `start_yaw_deg` on Foxy**: launch-dict (and `-p`)
+   parameters lose to the `sar_mission:` keys in `mission.yaml`. `live_slam.launch.py` works around it by writing
+   the per-run values to a node-keyed yaml loaded last; `mission.launch.py` still needs the same fix.
+5. **Start-pose anchoring** assumes the car stands at the zone centre (0.75 m from both walls). On 3 Dec it
+   stood closer to the side wall, which shifts the virtual walls by the same amount.
+6. **Floor calibration fails in the corner** (no depth on the shiny floor near the car), so it falls back to a
+   level camera; low obstacles (< ~20 cm) may be missed if the camera is pitched down.
+
 ## Tuning the PIDs (before the first mission run)
 There are two loops. Gains can be changed live with `ros2 param set`, so you don't need to restart.
 - **Heading PID** (`heading_kp/ki/kd` in `config/mission.yaml`): heading error (rad) → `angular.z`.

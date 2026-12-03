@@ -54,6 +54,26 @@ def in_target_area(ax, ay, width: float = COURT_WIDTH, length: float = COURT_LEN
     return in_court(ax, ay, width, length, wall_margin) & (np.hypot(dx, dy) >= zone_clearance)
 
 
+def court_wall_ranges(ax: float, ay: float, ayaw: float, angles, width: float = COURT_WIDTH,
+                      length: float = COURT_LENGTH, inset: float = 0.0, max_range: float = 20.0,
+                      end_inset: float = 0.0) -> np.ndarray:
+    """Distance (m) from (ax, ay) along each scan beam to the court wall, in the arena frame.
+
+    angles: beam directions relative to the heading ayaw (left positive), as from depth_to_scan.
+    A plain wall can give the ZED no depth at all (3 Dec), so these 'virtual walls' are merged into the
+    depth scan: the walls never move and the pose is known. inset > 0 pulls the walls in (pose error margin);
+    end_inset pulls in only the end walls (y = +-length/2), which are plain and make the ZED lose tracking
+    up close (3 Dec), so the car turns away from them earlier.
+    """
+    a = ayaw + np.asarray(angles, dtype=np.float64)
+    c, s = np.cos(a), np.sin(a)
+    hx, hy = width / 2 - inset, length / 2 - inset - end_inset
+    with np.errstate(divide='ignore', invalid='ignore'):
+        tx = np.where(c > 1e-9, (hx - ax) / c, np.where(c < -1e-9, (-hx - ax) / c, np.inf))
+        ty = np.where(s > 1e-9, (hy - ay) / s, np.where(s < -1e-9, (-hy - ay) / s, np.inf))
+    return np.clip(np.minimum(tx, ty), 0.0, max_range).astype(np.float32)
+
+
 def wrap_angle(a: float) -> float:
     """Wrap an angle to (-pi, pi]."""
     return math.atan2(math.sin(a), math.cos(a))
