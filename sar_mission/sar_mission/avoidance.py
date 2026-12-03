@@ -219,3 +219,72 @@ class SteeringFilter:
 
 def _sign(x: float) -> int:
     return (x > 0) - (x < 0)
+
+
+# ---------------------------------------------------------------- impacts (glass, 3 Dec)
+# The ZED sees through glass and the glass reflections corrupt the pose, so neither the depth scan nor the
+# virtual walls stop the car at a glass wall. Hitting something shows up without the pose being right:
+# forward speed is commanded but the car stops moving.
+
+class StallDetector:
+    """Forward commanded but not moving.
+
+    'impact':   the car was moving (>= moving_speed) and then stopped (< stopped_speed) for impact_time while
+                forward was still commanded - it ran into something.
+    'no start': forward commanded for start_grace (the ESC needs ~1-1.7 s to get going) without ever moving.
+    Call update() every control tick; it resets whenever forward isn't commanded (pauses, reversing).
+    """
+
+    def __init__(self, moving_speed: float = 0.15, stopped_speed: float = 0.05, impact_time: float = 0.6,
+                 start_grace: float = 2.5):
+        self.moving_speed, self.stopped_speed = moving_speed, stopped_speed
+        self.impact_time, self.start_grace = impact_time, start_grace
+        self.reset()
+
+    def reset(self):
+        self.cmd_since = None
+        self.slow_since = None
+        self.was_moving = False
+
+    def update(self, now: float, forward_cmd: bool, speed: float):
+        if not forward_cmd:
+            self.reset()
+            return None
+        if self.cmd_since is None:
+            self.cmd_since = now
+        if speed >= self.moving_speed:
+            self.was_moving = True
+            self.slow_since = None
+            return None
+        if speed >= self.stopped_speed:
+            self.slow_since = None
+            return None
+        if self.slow_since is None:
+            self.slow_since = now
+        if now - self.slow_since < self.impact_time:
+            return None
+        if self.was_moving:
+            return 'impact'
+        if now - self.cmd_since >= self.start_grace:
+            return 'no start'
+        return None
+
+
+def obstacle_ranges(x: float, y: float, yaw: float, angles: Sequence[float], points: Sequence[Tuple[float, float]],
+                    radius: float, max_range: float = 20.0) -> np.ndarray:
+    """Distance along each scan beam (angles relative to yaw, left positive) to the nearest of a set of
+    circular obstacles (e.g. where the car hit something it couldn't see). inf where a beam misses them all."""
+    a = yaw + np.asarray(angles, dtype=np.float64)
+    c, s = np.cos(a), np.sin(a)
+    out = np.full(a.shape, np.inf)
+    for px, py in points:
+        dx, dy = px - x, py - y
+        if math.hypot(dx, dy) - radius > max_range:
+            continue
+        along = dx * c + dy * s                       # distance along the beam to the closest approach
+        perp2 = (dx * dx + dy * dy) - along * along
+        hit = (along > 0) & (perp2 <= radius * radius)
+        d = along - np.sqrt(np.maximum(0.0, radius * radius - perp2))
+        d = np.where(hit, np.maximum(d, 0.0), np.inf)
+        out = np.minimum(out, d)
+    return out.astype(np.float32)

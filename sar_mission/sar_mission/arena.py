@@ -56,22 +56,61 @@ def in_target_area(ax, ay, width: float = COURT_WIDTH, length: float = COURT_LEN
 
 def court_wall_ranges(ax: float, ay: float, ayaw: float, angles, width: float = COURT_WIDTH,
                       length: float = COURT_LENGTH, inset: float = 0.0, max_range: float = 20.0,
-                      end_inset: float = 0.0) -> np.ndarray:
+                      end_inset: float = 0.0, wall_insets: Sequence[float] = (0.0, 0.0, 0.0, 0.0)) -> np.ndarray:
     """Distance (m) from (ax, ay) along each scan beam to the court wall, in the arena frame.
 
     angles: beam directions relative to the heading ayaw (left positive), as from depth_to_scan.
     A plain wall can give the ZED no depth at all (3 Dec), so these 'virtual walls' are merged into the
     depth scan: the walls never move and the pose is known. inset > 0 pulls the walls in (pose error margin);
     end_inset pulls in only the end walls (y = +-length/2), which are plain and make the ZED lose tracking
-    up close (3 Dec), so the car turns away from them earlier.
+    up close (3 Dec), so the car turns away from them earlier. wall_insets adds a per-wall pull-in in the
+    order (-x, +x, -y, +y), e.g. for the glass wall.
     """
     a = ayaw + np.asarray(angles, dtype=np.float64)
     c, s = np.cos(a), np.sin(a)
-    hx, hy = width / 2 - inset, length / 2 - inset - end_inset
+    xn, xp, yn, yp = (float(v) for v in wall_insets)
+    hxn, hxp = width / 2 - inset - xn, width / 2 - inset - xp
+    hyn, hyp = length / 2 - inset - end_inset - yn, length / 2 - inset - end_inset - yp
     with np.errstate(divide='ignore', invalid='ignore'):
-        tx = np.where(c > 1e-9, (hx - ax) / c, np.where(c < -1e-9, (-hx - ax) / c, np.inf))
-        ty = np.where(s > 1e-9, (hy - ay) / s, np.where(s < -1e-9, (-hy - ay) / s, np.inf))
+        tx = np.where(c > 1e-9, (hxp - ax) / c, np.where(c < -1e-9, (-hxn - ax) / c, np.inf))
+        ty = np.where(s > 1e-9, (hyp - ay) / s, np.where(s < -1e-9, (-hyn - ay) / s, np.inf))
     return np.clip(np.minimum(tx, ty), 0.0, max_range).astype(np.float32)
+
+
+WALLS = ('-x', '+x', '-y', '+y')     # arena walls: x = -width/2, x = +width/2, y = -length/2, y = +length/2
+
+
+def wall_insets_for(wall: str, inset: float) -> Tuple[float, float, float, float]:
+    """(-x, +x, -y, +y) insets with `inset` on one named wall ('' = none)."""
+    out = [0.0, 0.0, 0.0, 0.0]
+    if wall:
+        if wall not in WALLS:
+            raise ValueError(f'unknown wall {wall!r}: use one of {WALLS} or ""')
+        out[WALLS.index(wall)] = inset
+    return tuple(out)
+
+
+def keep_route_off_wall(route: Sequence[Point], wall: str, margin: float, width: float = COURT_WIDTH,
+                        length: float = COURT_LENGTH) -> List[Point]:
+    """Move waypoints so they stay at least `margin` from one wall (e.g. the glass wall: depth sees through
+    it and its reflections corrupt the visual odometry, 3 Dec). Consecutive duplicates are dropped."""
+    if not wall:
+        return list(route)
+    if wall not in WALLS:
+        raise ValueError(f'unknown wall {wall!r}: use one of {WALLS} or ""')
+    out: List[Point] = []
+    for x, y in route:
+        if wall == '-x':
+            x = max(x, -width / 2 + margin)
+        elif wall == '+x':
+            x = min(x, width / 2 - margin)
+        elif wall == '-y':
+            y = max(y, -length / 2 + margin)
+        else:
+            y = min(y, length / 2 - margin)
+        if not out or math.dist(out[-1], (x, y)) > 1e-6:
+            out.append((x, y))
+    return out
 
 
 def wrap_angle(a: float) -> float:
