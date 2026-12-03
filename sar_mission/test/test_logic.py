@@ -361,3 +361,66 @@ def test_three_point_turn_stops_orbiting_a_close_waypoint():
     assert t is not None and t < 15.0
     assert _drive_to((-0.5, -1.2), three_point=True) is not None     # behind-right too
     assert _drive_to((4.0, 0.5), three_point=True) == _drive_to((4.0, 0.5), three_point=False)  # no reverse
+
+
+# ---------------------------------------------------------------- virtual walls + blocked reversing (3 Dec)
+def test_court_wall_ranges_from_the_centre():
+    from sar_mission.arena import court_wall_ranges
+    # at the centre of a 7 x 10 court facing +y (along the court): ahead 5 m, left/right 3.5 m, behind 5 m
+    r = court_wall_ranges(0.0, 0.0, math.pi / 2, [0.0, math.pi / 2, -math.pi / 2, math.pi], 7.0, 10.0)
+    assert np.allclose(r, [5.0, 3.5, 3.5, 5.0], atol=1e-5)
+    # diagonal beam hits the nearer wall; inset pulls the walls in
+    r = court_wall_ranges(3.0, 0.0, 0.0, [0.0], 7.0, 10.0, inset=0.2)
+    assert math.isclose(float(r[0]), 0.3, abs_tol=1e-5)
+
+
+def test_virtual_wall_blocks_when_depth_sees_nothing():
+    """A plain wall 0.4 m ahead gives the ZED no depth (+inf); the virtual wall still stops the car."""
+    from sar_mission.arena import court_wall_ranges
+    angles = np.radians(np.linspace(-45, 45, 91)).astype(np.float32)
+    depth = np.full(angles.shape, np.inf, dtype=np.float32)
+    walls = court_wall_ranges(0.0, 4.6, math.pi / 2, angles, 7.0, 10.0)      # 0.4 m from the front wall
+    v, _, mode, _ = choose_command(0.0, np.minimum(depth, walls), angles, AvoidParams())
+    assert mode == 'blocked' and v == 0.0
+    v, _, mode, _ = choose_command(0.0, depth, angles, AvoidParams())        # depth alone: drives on
+    assert mode == 'clear' and v > 0
+
+
+def test_blocked_turn_side_prefers_goal_then_open_side():
+    from sar_mission.avoidance import blocked_turn_side
+    angles = np.radians(np.linspace(-45, 45, 91)).astype(np.float32)
+    ranges = np.where(angles < 0, 3.0, 0.4).astype(np.float32)               # open on the right
+    assert blocked_turn_side(math.radians(60), ranges, angles) == 1           # goal clearly left: swing left
+    assert blocked_turn_side(math.radians(-60), ranges, angles) == -1
+    assert blocked_turn_side(0.0, ranges, angles) == -1                       # goal ahead: open side (right)
+    assert blocked_turn_side(0.0, ranges[::-1].copy(), angles) == 1
+
+
+def test_short_clearance_near_the_waypoint_lets_the_car_into_a_corner_zone():
+    """Zone centre 0.75 m from two walls: with clear_dist cut to (distance to goal + stop_dist) the car
+    keeps heading into the zone instead of swerving away."""
+    import dataclasses
+    from sar_mission.arena import court_wall_ranges
+    angles = np.radians(np.linspace(-45, 45, 91)).astype(np.float32)
+    x, y, yaw, gx, gy = 2.75, 3.85, math.pi / 2, 2.75, 4.25                   # 0.4 m short of the zone centre
+    walls = court_wall_ranges(x, y, yaw, angles, 7.0, 10.0)
+    full = AvoidParams()
+    _, _, mode, _ = choose_command(0.0, walls, angles, full)
+    assert mode != 'clear'                                                    # full clear_dist: swerves
+    near = dataclasses.replace(full, clear_dist=math.dist((x, y), (gx, gy)) + full.stop_dist)
+    _, _, mode, _ = choose_command(0.0, walls, angles, near)
+    assert mode == 'clear'
+
+
+def test_end_wall_inset_moves_only_the_end_walls():
+    from sar_mission.arena import court_wall_ranges
+    r = court_wall_ranges(0.0, 0.0, math.pi / 2, [0.0, math.pi / 2], 7.0, 10.0, end_inset=0.5)
+    assert np.allclose(r, [4.5, 3.5], atol=1e-5)          # end wall 0.5 m closer, side wall unchanged
+
+
+def test_live_route_keeps_two_metres_from_the_end_walls():
+    from sar_mission.arena import search_route
+    route = search_route((2.75, -4.25), (2.0, 3.0), (-1.75, 1.75), 2.5)
+    assert max(abs(y) for _, y in route) <= 3.0 + 1e-9      # end walls at +-5 m
+    xs = sorted({x for x, _ in route[5:]})
+    assert xs == [-1.75, 1.75]                              # lanes 3.5 m apart: U-turn without reversing

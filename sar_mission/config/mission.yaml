@@ -44,11 +44,18 @@ sar_mission:
     odom_frame: map              #     use 'odom' + pose_source: odom to run on raw ZED odometry
     base_frame: zed_camera_link
     odom_topic: /zed/zed_node/odom
+    # prebuilt: /map was recorded before the run (RTAB-Map localization)
+    # live:     /map is built during this run (RTAB-Map SLAM) - see config/live_slam.yaml and
+    #           launch/live_slam.launch.py; saves the semantic map for the mapping bonus
+    map_mode: prebuilt
+    semantic_map_period: 10.0    # live: s between semantic map saves during the run (also saved at the end)
+    zone_refresh_period: 10.0    # live: s between rebuilds of the exit distance fields as the map grows
 
     # ---------------- global planner on the pre-built map
     use_global_planner: true
     map_topic: /map
     inflation_radius: 0.35       # car half-width + margin (m)
+    unknown_cost: 3.0            # A* cost of an unmapped cell (mapped free cell = 1)
     plan_resolution: 0.1
     replan_period: 1.0
     lookahead: 0.8
@@ -111,6 +118,12 @@ sar_mission:
     three_point_min_bearing_deg: 60.0  # ... only when the target is at least this far off the nose
     max_reverse_dist: 1.2        # m per reverse
     stuck_reverse_dist: 0.5      # m to back out when stuck
+    blocked_reverse_after: 1.0   # s nose-to-wall ('blocked') before reversing at full lock towards the goal side
+    max_blocked_reverses_per_waypoint: 4   # then the waypoint is skipped (after stuck_time)
+    virtual_walls: true          # add the court walls (court_size, arena frame) to the depth scan: a plain
+                                 #   wall can give no depth at all (3 Dec), and the walls never move
+    virtual_wall_inset: 0.0      # m; > 0 pulls the virtual walls in (margin for start-pose error)
+    virtual_end_wall_inset: 0.0  # m; extra pull-in for the plain end walls only (not on the final exit drive)
     reverse_speed: 0.3           # m/s (car_control reverse PID tuned at 0.3: real 0.30-0.35)
     reverse_startup_s: 3.0       # ESC brake -> reverse delay (1.3-2.6 s measured) before reverse counts as late
     max_reverse_turns_per_waypoint: 3

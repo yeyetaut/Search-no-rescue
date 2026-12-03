@@ -106,3 +106,7 @@ def test_blind_fraction_flags_a_blocked_view():
     assert blind_fraction(blocked) == 1.0
     close = np.full((H, W), 0.2, dtype=np.float32)                        # wall 20 cm away: below min depth
     assert blind_fraction(close, min_range=0.3) == 1.0
+    too_close = np.full((H, W), -np.inf, dtype=np.float32)                 # ZED: -inf = closer than min depth
+    assert blind_fraction(too_close) == 1.0
+    far = np.full((H, W), np.inf, dtype=np.float32)                         # ZED: +inf = too far / no match
+    assert blind_fraction(far) == 0.0                                       # open space, not a blocked view
