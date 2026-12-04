@@ -29,6 +29,24 @@ The colour check was also run on the ~600 ZED photos from 2–3 Dec (`poster_cap
 - **Off the court** (grey concrete: session 1, stop 1 was shot from outside) every column ends at the bumper. The check now switches itself off, with a warning, when the floor right in front of the car isn't court-coloured.
 - **Speed:** 0.6 ms per frame on the Mac. The floor-end check adds 0.5–2.3 ms depending on resolution.
 
+## What others do (searched 4 Dec)
+- **Glass.** Stereolabs says the ZED can't detect glass, and recommends ultrasonic or radar
+  ([support article](https://support.stereolabs.com/hc/en-us/articles/4402086483735-Can-the-ZED-stereocameras-detect-glass-doors-or-glass-walls)).
+  Research robots add sonar, or use the glass frame and edges or its reflections. The floor-colour check is in
+  the "frame and edges" family. It is close to appearance-based obstacle detection (Ulrich & Nourbakhsh, AAAI 2000),
+  whose known weaknesses are obstacles that look like the floor and floors that change colour. **Our car has no
+  ultrasonic sensor**, so the colour check is the camera-only answer. A front HC-SR04 on the Arduino would be the
+  next step if the rules allow it.
+- **Plain walls.** Stereolabs staff recommend the **NEURAL** depth mode for textureless surfaces. It costs frame
+  rate: on a Jetson Orin NX, 41 → 23 fps in one report; too slow on a Nano. **Leave `depth_texture_conf` at 100**:
+  lowering it deletes the wall's depth instead of fixing it
+  ([forum](https://community.stereolabs.com/t/neural-plus-point-cloud-curves-on-flat-cardboard-surfaces-static-scene-best-config-to-avoid-it/11601)).
+  That replaces the 3 Dec idea of changing it.
+- **Odometry drift near glass and plain walls.** There's no tested fix for this setup. The ZED driver's
+  `reset_odom_with_loop_closure` resets the pose when RTAB-Map recognises a place
+  ([forum](https://community.stereolabs.com/t/visual-inertial-odometry-vio-drift/6281)). More texture helps,
+  but we can't add any to the arena.
+
 ## Still not solved
 - **Glass when the floor colour doesn't end at it.** The check relies on the wood ending at the glass rail. It does in the test court. Check the challenge arena.
 - **Position near glass and plain walls.** The visual odometry can still drift there. Any position-based measure (virtual walls, keeping the route 3 m from the glass) is only as good as the pose. The colour and floor-end checks don't need the pose.
@@ -49,4 +67,18 @@ The colour check was also run on the ~600 ZED photos from 2–3 Dec (`poster_cap
 4. **Plain wall.** Face a plain wall at 1 m, 2 m and 3 m. The scan should show it at about that range (`floor_end_range` 3 m covers this). If not, try `floor_end_min_rows` 2.
 5. **Glass.** Face the glass at 0.5, 1, 2 and 3 m, then drive slowly at it with a spotter. The colour edge should show the glass at about the right range, and avoidance should steer away or stop at `stop_dist`.
 6. **Low box** (about 8–10 cm) at 1 m. It should be seen now; it wasn't with the old 10 cm cut-off.
-7. **CPU:** compare the count of "Depth scan stale" lines with the 3 Dec logs. If it went up, set `floor_end_row_step` to 2.
+7. **NEURAL depth.** Note the Jetson model and ZED SDK version:
+   ```
+   cat /etc/nv_tegra_release
+   /usr/local/zed/tools/ZED_Diagnostic
+   ```
+   Then, with RTAB-Map running, compare `depth.depth_mode: NEURAL` against the current mode:
+   - `ros2 topic hz /zed/zed_node/depth/depth_registered`
+   - "Depth scan stale" lines in the mission log
+   - plain-wall depth from step 4
+
+   If NEURAL keeps depth at about 10 Hz or more and the wall gets real depth, use it. Keep the floor-end check as a backup.
+8. **Odometry reset on loop closure.** In a live-SLAM run, try the ZED driver's `reset_odom_with_loop_closure: true`
+   (check the parameter exists in the car's zed_wrapper version). Drive near the plain front wall, as in run 5,
+   and compare the drift.
+9. **CPU:** compare the count of "Depth scan stale" lines with the 3 Dec logs. If it went up, set `floor_end_row_step` to 2.

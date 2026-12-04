@@ -74,7 +74,7 @@ Tests: 87 pass (`python3 -m pytest test`). They include a simulated car with tod
 ---
 
 ## Problems found
-- **Plain walls.** The car drove into a wall. A test standing still found nothing within 2 m in the depth image after it was moved away, so the plain wall most likely gives no depth at all. The new "blind view" check (stop when ≥ 50 % of the centre of the depth image is invalid; a clear scene has 0–4 %) stopped the car at 0.55 m from something in the rectangle run. Whether it catches that wall is untested. Raising the ZED's `depth.depth_texture_conf` (live setting, currently 100) may give the wall real depth or mark it invalid. Also untested.
+- **Plain walls.** The car drove into a wall. A test standing still found nothing within 2 m in the depth image after it was moved away, so the plain wall most likely gives no depth at all. The new "blind view" check (stop when ≥ 50 % of the centre of the depth image is invalid; a clear scene has 0–4 %) stopped the car at 0.55 m from something in the rectangle run. Whether it catches that wall is untested. Raising the ZED's `depth.depth_texture_conf` (live setting, currently 100) may give the wall real depth or mark it invalid. Also untested. **4 Dec: don't.** Stereolabs advise keeping it at 100; lowering it removes the wall's depth. Try the NEURAL depth mode instead (see [depth-fixes-2026-12-04](../depth-fixes-2026-12-04/README.md)).
 - **The floor fit fell back to "level"** on every run today. That's harmless so far, because the camera really is close to level.
 - **The motor stalls at full lock** at throttle 104, which slows the turns.
 
