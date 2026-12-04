@@ -1,0 +1,52 @@
+# Depth fixes: floor calibration, low obstacles, plain walls, glass wall (4 Dec 2026)
+
+Written on the laptop. **None of this has run on the car yet.** 138 unit tests pass (`python3 -m pytest test`).
+The colour check was also run on the ~600 ZED photos from 2–3 Dec (`poster_capture/`, not in Git).
+
+## What was wrong (3 Dec)
+
+| Problem | Why it mattered |
+|---|---|
+| The start-up floor fit failed on every run (corner start, shiny floor with no depth) and fell back to "camera level" | The obstacle cut-off had to go up to 10 cm, so anything lower was ignored. The photos suggest the ZED may be tilted down by about 4°, which would make "level" well off |
+| A plain wall gives the ZED no depth at all (+inf, "no match"), which the scan treats as open space | The car drove into a wall |
+| The ZED's depth looks straight through the glass wall, and its reflections corrupt the visual odometry | Run 6: the car hit the glass while its pose said it was about 4.5 m away. The virtual walls depend on that pose, so they were in the wrong place |
+
+## What changed
+
+| Change | Where | Setting (`config/mission.yaml`) |
+|---|---|---|
+| **Saved floor calibration.** A good start-up fit is written to a file. When the fit fails, the saved one is used, and "level" only if there's no file | `depth_scan.py` (`save_floor`, `load_floor`, `FloorCalibrator(fallback=)`), `mission_node.py` | `floor_calib_file` (delete it if the mount moves) |
+| **Re-fit while stopped.** At look pauses, a saved or level plane is replaced after 3 fits that agree. A fitted plane is nudged by fits within 3° / 3 cm and left alone by wilder ones (a box in view) | `FloorRefitter`, `maybe_refit_floor` | `floor_refit`, `floor_refit_period` |
+| **Lower obstacle cut-off that rises with distance:** 6 cm + 2 cm per metre with a fitted or saved plane, and 10 cm on the level fallback. A small tilt error lifts the far floor in proportion to range, so this lets low things nearby be seen without far floor turning into phantoms | `depth_to_scan(min_height_slope=)` | `obstacle_min_height` 0.06, `obstacle_min_height_slope` 0.02, `obstacle_min_height_uncalibrated` 0.10 |
+| **Floor-end check (plain walls).** In each image column, where the textured floor stops short of 3 m and only missing depth follows, there's something there, so put an obstacle at the floor's end. A shiny patch has floor again after it, so it doesn't trigger | `floor_end_ranges` | `floor_end_*` |
+| **Floor-colour check (glass and plain walls).** The court floor is saturated wood, red lines and coloured mats. Glass, its metal rail, the grey floor behind it, white walls, posters and people are nearly colourless. Walking up each column of the RGB image, the first run of non-floor pixels is where something stands. The floor plane turns that row into a distance. Needs no depth and no pose | `floor_colour.py`, `mission_node.colour_ranges` | `floor_colour_*` |
+
+### Floor-colour check on the 2–3 Dec photos
+- Across sessions 1–4, the edge sat on the glass's bottom rail, on the base of the plain walls, and on boxes, posters and people's feet.
+- On open floor it gave no edges. The yellow zone mats, red court lines and light glare stay "floor", so the car can still drive into an exit zone.
+- The 8 closest edges over all 124 sampled frames were all real objects within about 0.3 m: posters, boxes and the glass.
+- **Orange cones count as floor by colour.** The depth scan sees cones, so that's fine.
+- **Off the court** (grey concrete: session 1, stop 1 was shot from outside) every column ends at the bumper. The check now switches itself off, with a warning, when the floor right in front of the car isn't court-coloured.
+- **Speed:** 0.6 ms per frame on the Mac. The floor-end check adds 0.5–2.3 ms depending on resolution.
+
+## Still not solved
+- **Glass when the floor colour doesn't end at it.** The check relies on the wood ending at the glass rail. It does in the test court. Check the challenge arena.
+- **Position near glass and plain walls.** The visual odometry can still drift there. Any position-based measure (virtual walls, keeping the route 3 m from the glass) is only as good as the pose. The colour and floor-end checks don't need the pose.
+- **Real intrinsics, tilt and thresholds** are untested. The distances in the photo test used an assumed focal length.
+
+## To do on the car (in this order)
+1. Copy `sar_mission` to the car, then build and test:
+   ```
+   colcon build --symlink-install --packages-select sar_mission
+   python3 -m pytest test
+   ```
+   This also brings PRs #3–#5, which aren't on the car yet.
+2. **Floor calibration.** Put the car still on open floor, facing down the court.
+   - Run `docs/tuning-2026-12-03/tools/floor_check.py` and note the pitch, roll and height.
+   - Start the mission node once and check that `~/sar_reports/floor_calib.json` gets written.
+   - Repeat from the corner start and check the log says `using the saved calibration`.
+3. **Floor at the new cut-off.** With the fitted plane, check `what_ahead.py` / `front_check.py` show no obstacles on open floor. If phantoms show up, raise `obstacle_min_height` to 0.08.
+4. **Plain wall.** Face a plain wall at 1 m, 2 m and 3 m. The scan should show it at about that range (`floor_end_range` 3 m covers this). If not, try `floor_end_min_rows` 2.
+5. **Glass.** Face the glass at 0.5, 1, 2 and 3 m, then drive slowly at it with a spotter. The colour edge should show the glass at about the right range, and avoidance should steer away or stop at `stop_dist`.
+6. **Low box** (about 8–10 cm) at 1 m. It should be seen now; it wasn't with the old 10 cm cut-off.
+7. **CPU:** compare the count of "Depth scan stale" lines with the 3 Dec logs. If it went up, set `floor_end_row_step` to 2.

@@ -83,13 +83,40 @@ sar_mission:
     depth_topic: /zed/zed_node/depth/depth_registered
     depth_info_topic: /zed/zed_node/depth/camera_info
     camera_height: 0.18          # ZED lens height (m); 3 Dec RANSAC floor fit: 0.177 (median of 10 frames). Fallback + fit window centre
-    obstacle_min_height: 0.10    # 3 Dec: clear flat floor read 5-7 cm high at 0.4 m; crates/boxes/cones are taller
+    # obstacle = depth point higher than min_height + slope * range above the floor plane (4 Dec)
+    obstacle_min_height: 0.06    # with a fitted or saved floor plane. 3 Dec the floor read 5-7 cm high at 0.4 m, but
+                                 #   that was with the LEVEL fallback (fit failed every run) - CHECK on the car with
+                                 #   a fitted plane (tools: floor_check.py); raise to 0.08 if the floor shows up
+    obstacle_min_height_uncalibrated: 0.10  # when no fit and no saved calibration: assumed-level camera
+    obstacle_min_height_slope: 0.02  # m per m of range: absorbs ~1 deg of tilt error (+6 cm at 3 m)
     obstacle_max_height: 1.0
+    # plain walls / boxes give the ZED no depth (3 Dec: drove into a wall): an obstacle is put where the
+    # textured floor stops short with no depth after it. Needs floor in view in front of the thing.
+    floor_end_range: 3.0         # m; only floor closer than this is checked (far floor fades out by itself). 0 = off
+    floor_end_tol: 0.04          # m (+ slope * range) from the floor plane still counts as floor
+    floor_end_min_rows: 3        # image rows of missing depth after the floor's end needed to believe it
+    floor_end_invalid_frac: 0.8  # share of those rows that must have no depth
+    floor_end_row_step: 1        # every row (Mac: +0.5 ms at 640x360, +2.3 ms at 1280x720 per frame; Jetson
+                                 #   maybe 5-10x slower). 2 if "Depth scan stale" shows up more than before
+    # glass + plain walls by COLOUR (4 Dec): depth sees through glass, but the coloured wood floor visibly ends at
+    # the glass rail / wall base. Obstacle where it ends (floor_colour.py). Tried on ~600 ZED photos from 2-3 Dec:
+    # no edges on open floor; zone mats, red lines and glare stay floor. Orange cones count as floor (depth sees them).
+    floor_colour_check: true     # needs the RGB topic; skips itself if the floor under the nose isn't court-coloured
+    floor_colour_sat_min: 50     # OpenCV HSV saturation (0-255) a floor pixel needs; white/grey/glass are below ~30
+    floor_colour_val_min: 60     # brightness a floor pixel needs (dark = shadow / black objects)
+    floor_colour_max_range: 2.5  # m; farther edges ignored (few image rows -> poor distance)
+    floor_colour_min_rows: 3     # rows (at 360-row mask) of non-floor needed: thinner = court line / glare
+    floor_colour_max_age: 0.3    # s; RGB and depth frames must be this close in time
     floor_calibration: true      # fit the floor plane at startup (car still, open floor ahead) - fixes a tilted ZED
     floor_calib_frames: 10       # depth frames to fit (median); ~0.5 s at 15-30 Hz
     floor_calib_timeout: 10.0    # s; then fall back to a level camera at camera_height
     floor_max_tilt_deg: 15.0     # reject planes tilted more than this (walls, ramps)
     floor_height_tolerance: 0.15 # fitted camera height must be within this of camera_height (m)
+    floor_calib_file: ~/sar_reports/floor_calib.json  # a good start-up fit is saved here; used when the fit fails
+                                 #   (corner start, shiny floor). Delete it if the ZED mount is moved.
+    floor_refit: true            # re-fit the floor while stopped (look pauses): a saved/level plane is replaced
+                                 #   after 3 agreeing fits; a fitted one is nudged by fits within 3 deg / 3 cm
+    floor_refit_period: 1.0      # s between re-fits
     car_half_width: 0.30
     clear_dist: 1.2
     stop_dist: 0.45

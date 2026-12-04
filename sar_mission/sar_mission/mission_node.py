@@ -52,7 +52,9 @@ from sar_mission.avoidance import (blocked_turn_side, obstacle_ranges, StallDete
                                    reverse_turn_done, reverse_turn_side)
 from sar_mission.coverage import (CoverageGrid, CoverageParams, distance_field, exit_time_needed,
                                   field_distance, plan_coverage)
-from sar_mission.depth_scan import FloorCalibrator, FloorPlane, blind_fraction, depth_to_scan
+from sar_mission.depth_scan import (FloorCalibrator, FloorPlane, FloorRefitter, blind_fraction, depth_to_scan,
+                                    fit_floor_plane, load_floor, save_floor)
+from sar_mission.floor_colour import colour_floor_ranges, floor_mask, nose_on_floor
 from sar_mission.exit_star import ExitLatch, detect_star_on_poster, detect_stars
 from sar_mission.planner import GridPlanner, lookahead_point
 from sar_mission.semantic_map import save_semantic_map
@@ -167,8 +169,23 @@ class MissionNode(Node):
         self.fallback_exit_color = P('fallback_exit_color', '')
         # --- perception
         self.cam_height = P('camera_height', 0.25)
-        self.obst_min_h = P('obstacle_min_height', 0.10)
+        self.obst_min_h = P('obstacle_min_height', 0.06)            # with a fitted / saved floor plane
+        self.obst_min_h_level = P('obstacle_min_height_uncalibrated', 0.10)  # when assuming a level camera
+        self.obst_min_h_slope = P('obstacle_min_height_slope', 0.02)  # + this many m per m of range
         self.obst_max_h = P('obstacle_max_height', 1.0)
+        # plain walls/boxes give no depth: obstacle where the floor stops short with no depth after it
+        self.floor_end_range = P('floor_end_range', 3.0)          # m; 0 = off
+        self.floor_end_tol = P('floor_end_tol', 0.04)
+        self.floor_end_min_rows = P('floor_end_min_rows', 3)
+        self.floor_end_invalid_frac = P('floor_end_invalid_frac', 0.8)
+        self.floor_end_row_step = P('floor_end_row_step', 1)
+        # glass / plain walls by colour: obstacle where the coloured court floor ends (floor_colour.py)
+        self.floor_colour = P('floor_colour_check', True)
+        self.floor_colour_sat_min = P('floor_colour_sat_min', 50)
+        self.floor_colour_val_min = P('floor_colour_val_min', 60)
+        self.floor_colour_max_range = P('floor_colour_max_range', 2.5)
+        self.floor_colour_min_rows = P('floor_colour_min_rows', 3)
+        self.floor_colour_max_age = P('floor_colour_max_age', 0.3)   # s between the RGB and depth frames
         # floor plane fitted from the first depth frames (car standing still) so a tilted ZED doesn't
         # see the far floor as an obstacle; false = assume a level camera at camera_height
         self.floor_calib = P('floor_calibration', True)
@@ -176,6 +193,10 @@ class MissionNode(Node):
         self.floor_calib_timeout = P('floor_calib_timeout', 10.0)
         self.floor_max_tilt = P('floor_max_tilt_deg', 15.0)
         self.floor_height_tol = P('floor_height_tolerance', 0.15)
+        # the mount doesn't move: a good fit is saved and used when the start-up fit fails (corner start)
+        self.floor_calib_file = os.path.expanduser(P('floor_calib_file', '~/sar_reports/floor_calib.json'))
+        self.floor_refit = P('floor_refit', True)                  # keep re-fitting while the car stands still
+        self.floor_refit_period = P('floor_refit_period', 1.0)     # s between re-fits
         self.depth_min_range = P('depth_min_range', 0.3)      # ZED2 min depth: closer readings are noise
         self.depth_blind_max = P('depth_blind_fraction', 0.5)  # more invalid than this = view blocked: stop
         self.max_target_range = P('max_target_range', 4.0)
@@ -260,8 +281,16 @@ class MissionNode(Node):
         self.pose = None              # (x, y, yaw) in odom
         self.scan = None              # (ranges, angles, stamp)
         self.floor = None             # FloorPlane in the depth optical frame (set by calibrate_floor)
+        saved = load_floor(self.floor_calib_file, self.cam_height, self.floor_max_tilt, self.floor_height_tol)
+        if saved is not None:
+            self.get_logger().info(f'Saved floor calibration {self.floor_calib_file}: camera {saved.height:.3f} m up, '
+                                   f'pitch {saved.pitch_down_deg:+.1f} deg, roll {saved.roll_deg:+.1f} deg '
+                                   '(used if the start-up fit fails)')
         self.floor_cal = FloorCalibrator(self.cam_height, self.floor_calib_frames, self.floor_calib_timeout,
-                                         self.floor_max_tilt, self.floor_height_tol)
+                                         self.floor_max_tilt, self.floor_height_tol, fallback=saved)
+        self.floor_source = ''        # 'fit' | 'saved' | 'level'
+        self.floor_refitter = FloorRefitter()
+        self.last_refit = 0.0
         self.K = None
         self.wp_index, self.wp_start = 0, None
         self.exit_color = None
@@ -519,9 +548,19 @@ class MissionNode(Node):
         fx, fy, cx, cy = self.K
         if self.floor is None and not self.calibrate_floor(depth, fx, fy, cx, cy):
             return                    # no scan yet -> WAIT holds the car still while calibrating
-        ranges, angles = depth_to_scan(depth, fx, fy, cx, cy, self.cam_height, self.obst_min_h, self.obst_max_h,
+        self.maybe_refit_floor(depth, fx, fy, cx, cy)
+        min_h = self.obst_min_h if self.floor_source in ('fit', 'saved') else self.obst_min_h_level
+        ranges, angles = depth_to_scan(depth, fx, fy, cx, cy, self.cam_height, min_h, self.obst_max_h,
                                        min_points=self.depth_min_points, floor=self.floor,
-                                       min_range=self.depth_min_range)
+                                       min_range=self.depth_min_range, min_height_slope=self.obst_min_h_slope,
+                                       floor_end_range=self.floor_end_range, floor_end_tol=self.floor_end_tol,
+                                       floor_end_min_rows=self.floor_end_min_rows,
+                                       floor_end_invalid_frac=self.floor_end_invalid_frac,
+                                       floor_end_row_step=self.floor_end_row_step)
+        if self.floor_colour:
+            cr = self.colour_ranges(msg, depth.shape, fx, fy, cx, cy, len(ranges))
+            if cr is not None:
+                ranges = np.minimum(ranges, cr)
         if blind_fraction(depth, self.depth_min_range) >= self.depth_blind_max:
             self.get_logger().warn('Depth view blocked (too close to measure) - treating as obstacle',
                                    throttle_duration_sec=2.0)
@@ -533,26 +572,79 @@ class MissionNode(Node):
         filtered = np.median(np.stack(self.scans), axis=0) if len(self.scans) > 1 else ranges
         self.scan = (filtered, angles, time.monotonic())
 
+    def colour_ranges(self, depth_msg, depth_shape, fx, fy, cx, cy, n_beams):
+        """Floor-colour edge per scan beam (glass, plain walls), or None if no usable RGB frame."""
+        rgb = self.latest_rgb
+        if rgb is None:
+            return None
+        t = lambda m: m.header.stamp.sec + m.header.stamp.nanosec * 1e-9
+        if abs(t(rgb) - t(depth_msg)) > self.floor_colour_max_age:
+            return None
+        try:
+            mask, _ = floor_mask(self.bridge.imgmsg_to_cv2(rgb, desired_encoding='bgr8'),
+                                 self.floor_colour_sat_min, self.floor_colour_val_min)
+        except Exception as e:  # noqa: BLE001 - a bad frame must not stop the depth scan
+            self.get_logger().warn(f'floor colour check: {e}', throttle_duration_sec=5.0)
+            return None
+        if not nose_on_floor(mask):
+            self.get_logger().warn('Floor colour check: the floor in front does not look like the court floor - '
+                                   'check skipped (off the court? lighting?)', throttle_duration_sec=10.0)
+            return None
+        cols = np.arange(0, depth_shape[1], 8)[:n_beams]          # depth_to_scan's default col_step
+        return colour_floor_ranges(mask, mask.shape[0] / depth_shape[0], cols, fx, fy, cx, cy, self.floor,
+                                   self.floor_colour_max_range, min_rows=self.floor_colour_min_rows)
+
     def calibrate_floor(self, depth, fx, fy, cx, cy) -> bool:
         """Fit the floor plane on the first depth frames (car standing still). True once self.floor is set."""
         if not self.floor_calib:
-            self.floor = FloorPlane.level(self.cam_height)
+            self.floor, self.floor_source = FloorPlane.level(self.cam_height), 'level'
             return True
         cal = self.floor_cal
         if not cal.add(depth, fx, fy, cx, cy, time.monotonic()):
             self.get_logger().info('Calibrating floor plane - keep the car still with open floor in front...',
                                    throttle_duration_sec=2.0)
             return False
-        self.floor = cal.plane
-        if cal.fell_back:
+        self.floor, self.floor_source = cal.plane, cal.source
+        if cal.source == 'saved':
             self.get_logger().warn(f'Floor fit failed ({len(cal.fits)} good frames in {cal.timeout:.0f} s): '
-                                   'assuming a level camera at camera_height')
+                                   f'using the saved calibration, pitch {self.floor.pitch_down_deg:+.1f} deg')
+        elif cal.source == 'level':
+            self.get_logger().warn(f'Floor fit failed ({len(cal.fits)} good frames in {cal.timeout:.0f} s) and no '
+                                   f'saved calibration: assuming a level camera at camera_height, obstacles from '
+                                   f'{self.obst_min_h_level:.2f} m up. Start once on open floor to save one.')
         else:
             self.get_logger().info(
                 f'Floor calibrated from {len(cal.fits)} frames: camera {self.floor.height:.3f} m up, '
                 f'pitch {self.floor.pitch_down_deg:+.1f} deg (+ = down), roll {self.floor.roll_deg:+.1f} deg '
                 f'(camera_height in mission.yaml is {self.cam_height:.3f})')
+            self.save_floor_calibration('start-up fit')
         return True
+
+    def save_floor_calibration(self, note):
+        try:
+            save_floor(self.floor_calib_file, self.floor, f'{note}, {time.strftime("%Y-%m-%d %H:%M:%S")}')
+        except OSError as e:
+            self.get_logger().warn(f'Could not save the floor calibration: {e}')
+
+    def maybe_refit_floor(self, depth, fx, fy, cx, cy):
+        """While the car stands still, re-fit the floor: refines a fitted plane, replaces a saved/level one."""
+        now = time.monotonic()
+        if (not self.floor_refit or self.state == 'WAIT' or self.speed_est > self.still_speed
+                or now - self.last_refit < self.floor_refit_period):
+            return
+        self.last_refit = now
+        fit = fit_floor_plane(depth, fx, fy, cx, cy, self.cam_height, self.floor_max_tilt, self.floor_height_tol)
+        new = self.floor_refitter.update(self.floor, self.floor_source, fit)
+        if new is None:
+            return
+        if self.floor_source != 'fit':
+            self.get_logger().info(f'Floor re-fitted while stopped (was {self.floor_source}): camera '
+                                   f'{new.height:.3f} m up, pitch {new.pitch_down_deg:+.1f} deg, '
+                                   f'roll {new.roll_deg:+.1f} deg')
+            self.floor, self.floor_source = new, 'fit'
+            self.save_floor_calibration('re-fit while stopped')
+        else:
+            self.floor = new
 
     def on_rgb(self, msg: Image):
         self.latest_rgb = msg         # the perception thread picks up the newest frame
