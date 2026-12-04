@@ -19,3 +19,4 @@ annotations*.tmp
 image_manifest.csv
 audit.json
 dataset_overview.jpg
+runs_*.log

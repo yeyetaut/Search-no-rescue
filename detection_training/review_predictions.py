@@ -47,6 +47,7 @@ def main():
     parser.add_argument('--output',type=Path,required=True,help='New review directory')
     parser.add_argument('--imgsz',type=int,default=960)
     parser.add_argument('--device',default='auto')
+    parser.add_argument('--split',default='val',choices=['val','test'],help='Frozen split to review')
     args=parser.parse_args()
     if args.output.exists():
         parser.error('Output exists; choose a new review directory')
@@ -54,7 +55,7 @@ def main():
     from ultralytics import YOLO
     import torch
     snapshot=json.loads((args.dataset/'annotations_snapshot.json').read_text())
-    records=[r for r in snapshot['images'] if r['split']=='val']
+    records=[r for r in snapshot['images'] if r['split']==args.split]
     classes=snapshot['classes']
     out=args.output
     model=YOLO(args.weights)

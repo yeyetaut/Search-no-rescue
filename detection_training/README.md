@@ -4,7 +4,16 @@ Offline YOLO tooling for SAFE / INJURED / HOSTAGE / THREAT posters. The first
 YOLOv8n baseline was trained on 2 December 2026. This directory does not change
 the ROS mission package or deploy anything to the car.
 
-## Status and limitations
+## Current model: v5 (4 December 2026)
+
+v5 is the recommended checkpoint. On four held-out ZED capture runs (rearranged
+posters, car camera height, never used for training) it found 27 of 28 posters
+with the correct class and no wrong boxes at confidence 0.50. It is not yet
+verified on the Jetson or wired into `sar_mission`. See the
+[v5 model card](docs/v5_model_card.md) for data, settings, all comparisons and
+limitations. The section below records the first baseline for history.
+
+## Baseline status (2 December 2026)
 
 The baseline used 33 training images and 20 validation images. At confidence
 0.25 and matching IoU 0.50, the separate inference review found:
@@ -86,12 +95,27 @@ For a NEW dataset only:
 python prepare.py --source ../poster_dataset
 ```
 
-Initialization chooses one middle frame per `session/stop_NNN` capture group.
-It creates EMPTY, unreviewed boxes; there is no dependency on the old project
-ZIP or ORB matcher. Existing annotations are preserved. Session1/2 default to
-train, session3 to val, and unknown sessions to exclude. Inspect and deliberately
-assign new sessions. Appending images to an existing annotation file is not
-implemented; preparing again does not import new captures into it.
+Initialization chooses one middle frame per `session/stop_NNN` capture group
+(files with other names are one group each). It creates unreviewed drafts;
+there is no dependency on the old project ZIP or ORB matcher. Existing
+annotations are preserved and unreadable (e.g. zero-byte) images are skipped
+with a warning. Session1/2 default to train, session3 to val, and unknown
+sessions to exclude. Assign other splits deliberately with `--assign`; later
+rules win:
+
+```bash
+python prepare.py --source ../poster_dataset   --assign session4=train --assign session4/stop_040-052=val --assign sample=test   --prefill-weights weights/best.pt
+```
+
+`--prefill-weights` proposes boxes with an existing model (saved with
+`source: "model"`); they are only drafts and every image still needs review.
+To add a new capture session to existing work, use `--append`: only capture
+groups not already present are added, a timestamped backup is written first,
+and completed labels are untouched.
+
+```bash
+python prepare.py --append --source ../poster_dataset --assign zed=train --prefill-weights runs/poster_v5/weights/best.pt
+```
 
 ## Review annotations
 
@@ -112,11 +136,32 @@ Open <http://127.0.0.1:8765>. The server binds only to the local computer.
 All paths are configurable; the images need not live inside the repository.
 The annotation server rejects stale saves from another browser window.
 
+Label by poster design, not by the written body-language description: the
+fifteen print files define the classes. Every THREAT poster shows a captor
+with a victim; every HOSTAGE poster shows one person tied to a chair.
+
+## Balance the splits
+
+```bash
+python split.py --keep sample=test                 # dry run over all sessions
+python split.py --only zed --val 0.15 --test 0.25 --write
+```
+
+`split.py` reassigns train/val/test so each class has a similar share in each
+split. It moves blocks of consecutive stops (default 3) or, for `runNN_*`
+captures, whole runs, so near-identical views never straddle two splits.
+Excluded images stay excluded, `--keep` pins a session, and `--only` changes
+one session while leaving every other image's split alone. It is a dry run
+unless `--write` is given, which saves a backup first. All included images
+must be reviewed.
+
 ## Export and train a new version
 
 ```bash
 python dataset.py --source ../poster_dataset --annotations annotations.json --output dataset/v2
 python train.py --dataset dataset/v2 --name poster_v2 --device auto --epochs 60 --imgsz 960 --batch 4
+# v5 settings:
+python train.py --dataset dataset/v4 --name poster_v5 --device auto --epochs 100 --patience 30 --imgsz 960 --batch 4 --fliplr 0.5 --mosaic 0.5
 ```
 
 Use a new dataset version after editing labels; export refuses to overwrite an
@@ -127,8 +172,11 @@ difficult validation examples into training to improve the score.
 
 Training fine-tunes pretrained `yolov8n.pt` (downloaded on first use), with seed
 42, patience 15, workers 0, small rotation/brightness augmentation, no flips,
-no hue shift, no mosaic and no mixup. These are baseline settings, not proven
-optimal values. Reduce batch size if memory is insufficient. The data root is
+no hue shift, no mosaic and no mixup by default. `--fliplr` (left-right flips:
+poses keep their class when mirrored), `--mosaic` (switched off for the last
+10 epochs) and `--patience` override these; v5 uses 0.5 / 0.5 / 30, which
+raised HOSTAGE recall clearly over the defaults. These are not proven optimal
+values. Reduce batch size if memory is insufficient. The data root is
 regenerated locally when training a transferred export.
 
 The printed run directory contains `weights/best.pt`, `weights/last.pt`,
@@ -138,6 +186,7 @@ metrics and plots. Existing run directories are not deliberately overwritten.
 
 ```bash
 python review_predictions.py --weights runs/poster_v2/weights/best.pt --dataset dataset/v2 --output runs/poster_v2/review --device auto
+python review_predictions.py --weights runs/poster_v2/weights/best.pt --dataset dataset/v2 --split test --output runs/poster_v2/review_test --device auto
 ```
 
 Use the actual run path printed by training. Review uses the exported images
@@ -149,8 +198,9 @@ from Ultralytics validation; do not equate its counts with mAP.
 
 ## Next team work
 
-Correct labels, add diverse INJURED/HOSTAGE views, retrain, and evaluate on a
-fresh held-out capture run including empty scenes. Confirm Jetson/JetPack/ROS
+Label some empty frames as reviewed negatives (v5 has none), photograph the
+designs that are still rare (Hostage 4, Threat, Threat 4), and evaluate on a
+fresh held-out capture run. Confirm Jetson/JetPack/ROS
 versions before selecting the deployment runtime. A future ROS adapter still
 needs timestamped boxes/classes/confidences, aligned depth and pose, repeated
 target merging, and an agreed interface to mission control.
@@ -159,13 +209,14 @@ target merging, and an agreed interface to mission control.
 
 | File | Role |
 |---|---|
-| `prepare.py` | Initialize empty annotation drafts without overwriting existing work |
+| `prepare.py` | Initialize or append annotation drafts (optional model proposals) without overwriting existing work |
+| `split.py` | Rebalance train/val/test per class, keeping capture blocks together |
 | `review.py`, `review.html` | Local annotation editor |
 | `dataset.py` | Validate and export reviewed labels to YOLO format |
 | `train.py` | Fine-tune a model |
 | `predict.py` | Run image/video inference with shared weights |
-| `review_predictions.py` | Inspect a model against frozen validation labels |
-| `test_dataset.py`, `test_workflow.py` | Export guards, initialization and matching checks |
+| `review_predictions.py` | Inspect a model against frozen validation or test labels |
+| `test_dataset.py`, `test_workflow.py`, `test_split.py` | Export guards, initialization, append, split and matching checks |
 
 Generated data, annotations, environments, weights and caches are ignored by
 Git. The repository contains code and a written baseline summary only.

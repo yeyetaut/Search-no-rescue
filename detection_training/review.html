@@ -9,7 +9,7 @@ body{font:16px system-ui;margin:24px;background:#101827;color:#edf2fa}h1{font-si
 <div class="bar"><button id="prev">Previous</button><select id="images" aria-label="Image"></select><button id="next">Next</button><span id="progress"></span></div>
 <div id="filename"></div>
 <div class="bar"><label>Class <select id="cls"></select></label><button id="deselect">New box</button><button id="remove">Delete selected</button><label>Split <select id="split"><option>train</option><option>val</option><option>test</option><option>exclude</option></select></label><button id="draft">Save draft</button><button class="primary" id="save">Reviewed — save &amp; next</button></div>
-<small>Initial split: sessions 1–2 train; session 3 validation; sample excluded. No independent final test yet. Empty boxes mean a negative image ONLY after explicit review. Use browser zoom for small targets.</small>
+<small>Split comes from prepare.py (default: sessions 1–2 train, session 3 val; see --assign). Boxes marked as model proposals are guesses: fix classes, tighten boxes, add missed posters. Empty boxes mean a negative image ONLY after explicit review. Use browser zoom for small targets.</small>
 <div id="status" role="status"></div><canvas id="canvas" width="1280" height="720"></canvas><div id="boxes"></div>
 <script>
 const $=id=>document.getElementById(id), c=$('canvas'), ctx=c.getContext('2d'), pic=new Image();
