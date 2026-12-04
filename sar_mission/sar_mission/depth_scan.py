@@ -13,7 +13,7 @@ fit fails (load_floor), e.g. when the car starts in a corner with shiny, depth-l
 
 Textureless surfaces (a plain wall or box) give the ZED no depth at all (+inf = "no match"), so they never
 show up as points. The textured floor in front of them does, though: where the floor stops short and
-nothing valid comes after it, depth_to_scan puts an obstacle where the floor ends (floor_end_range).
+nothing valid comes after it, FloorEndCheck puts an obstacle where the floor ends.
 """
 
 import json
@@ -112,12 +112,31 @@ def load_floor(path: str, cam_height: float, max_tilt_deg: float = 15.0,
     return plane
 
 
+COL_STEP = 8        # depth_to_scan's default column step: one scan beam per 8 image columns
+
+
+def scan_columns(width: int, col_step: int = COL_STEP) -> np.ndarray:
+    """Image columns the scan beams come from (depth_to_scan and anything merged into its ranges)."""
+    return np.arange(0, width, col_step, dtype=np.float32)
+
+
+def _to_floor(x: np.ndarray, y: np.ndarray, z: np.ndarray, floor: 'FloorPlane') -> Tuple[np.ndarray, np.ndarray]:
+    """(height above the floor, range along the floor) of optical-frame points."""
+    n = floor.normal
+    fwd_ax, right_ax = floor.ground_axes()
+    with np.errstate(invalid='ignore'):
+        height = n[0] * x + n[1] * y + n[2] * z + floor.height
+        rg = np.hypot(fwd_ax[0] * x + fwd_ax[1] * y + fwd_ax[2] * z,
+                      right_ax[0] * x + right_ax[1] * y + right_ax[2] * z)
+    return height, rg
+
+
 def _back_project(depth: np.ndarray, fx: float, fy: float, cx: float, cy: float,
                   row_step: int, col_step: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Subsampled X, Y, Z grids in the optical frame (Z = depth; invalid pixels keep their bad value)."""
     z = depth[::row_step, ::col_step].astype(np.float32)
     rows = np.arange(0, depth.shape[0], row_step, dtype=np.float32)[:, None]
-    cols = np.arange(0, depth.shape[1], col_step, dtype=np.float32)[None, :]
+    cols = scan_columns(depth.shape[1], col_step)[None, :]
     with np.errstate(invalid='ignore'):
         x = (cols - cx) * z / fx
         y = (rows - cy) * z / fy
@@ -136,11 +155,7 @@ def fit_floor_plane(depth: np.ndarray, fx: float, fy: float, cx: float, cy: floa
     least squares on its inliers. min_inlier_frac: share of the valid lower-half pixels that must be floor.
     """
     rng = rng or np.random.default_rng(0)
-    h = depth.shape[0]
-    x, y, z = _back_project(depth[h // 2:], fx, fy, cx, cy - h // 2, step, step)
-    with np.errstate(invalid='ignore'):
-        valid = np.isfinite(z) & (z > 0.1) & (z < max_range)
-    pts = np.stack([x[valid], y[valid], z[valid]], axis=1).astype(np.float64)
+    pts = _lower_half_points(depth, fx, fy, cx, cy, step, max_range)
     px, py, pz = pts[:, 0], pts[:, 1], pts[:, 2]
     if len(pts) < 30:
         return None
@@ -165,13 +180,37 @@ def fit_floor_plane(depth: np.ndarray, fx: float, fy: float, cx: float, cy: floa
     if best_n is None or best_count < min_inlier_frac * len(pts):
         return None
 
-    inl = pts[np.abs(px * best_n[0] + py * best_n[1] + pz * best_n[2] + best_d) < inlier_tol]
+    return _lsq_plane(pts[np.abs(px * best_n[0] + py * best_n[1] + pz * best_n[2] + best_d) < inlier_tol])
+
+
+def _lower_half_points(depth, fx, fy, cx, cy, step, max_range) -> np.ndarray:
+    h = depth.shape[0]
+    x, y, z = _back_project(depth[h // 2:], fx, fy, cx, cy - h // 2, step, step)
+    with np.errstate(invalid='ignore'):
+        valid = np.isfinite(z) & (z > 0.1) & (z < max_range)
+    return np.stack([x[valid], y[valid], z[valid]], axis=1).astype(np.float64)
+
+
+def _lsq_plane(inl: np.ndarray) -> FloorPlane:
+    """Least-squares plane through points (normal pointing up)."""
     centroid = inl.mean(axis=0)
     q = inl - centroid
     n = np.linalg.eigh(q.T.dot(q))[1][:, 0]  # direction of least spread = plane normal
     if n[1] > 0:
         n = -n
     return FloorPlane(n, float(-n.dot(centroid)))
+
+
+def refine_floor_plane(depth: np.ndarray, fx: float, fy: float, cx: float, cy: float, current: FloorPlane,
+                       inlier_tol: float = 0.03, max_range: float = 4.0, step: int = 8,
+                       min_points: int = 50) -> Optional[FloorPlane]:
+    """Cheap re-fit near a plane we already trust: least squares on the pixels within inlier_tol of it.
+    ~1 ms instead of a full RANSAC. None if too few floor pixels are in view (a box or wall fills it)."""
+    pts = _lower_half_points(depth, fx, fy, cx, cy, step, max_range)
+    if len(pts) < min_points:
+        return None
+    inl = pts[np.abs(pts.dot(current.normal) + current.height) < inlier_tol]
+    return _lsq_plane(inl) if len(inl) >= min_points else None
 
 
 class FloorCalibrator:
@@ -217,23 +256,28 @@ class FloorRefitter:
 
     With a 'fit' plane, a new fit that agrees with it (planes_agree) nudges it by `alpha`; one that
     disagrees is ignored (a box or wall in view). With a 'saved' or 'level' plane, `needed` fits that agree
-    with each other replace it outright. update() returns the new plane, or None if nothing changed.
+    with each other, taken over at least `min_stops` separate stops, replace it outright: fits from one long
+    stop see the same view, so they aren't independent. update() returns the new plane, or None.
     """
 
-    def __init__(self, needed: int = 3, alpha: float = 0.2, max_deg: float = 3.0, max_dh: float = 0.03):
+    def __init__(self, needed: int = 3, alpha: float = 0.2, max_deg: float = 3.0, max_dh: float = 0.03,
+                 min_stops: int = 2):
         self.needed, self.alpha, self.max_deg, self.max_dh = needed, alpha, max_deg, max_dh
-        self.pending = []
+        self.min_stops = min_stops
+        self.pending = []           # (plane, stop id)
 
-    def update(self, current: FloorPlane, source: str, fit: Optional[FloorPlane]) -> Optional[FloorPlane]:
+    def update(self, current: FloorPlane, source: str, fit: Optional[FloorPlane],
+               stop: int = 0) -> Optional[FloorPlane]:
         if fit is None:
             return None
         if source == 'fit':
             if planes_agree(current, fit, self.max_deg, self.max_dh):
                 return blend_planes(current, fit, self.alpha)
             return None
-        self.pending = [p for p in self.pending if planes_agree(p, fit, self.max_deg, self.max_dh)] + [fit]
-        if len(self.pending) >= self.needed:
-            plane, self.pending = median_plane(self.pending), []
+        self.pending = [(p, s) for p, s in self.pending if planes_agree(p, fit, self.max_deg, self.max_dh)]
+        self.pending.append((fit, stop))
+        if len(self.pending) >= self.needed and len({s for _, s in self.pending}) >= self.min_stops:
+            plane, self.pending = median_plane([p for p, _ in self.pending]), []
             return plane
         return None
 
@@ -284,11 +328,10 @@ def floor_end_ranges(z: np.ndarray, height: np.ndarray, r: np.ndarray, exp_r: np
 
 def depth_to_scan(depth: np.ndarray, fx: float, fy: float, cx: float, cy: float,
                   cam_height: float, min_height: float = 0.05, max_height: float = 1.0,
-                  max_range: float = 6.0, row_step: int = 4, col_step: int = 8, min_points: int = 1,
-                  floor: Optional[FloorPlane] = None, min_range: float = 0.0, min_height_slope: float = 0.0,
-                  floor_end_range: float = 0.0, floor_end_tol: float = 0.04, floor_end_min_rows: int = 3,
-                  floor_end_invalid_frac: float = 0.8, floor_end_row_step: int = 1) -> Tuple[np.ndarray, np.ndarray]:
-    """Return (ranges, angles) in the floor plane.
+                  max_range: float = 6.0, row_step: int = 4, col_step: int = COL_STEP, min_points: int = 1,
+                  floor: Optional[FloorPlane] = None, min_range: float = 0.0,
+                  min_height_slope: float = 0.0) -> Tuple[np.ndarray, np.ndarray]:
+    """Return (ranges, angles) in the floor plane, one beam per scan_columns() column.
 
     depth: HxW float array in metres (NaN/inf/<=0 = invalid), optical frame (x right, y down, z forward).
     Angles are positive to the LEFT (ROS convention), 0 = straight ahead. Columns with no obstacle
@@ -299,46 +342,71 @@ def depth_to_scan(depth: np.ndarray, fx: float, fy: float, cx: float, cy: float,
     min_height_slope: the obstacle height cut-off grows by this many m per m of range (min_height + slope * r):
     a small tilt error lifts the far floor in proportion to range, so far floor isn't a phantom obstacle while
     low things close by are still seen.
-    floor_end_range > 0: also report where the floor ends with no depth after it (floor_end_ranges) - a plain
-    wall or box. floor_end_tol (+ slope * r) is how far from the plane a pixel may be and still count as floor.
-    It runs on every floor_end_row_step-th row (default all): near the horizon one row spans tens of cm of
-    floor, so the obstacle scan's coarser row_step would leave too few rows to judge a far wall by.
+    Plain walls and boxes with no depth at all: merge in FloorEndCheck.ranges().
     """
     floor = floor or FloorPlane.level(cam_height)
-    n = floor.normal
-    fwd_ax, right_ax = floor.ground_axes()
     x, y, z = _back_project(depth, fx, fy, cx, cy, row_step, col_step)
-    cols = np.arange(0, depth.shape[1], col_step, dtype=np.float32)
-
+    cols = scan_columns(depth.shape[1], col_step)
+    height, rg = _to_floor(x, y, z, floor)
     with np.errstate(invalid='ignore'):
         valid = np.isfinite(z) & (z > max(min_range, 0.0)) & (z < max_range)
-        height = n[0] * x + n[1] * y + n[2] * z + floor.height
-        fwd = fwd_ax[0] * x + fwd_ax[1] * y + fwd_ax[2] * z
-        lat = right_ax[0] * x + right_ax[1] * y + right_ax[2] * z
-        rg = np.hypot(fwd, lat)
         keep = valid & (height > min_height + min_height_slope * rg) & (height < max_height)
-        r = np.where(keep, rg, np.inf)
+    r = np.where(keep, rg, np.inf)
 
     ranges = r.min(axis=0).astype(np.float32)      # nearest obstacle per column
     if min_points > 1:
         support = (r <= ranges[None, :] + 0.3).sum(axis=0)
         ranges = np.where(support >= min_points, ranges, np.inf).astype(np.float32)
-    if floor_end_range > 0:
-        if floor_end_row_step != row_step:
-            x, y, z = _back_project(depth, fx, fy, cx, cy, floor_end_row_step, col_step)
-            with np.errstate(invalid='ignore'):
-                height = n[0] * x + n[1] * y + n[2] * z + floor.height
-                rg = np.hypot(fwd_ax[0] * x + fwd_ax[1] * y + fwd_ax[2] * z,
-                              right_ax[0] * x + right_ax[1] * y + right_ax[2] * z)
-        rows = np.arange(0, depth.shape[0], floor_end_row_step, dtype=np.float32)[:, None]
-        exp_r, exp_z = expected_floor_range(rows, cols[None, :], fx, fy, cx, cy, floor)
-        rg = np.where(np.isfinite(rg), rg, np.inf)
-        tol = floor_end_tol + min_height_slope * np.where(np.isfinite(rg), rg, 0.0)
-        ends = floor_end_ranges(z, height, rg, exp_r, exp_z, floor_end_range, tol, min_range,
-                                floor_end_min_rows, floor_end_invalid_frac)
-        ranges = np.minimum(ranges, ends)
     angles = np.arctan2(-(cols - cx), fx)          # fixed per column, left positive
     return ranges, angles.astype(np.float32)
+
+
+class FloorEndCheck:
+    """Plain walls and boxes: the ZED gives them no depth, but the textured floor in front of them stops short.
+    ranges() returns, per scan beam, the range where that happens (floor_end_ranges), inf = nothing.
+
+    end_range: only floor up to this ground range is looked at. tol (+ tol_slope * range): how far from the
+    plane a pixel may be and still count as floor (use obstacle_min_height_slope). Runs on every row_step-th
+    row (default all): near the horizon one row spans tens of cm of floor, so the obstacle scan's coarser rows
+    would leave too few to judge a far wall by. The per-pixel floor geometry depends only on the plane,
+    intrinsics and image size, so it is cached and only the rows that can see floor within end_range are read.
+    """
+
+    def __init__(self, end_range: float = 3.0, tol: float = 0.04, tol_slope: float = 0.0, min_rows: int = 3,
+                 invalid_frac: float = 0.8, row_step: int = 1, col_step: int = COL_STEP, min_range: float = 0.0):
+        self.end_range, self.tol, self.tol_slope = end_range, tol, tol_slope
+        self.min_rows, self.invalid_frac, self.min_range = min_rows, invalid_frac, min_range
+        self.row_step, self.col_step = max(1, int(row_step)), col_step
+        self._key, self._geo = None, None
+
+    def _geometry(self, shape, fx, fy, cx, cy, floor):
+        key = (shape, fx, fy, cx, cy, tuple(float(v) for v in floor.normal), float(floor.height))
+        if key != self._key:
+            rows = np.arange(0, shape[0], self.row_step, dtype=np.float32)[:, None]
+            cols = scan_columns(shape[1], self.col_step)[None, :]
+            exp_r, exp_z = expected_floor_range(rows, cols, fx, fy, cx, cy, floor)
+            with np.errstate(invalid='ignore'):
+                used = ((exp_r < self.end_range) & (exp_z > self.min_range + 0.05)).any(axis=1)
+            if used.any():
+                i0, i1 = int(np.argmax(used)), len(used) - int(np.argmax(used[::-1]))
+            else:
+                i0 = i1 = 0
+            self._geo = (i0 * self.row_step, i1 * self.row_step, exp_r[i0:i1], exp_z[i0:i1])
+            self._key = key
+        return self._geo
+
+    def ranges(self, depth: np.ndarray, fx: float, fy: float, cx: float, cy: float,
+               floor: FloorPlane) -> np.ndarray:
+        r0, r1, exp_r, exp_z = self._geometry(depth.shape, fx, fy, cx, cy, floor)
+        n_beams = len(scan_columns(depth.shape[1], self.col_step))
+        if r1 <= r0:
+            return np.full(n_beams, np.inf, np.float32)
+        x, y, z = _back_project(depth[r0:r1], fx, fy, cx, cy - r0, self.row_step, self.col_step)
+        height, rg = _to_floor(x, y, z, floor)
+        with np.errstate(invalid='ignore'):
+            tol = self.tol + self.tol_slope * rg           # NaN where there's no depth: never floor
+        return floor_end_ranges(z, height, rg, exp_r, exp_z, self.end_range, tol, self.min_range,
+                                self.min_rows, self.invalid_frac)
 
 
 def blind_fraction(depth: np.ndarray, min_range: float = 0.3) -> float:

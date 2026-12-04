@@ -90,6 +90,18 @@ def wall_insets_for(wall: str, inset: float) -> Tuple[float, float, float, float
     return tuple(out)
 
 
+def away_from_wall(ax, ay, wall: str, margin: float, width: float = COURT_WIDTH, length: float = COURT_LENGTH):
+    """True where (ax, ay) is at least `margin` from one named wall ('' = everywhere). Works on arrays: the
+    area-mask form of keep_route_off_wall, for planners that should never put a waypoint there."""
+    if not wall or margin <= 0:
+        return np.ones(np.shape(ax), bool)
+    if wall not in WALLS:
+        raise ValueError(f'unknown wall {wall!r}: use one of {WALLS} or ""')
+    d = {'-x': np.asarray(ax) + width / 2, '+x': width / 2 - np.asarray(ax),
+         '-y': np.asarray(ay) + length / 2, '+y': length / 2 - np.asarray(ay)}[wall]
+    return d >= margin
+
+
 def keep_route_off_wall(route: Sequence[Point], wall: str, margin: float, width: float = COURT_WIDTH,
                         length: float = COURT_LENGTH) -> List[Point]:
     """Move waypoints so they stay at least `margin` from one wall (e.g. the glass wall: depth sees through

@@ -14,6 +14,11 @@ Each run grabs --frames frames, runs the SAME detector the mission uses (setting
 mission.yaml unless overridden) and appends one row to --out (default ~/sar_reports/range_test.csv): how often
 it found a poster, how often with the right class, the median score, the poster's size in pixels and the median
 ZED depth on it (compare with --dist: it checks the depth too). Doesn't publish /cmd_vel.
+
+A frame only counts as found if the mission would use it: the poster is at least min_poster_px tall, has ZED
+depth, and is within max_target_range (mission.yaml). Smaller or farther posters are recognised but ignored by
+the mission, so counting them would give a view_range it can't reach. With several boxes in one frame, the
+highest-scoring one is taken, as that's the class the mission would add the strongest vote for.
 """
 
 import argparse
@@ -29,13 +34,16 @@ FIELDS = ['truth', 'dist_m', 'angle_deg', 'frames', 'detect_rate', 'correct_rate
 
 
 # ---------------------------------------------------------------- pure logic (tested on the laptop)
-def frame_result(detections, truth: str):
-    """Best detection in one frame: (found, correct, label, score, height_px, det). Prefers the right class,
-    then the highest score - one poster is in view, anything else is a false detection."""
-    if not detections:
-        return False, False, None, None, None, None
-    right = [d for d in detections if d.label == truth]
-    best = max(right or detections, key=lambda d: d.score)
+NOTHING = (False, False, None, None, None, None)
+
+
+def frame_result(detections, truth: str, min_px: float = 0.0):
+    """Top-scoring detection at least min_px tall (the mission's size gate) in one frame:
+    (found, correct, label, score, height_px, det). One poster is in view, so any other box is a false one."""
+    big = [d for d in detections if d.height_px >= min_px]
+    if not big:
+        return NOTHING
+    best = max(big, key=lambda d: d.score)
     return True, best.label == truth, best.label, float(best.score), float(best.height_px), best
 
 
@@ -67,6 +75,11 @@ def summarise_run(truth: str, dist: float, angle: float, results: List[tuple], d
 
 def _round(x, nd=2):
     return '' if x is None else round(x, nd)
+
+
+def for_detector(rows: List[Dict], detector: str) -> List[Dict]:
+    """Rows from one detector only ('' = all). Results from the matcher and YOLO mustn't be mixed."""
+    return [r for r in rows if not detector or r.get('detector') == detector]
 
 
 def reliable_range(rows: List[Dict], angle: float, min_rate: float) -> Optional[float]:
@@ -118,13 +131,18 @@ def append_row(path: str, row: Dict) -> None:
         w.writerow(row)
 
 
-def print_summary(path: str, min_rate: float) -> None:
+def print_summary(path: str, min_rate: float, detector: str = '') -> None:
     if not os.path.exists(os.path.expanduser(path)):
         print(f'{path}: no results yet - run a test first (--truth ... --dist ...)')
         return
     rows = read_rows(path)
+    kinds = sorted({r.get('detector', '') for r in rows})
+    if not detector and len(kinds) > 1:
+        print(f'{path} has results from several detectors {kinds}: pick one with --detector')
+        return
+    rows = for_detector(rows, detector)
     if not rows:
-        print(f'{path}: no rows yet')
+        print(f'{path}: no rows yet' + (f' for detector {detector}' if detector else ''))
         return
     print(f'{"class":8} {"dist":>5} {"angle":>5} {"found":>6} {"right":>6}  wrong / score / px / depth')
     for r in sorted(rows, key=lambda r: (r['truth'], float(r['angle_deg']), float(r['dist_m']))):
@@ -178,6 +196,8 @@ def run(a) -> None:
     st = {'rgb': None, 'depth': None}
     node.create_subscription(Image, a.rgb_topic, lambda m: st.__setitem__('rgb', m), qos_profile_sensor_data)
     node.create_subscription(Image, a.depth_topic, lambda m: st.__setitem__('depth', m), qos_profile_sensor_data)
+    min_px, max_range = P.get('min_poster_px', 40.0), P.get('max_target_range', 4.0)
+    print(f'Counting posters >= {min_px:.0f} px tall with depth <= {max_range} m (mission.yaml gates)')
     results, depths, last = [], [], None
     t_end = time.time() + a.timeout
     while len(results) < a.frames and time.time() < t_end:
@@ -187,15 +207,19 @@ def run(a) -> None:
             continue
         last = msg
         bgr = bridge.imgmsg_to_cv2(msg, desired_encoding='bgr8')
-        r = frame_result(det.detect(bgr), a.truth)
-        z = None
-        if r[0] and st['depth'] is not None:
-            depth = bridge.imgmsg_to_cv2(st['depth'], desired_encoding='32FC1')
-            z = depth_at(depth, r[5].quad, depth.shape[1] / bgr.shape[1])
+        r = frame_result(det.detect(bgr), a.truth, min_px)
+        z, why = None, ''
+        if r[0]:
+            if st['depth'] is not None:
+                depth = bridge.imgmsg_to_cv2(st['depth'], desired_encoding='32FC1')
+                z = depth_at(depth, r[5].quad, depth.shape[1] / bgr.shape[1])
+            if z is None or z > max_range:      # the mission drops these (z ~ range for a poster ahead)
+                why = f'  (ignored: {"no depth" if z is None else f"depth {z:.2f} > {max_range}"})'
+                r = NOTHING
         results.append(r[:5])
         depths.append(z)
-        print(f'  frame {len(results):2d}: ' + (f'{r[2]} {r[3]:.2f}, {r[4]:.0f} px, depth {z if z else "-"}'
-                                                 if r[0] else 'nothing'))
+        print(f'  frame {len(results):2d}: ' + (f'{r[2]} {r[3]:.2f}, {r[4]:.0f} px, depth {z:.2f}'
+                                                 if r[0] else 'nothing') + why)
     node.destroy_node()
     rclpy.shutdown()
     if not results:
@@ -214,7 +238,8 @@ def main(argv=None) -> None:
     ap.add_argument('--frames', type=int, default=30)
     ap.add_argument('--timeout', type=float, default=60.0)
     ap.add_argument('--out', default='~/sar_reports/range_test.csv')
-    ap.add_argument('--detector', default='', help="override mission.yaml: 'matcher' or 'yolo'")
+    ap.add_argument('--detector', default='',
+                    help="override mission.yaml: 'matcher' or 'yolo'; with --summary, which results to use")
     ap.add_argument('--yolo-model', default='', help='override mission.yaml yolo_model')
     ap.add_argument('--rgb-topic', default='/zed/zed_node/rgb/image_rect_color')
     ap.add_argument('--depth-topic', default='/zed/zed_node/depth/depth_registered')
@@ -222,7 +247,7 @@ def main(argv=None) -> None:
     ap.add_argument('--min-rate', type=float, default=0.7, help='share of frames right that counts as reliable')
     a = ap.parse_args(argv)
     if a.summary:
-        print_summary(a.out, a.min_rate)
+        print_summary(a.out, a.min_rate, a.detector)
         return
     if not a.truth or a.dist is None:
         ap.error('--truth and --dist are needed (or --summary)')

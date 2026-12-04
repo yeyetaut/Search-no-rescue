@@ -6,13 +6,19 @@ import json
 import numpy as np
 import pytest
 
-from sar_mission.depth_scan import (FloorCalibrator, FloorPlane, FloorRefitter, depth_to_scan, load_floor,
-                                    planes_agree, save_floor)
+from sar_mission.depth_scan import (FloorCalibrator, FloorEndCheck, FloorPlane, FloorRefitter, depth_to_scan,
+                                    load_floor, planes_agree, refine_floor_plane, save_floor)
 from test_floor_plane import CAM_H, CX, CY, F, H, W, _floor_depth
 
 LEVEL = FloorPlane.level(CAM_H)
 SCAN = dict(row_step=1, col_step=4, min_points=3, floor=LEVEL)
-ENDS = dict(floor_end_range=3.0, floor_end_tol=0.04, floor_end_min_rows=3)
+
+
+def scan_ends(depth, **kw):
+    """depth_to_scan with the floor-end check merged in, as the mission node does."""
+    r, a = depth_to_scan(depth, F, F, CX, CY, CAM_H, **kw)
+    chk = FloorEndCheck(3.0, 0.04, kw.get('min_height_slope', 0.0), min_rows=3, col_step=kw.get('col_step', 8))
+    return np.minimum(r, chk.ranges(depth, F, F, CX, CY, kw.get('floor') or LEVEL)), a
 
 
 def _floor_z(v):
@@ -39,33 +45,33 @@ def test_plain_wall_without_depth_is_found_where_the_floor_ends(dist, value):
     depth = plain_wall(dist, value=value)
     r, a = depth_to_scan(depth, F, F, CX, CY, CAM_H, **SCAN)
     assert np.isinf(_centre(r, a)), 'the bug: no depth on the wall -> nothing seen -> drove into it'
-    r, a = depth_to_scan(depth, F, F, CX, CY, CAM_H, **SCAN, **ENDS)
+    r, a = scan_ends(depth, **SCAN)
     assert _centre(r, a) == pytest.approx(dist, abs=0.15)
     assert np.isinf(r[0]) and np.isinf(r[-1]), 'only the wall columns'
 
 
 def test_open_floor_has_no_floor_end_obstacles():
-    r, _ = depth_to_scan(_floor_depth(0.0), F, F, CX, CY, CAM_H, **SCAN, **ENDS)
+    r, _ = scan_ends(_floor_depth(0.0), **SCAN)
     assert np.all(np.isinf(r))
 
 
 def test_floor_fading_out_past_the_check_range_is_not_an_obstacle():
     depth = _floor_depth(0.0)
     depth[depth > 3.0] = np.inf         # far floor too grazing to measure
-    r, _ = depth_to_scan(depth, F, F, CX, CY, CAM_H, **SCAN, **ENDS)
+    r, _ = scan_ends(depth, **SCAN)
     assert np.all(np.isinf(r))
 
 
 def test_shiny_patch_near_the_car_is_not_an_obstacle():
     depth = _floor_depth(0.0)
     depth[(depth > 0.6) & (depth < 1.0)] = np.nan   # reflection: no depth, but floor again after it
-    r, _ = depth_to_scan(depth, F, F, CX, CY, CAM_H, **SCAN, **ENDS)
+    r, _ = scan_ends(depth, **SCAN)
     assert np.all(np.isinf(r))
 
 
 def test_no_floor_at_all_is_left_to_the_blind_check():
     depth = np.full((H, W), np.inf, dtype=np.float32)
-    r, _ = depth_to_scan(depth, F, F, CX, CY, CAM_H, **SCAN, **ENDS)
+    r, _ = scan_ends(depth, **SCAN)
     assert np.all(np.isinf(r))
 
 
@@ -73,7 +79,7 @@ def test_textured_wall_still_seen_and_floor_end_does_not_move_it():
     depth = _floor_depth(0.0)
     depth[:, 60:100] = np.minimum(depth[:, 60:100], 1.5)
     r1, a = depth_to_scan(depth, F, F, CX, CY, CAM_H, **SCAN)
-    r2, _ = depth_to_scan(depth, F, F, CX, CY, CAM_H, **SCAN, **ENDS)
+    r2, _ = scan_ends(depth, **SCAN)
     assert _centre(r1, a) == pytest.approx(1.5, abs=0.1)
     assert np.allclose(r1, r2)
 
@@ -88,7 +94,7 @@ def test_floor_end_with_tilted_camera_and_fitted_plane():
     from sar_mission.depth_scan import expected_floor_range
     exp_r, _ = expected_floor_range(v, u, F, F, CX, CY, floor)
     depth[:, 60:100][~(exp_r[:, 60:100] < 1.5)] = np.inf
-    r, a = depth_to_scan(depth, F, F, CX, CY, CAM_H, row_step=1, col_step=4, floor=floor, min_points=3, **ENDS)
+    r, a = scan_ends(depth, row_step=1, col_step=4, floor=floor, min_points=3)
     assert _centre(r, a) == pytest.approx(1.5, abs=0.15)
     assert np.isinf(r[0]) and np.isinf(r[-1])
 
@@ -174,11 +180,37 @@ def test_refitter_replaces_a_fallback_plane_after_agreeing_fits():
     lvl = FloorPlane.level(CAM_H)
     assert ref.update(lvl, 'level', _tilted(5.0)) is None
     assert ref.update(lvl, 'level', _tilted(5.2)) is None
-    new = ref.update(lvl, 'level', _tilted(4.9))
+    new = ref.update(lvl, 'level', _tilted(4.9), stop=1)            # a second stop
     assert new is not None and new.pitch_down_deg == pytest.approx(5.0, abs=0.2)
     # an outlier in between restarts the agreement
     ref = FloorRefitter(needed=3)
     ref.update(lvl, 'saved', _tilted(5.0))
     ref.update(lvl, 'saved', _tilted(12.0))
     assert ref.update(lvl, 'saved', _tilted(12.1)) is None
-    assert ref.update(lvl, 'saved', _tilted(12.0)) is not None
+    assert ref.update(lvl, 'saved', _tilted(12.0), stop=1) is not None
+
+
+def test_refitter_needs_more_than_one_stop_to_replace_a_fallback():
+    ref = FloorRefitter(needed=3, min_stops=2)
+    lvl = FloorPlane.level(CAM_H)
+    for _ in range(5):                                           # one long stop: same view every time
+        assert ref.update(lvl, 'saved', _tilted(5.0), stop=1) is None
+    assert ref.update(lvl, 'saved', _tilted(5.1), stop=2) is not None
+
+
+def test_refine_tracks_a_plane_near_the_current_one_and_ignores_a_box():
+    depth = _floor_depth(4.0, noise=0.003)
+    new = refine_floor_plane(depth, F, F, CX, CY, _tilted(3.0))  # current plane 1 deg off
+    assert new is not None and new.pitch_down_deg == pytest.approx(4.0, abs=0.3)
+    wall = np.full((H, W), 0.8, dtype=np.float32)                # nothing but a wall in view
+    assert refine_floor_plane(wall, F, F, CX, CY, _tilted(4.0)) is None
+
+
+def test_floor_end_check_caches_geometry_until_the_plane_moves():
+    chk = FloorEndCheck(3.0, 0.04, min_rows=3, col_step=4)
+    depth = plain_wall(1.5)
+    r1 = chk.ranges(depth, F, F, CX, CY, LEVEL)
+    key = chk._key
+    assert np.array_equal(r1, chk.ranges(depth, F, F, CX, CY, LEVEL)) and chk._key is key
+    chk.ranges(depth, F, F, CX, CY, _tilted(1.0))
+    assert chk._key != key

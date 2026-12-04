@@ -5,8 +5,9 @@ import math
 
 import numpy as np
 
-from sar_mission.arena import ArenaFrame, court_occupancy, in_court, in_target_area, overlay_occupied, zone_centers
-from sar_mission.coverage import CoverageParams, plan_coverage
+from sar_mission.arena import (ArenaFrame, away_from_wall, court_occupancy, in_court, in_target_area,
+                               overlay_occupied, zone_centers)
+from sar_mission.coverage import CoverageParams, clip_lanes, plan_coverage
 from sar_mission.planner import GridPlanner
 
 W, L = 7.0, 10.0
@@ -75,3 +76,32 @@ def test_court_plan_covers_and_replan_skips_what_was_seen():
     assert again.est_time_s <= 240 + 1e-6
     assert again.covered_fraction >= fresh.covered_fraction - 1e-9    # counts what was already seen
     assert again.viewpoints[0].gain_m2 <= fresh.viewpoints[0].gain_m2 + 1e-9
+
+
+def test_away_from_wall_mask():
+    ax, ay = np.array([0.0, 0.0, 0.0, 3.0]), np.array([-4.9, 2.9, 3.1, 0.0])
+    assert list(away_from_wall(ax, ay, '+y', 2.0, W, L)) == [True, True, False, True]
+    assert list(away_from_wall(ax, ay, '-y', 2.0, W, L)) == [False, True, True, True]
+    assert away_from_wall(ax, ay, '', 2.0, W, L).all() and away_from_wall(ax, ay, '+x', 0.0, W, L).all()
+
+
+def test_clip_lanes_keeps_the_drivable_part():
+    ok = lambda X, Y: np.abs(np.asarray(Y)) <= 3.0
+    out = clip_lanes([(0.0, -5.0), (0.0, 5.0), (1.0, 4.0), (1.0, 4.5)], ok)
+    assert len(out) == 2                                               # second lane is all outside: dropped
+    assert abs(out[0][1] + 3.0) < 0.11 and abs(out[1][1] - 3.0) < 0.11
+
+
+def test_route_respects_the_end_wall_margin_in_the_plan_itself():
+    a = frame()
+    pl = court_planner(a)
+    target, _ = areas(a)
+    drive = lambda X, Y: (lambda ax, ay: in_court(ax, ay, W, L, 0.4) & away_from_wall(ax, ay, '-y', 2.0, W, L)
+                          & away_from_wall(ax, ay, '+y', 2.0, W, L))(*a.odom_to_arena(X, Y)[:2])
+    start = a.arena_to_odom(0.0, 0.0)
+    p = CoverageParams(view_range=2.0, facing_bins=8, search_budget_s=240, speed=0.3, turn_radius=1.5,
+                       lane_spacings=(2.0, 2.5, 3.5), lane_overrun=0.0)
+    for lanes in (True, False):
+        plan = plan_coverage(pl, start, 0.0, target, drive, p, lane_angle=-a.theta, use_lanes=lanes)
+        ys = [a.odom_to_arena(v.x, v.y)[1] for v in plan.viewpoints]
+        assert ys and max(abs(y) for y in ys) <= L / 2 - 2.0 + 0.15

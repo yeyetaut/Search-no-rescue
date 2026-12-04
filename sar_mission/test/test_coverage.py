@@ -4,6 +4,7 @@ import math
 import time
 
 import numpy as np
+import pytest
 
 from sar_mission.coverage import (CoverageGrid, CoverageParams, _Camera, distance_field, exit_time_needed,
                                   field_distance, lane_waypoints, plan_coverage)
@@ -217,7 +218,21 @@ def test_facing_aware_plan_sees_more_poster_fronts_within_budget():
     f_score = evaluate_plan(pl, (-8.5, -8.5), region, p_f, facing)
     b_score = evaluate_plan(pl, (-8.5, -8.5), region, p_b, facing)
     assert f_score > b_score
-    assert abs(f_score - p_f.covered_fraction) < 0.05                 # the planner's own estimate holds up
+    # the planner's estimate holds up: it never claims more than the replay sees (it doesn't count what's seen
+    # while driving to a jump), and isn't far below it
+    assert p_f.covered_fraction - 0.01 <= f_score <= p_f.covered_fraction + 0.1
+    assert p_f.est_time_s > 0.95 * 400                                 # min_gain doesn't stop it early
+
+
+def test_min_gain_means_the_same_with_facings():
+    from sar_mission.coverage import _Setup
+    pl = make_map(BOXES)
+    for nb in (1, 8):
+        S = _Setup(pl, square(4.0), CoverageParams(facing_bins=nb))
+        cell, h = S.g.to_cell((0.0, -3.0)), math.pi / 2
+        seen_cells = len(set(S.cam.visible(cell, h) // nb))
+        credit = len(S.cam.visible(cell, h)) * S.cam.pair_area
+        assert credit == pytest.approx(seen_cells * S.g.res ** 2, rel=0.25)   # one look ~ its cells' area
 
 
 def test_gap_filling_stops_at_the_budget():

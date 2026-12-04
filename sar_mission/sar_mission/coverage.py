@@ -59,7 +59,7 @@ class CoverageParams:
     speed: float = 0.3              # m/s, to turn distance into time
     pause: float = 1.5              # s stopped at the end of each leg
     target_fraction: float = 0.95   # stop once this much of the search area has been seen
-    min_gain: float = 0.5           # m2; a leg must add at least this much new area
+    min_gain: float = 0.5           # m2; a leg must add at least this much new area (a cell seen once = res^2)
     max_viewpoints: int = 60        # gap-filling moves
     lane_spacings: tuple = (1.5, 2.0, 2.5)   # lane patterns tried (m)
     lane_overrun: float = 1.0       # lanes start/end this far outside the search area (m)
@@ -227,6 +227,10 @@ class _Camera:
             back = self.ang[:, None] + math.pi
             off = np.abs(np.arctan2(np.sin(back - phis[None, :]), np.cos(back - phis[None, :])))
             self.bins_seen = off <= math.radians(p.max_view_angle_deg) + 1e-9     # (n_offsets, nb)
+        # one look sees ~2.7 of a cell's 8 facings (60 deg): gains count a cell seen once as res^2, so
+        # min_gain means the same with or without facings
+        per_look = float(self.bins_seen.sum(axis=1).mean()) if self.nb > 1 else 1.0
+        self.pair_area = g.res ** 2 / max(per_look, 1e-9)
         self._los = {}
 
     def visible(self, cell: Cell, heading: float) -> np.ndarray:
@@ -317,6 +321,43 @@ def lane_waypoints(region_xy: np.ndarray, start: Point, angle: float, spacing: f
     return pts
 
 
+class _Setup:
+    """Grid, search region, camera and which (cell, facing) pairs count - shared by plan and evaluate."""
+
+    def __init__(self, planner: GridPlanner, region_fn: MaskFn, p: CoverageParams):
+        self.g = g = CoverageGrid(planner, p.res)
+        self.region = region_fn(g.X, g.Y) & ~g.occ
+        self.n_region = int(self.region.sum())
+        self.area_m2 = self.n_region * g.res ** 2
+        region_idx = np.full(self.region.shape, -1, int)
+        region_idx[self.region] = np.arange(self.n_region)
+        self.cam = _Camera(g, region_idx, p)
+        # facings that face a wall can't be seen: they start as covered and don't count
+        self.blocked = facing_blocked(g, self.region, self.cam.nb, p.facing_clearance)
+        self.n_blocked = int(self.blocked.sum())
+        self.n_pairs = self.n_region * self.cam.nb - self.n_blocked
+
+    def frac(self, covered: np.ndarray) -> float:
+        if self.n_pairs <= 0:
+            return 1.0
+        return (int(np.count_nonzero(covered)) - self.n_blocked) / self.n_pairs
+
+
+def clip_lanes(pts: List[Point], ok: MaskFn, step: float = 0.1) -> List[Point]:
+    """Shorten each lane (consecutive pairs of lane_waypoints) to the part where ok(x, y) holds, so lane ends
+    respect the drive area (e.g. 'stay 2 m off the end walls') and the coverage estimate counts only what the
+    car will really see. A lane with no such part is dropped."""
+    out = []
+    for a, b in zip(pts[0::2], pts[1::2]):
+        n = max(2, int(math.dist(a, b) / step) + 1)
+        t = np.linspace(0.0, 1.0, n)
+        xs, ys = a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t
+        good = np.nonzero(ok(xs, ys))[0]
+        if len(good):
+            out += [(float(xs[good[0]]), float(ys[good[0]])), (float(xs[good[-1]]), float(ys[good[-1]]))]
+    return out
+
+
 # ---------------------------------------------------------------- planner
 # Lattice directions for gap filling: heading k * 45 deg -> (row step, col step); rows = +y, cols = +x
 _DIRS = ((0, 1), (1, 1), (1, 0), (1, -1), (0, -1), (-1, -1), (-1, 0), (-1, 1))
@@ -335,29 +376,16 @@ def plan_coverage(planner: GridPlanner, start: Point, start_yaw: float, region_f
     seen: (x, y, heading) poses the camera has already looked from (re-planning mid-run): counted as covered.
     use_lanes: False = gap filling only, from `start` (re-planning mid-run: lanes would redo covered ground).
     """
-    g = CoverageGrid(planner, p.res)
-    region = region_fn(g.X, g.Y) & ~g.occ
-    n_region = int(region.sum())
-    plan = CoveragePlan(area_m2=n_region * g.res ** 2)
-    if n_region == 0:
+    S = _Setup(planner, region_fn, p)
+    g, region, cam, frac = S.g, S.region, S.cam, S.frac
+    nb, n_region = cam.nb, S.n_region
+    plan = CoveragePlan(area_m2=S.area_m2)
+    if S.n_pairs <= 0:
         plan.covered_fraction = 1.0
         return plan
-    region_idx = np.full(region.shape, -1, int)
-    region_idx[region] = np.arange(n_region)
-    cam = _Camera(g, region_idx, p)
-    nb = cam.nb
-    cell_area = g.res ** 2 / nb             # area worth of one (cell, facing) pair
-    blocked = facing_blocked(g, region, nb, p.facing_clearance)   # can't be seen: start them as covered
-    n_pairs = n_region * nb - int(blocked.sum())
-    if n_pairs == 0:
-        plan.covered_fraction = 1.0
-        return plan
-    n_blocked = int(blocked.sum())
+    cell_area = cam.pair_area               # m2 credited per newly seen (cell, facing) pair
 
-    def frac(covered):
-        return (int(np.count_nonzero(covered)) - n_blocked) / n_pairs
-
-    already = blocked.copy()
+    already = S.blocked.copy()
     for x, y, h in seen:
         already[cam.visible(g.to_cell((x, y)), h)] = True
 
@@ -451,6 +479,13 @@ def plan_coverage(planner: GridPlanner, start: Point, start_yaw: float, region_f
                         if d_ap is None:
                             continue
                         travel = d_ap + p.approach_dist
+                    # a car can't spin round: a first point behind it costs a 3-point turn (or a loop), counted as
+                    # the distance it drives in turn_penalty_s. Without this, re-plans mid-run (everything ahead
+                    # already seen) send the car straight back behind itself.
+                    fx_, fy_ = approach if approach is not None else (x, y)
+                    if p.turn_radius > 0 and math.hypot(fx_ - pos[0], fy_ - pos[1]) >= 0.3 and \
+                            abs(wrap_angle(math.atan2(fy_ - pos[1], fx_ - pos[0]) - yaw)) > math.pi / 2:
+                        travel += p.turn_penalty_s * p.speed
                     if travel / p.speed + p.pause > time_left:
                         continue
                     score = gain / (travel / p.speed + p.pause)
@@ -495,19 +530,19 @@ def plan_coverage(planner: GridPlanner, start: Point, start_yaw: float, region_f
             covered = fresh()
             cand = CoveragePlan(area_m2=plan.area_m2)
             pos, yaw = start, start_yaw
-            for w in lane_waypoints(region_xy, start, angle, spacing, p.lane_overrun):
+            for w in clip_lanes(lane_waypoints(region_xy, start, angle, spacing, p.lane_overrun), candidate_fn):
                 path = planner.plan(pos, w)
                 if path is None:
                     continue                      # unreachable lane end: skip it
                 path = [pos] + path[1:]
-                before = frac(covered)
+                before = int(np.count_nonzero(covered))
                 cam.drive(covered, path)
                 leg = _path_length(path)
                 if math.dist(path[-1], pos) > 0.3:
                     yaw = math.atan2(path[-1][1] - pos[1], path[-1][0] - pos[0])
                 end = path[-1]                    # where the planner really gets to (lane end snapped off walls)
-                cand.viewpoints.append(Viewpoint(end[0], end[1], yaw, None, (frac(covered) - before) * plan.area_m2,
-                                                 float(frac(covered)), leg))
+                gain = (int(np.count_nonzero(covered)) - before) * cell_area
+                cand.viewpoints.append(Viewpoint(end[0], end[1], yaw, None, gain, float(frac(covered)), leg))
                 cand.length_m += leg
                 pos = path[-1]
             lanes_time = cand.length_m / p.speed + len(cand.viewpoints) * p.pause
@@ -529,19 +564,10 @@ def evaluate_plan(planner: GridPlanner, start: Point, region_fn: MaskFn, plan: C
                   p: CoverageParams = CoverageParams()) -> float:
     """Share of the search area (or of its (cell, facing) pairs, by p.facing_bins) a plan's route lets the
     camera see: drive each viewpoint's waypoints with A*, then look along its heading. For comparing plans."""
-    g = CoverageGrid(planner, p.res)
-    region = region_fn(g.X, g.Y) & ~g.occ
-    n_region = int(region.sum())
-    if n_region == 0:
+    S = _Setup(planner, region_fn, p)
+    if S.n_pairs <= 0:
         return 1.0
-    region_idx = np.full(region.shape, -1, int)
-    region_idx[region] = np.arange(n_region)
-    cam = _Camera(g, region_idx, p)
-    covered = facing_blocked(g, region, cam.nb, p.facing_clearance)
-    n_blocked = int(covered.sum())
-    n_pairs = n_region * cam.nb - n_blocked
-    if n_pairs == 0:
-        return 1.0
+    g, cam, covered = S.g, S.cam, S.blocked.copy()
     pos = start
     for v in plan.viewpoints:
         for w in v.waypoints():
@@ -552,4 +578,4 @@ def evaluate_plan(planner: GridPlanner, start: Point, region_fn: MaskFn, plan: C
             cam.drive(covered, path)
             pos = path[-1]
         covered[cam.visible(g.to_cell(pos), v.heading)] = True
-    return (int(np.count_nonzero(covered)) - n_blocked) / n_pairs
+    return S.frac(covered)

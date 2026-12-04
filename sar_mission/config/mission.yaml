@@ -30,7 +30,7 @@ sar_mission:
     camera_fov_deg: 90.0         # usable horizontal field of view (ZED2 ~110)
     lane_spacings: [1.5, 2.0, 2.5, 3.5]   # lane patterns tried; the best that fits search_budget is used.
                                  #   Gaps < 2 x turn_radius need a 3-point turn per lane change (costed below)
-    lane_turn_penalty: 10.0      # s added per lane change that needs a 3-point turn
+    lane_turn_penalty: 10.0      # s added per lane change that needs a 3-point turn, and per gap-filling move to a point behind the car
     lane_overrun: 0.0            # lanes end this far past the search area (walled court: 0)
     coverage_target: 0.95        # fraction of the search area the plan must let the camera see
     coverage_facing_bins: 8      # targets are one-sided standees: count each spot x 8 possible facings, so the plan
@@ -102,8 +102,8 @@ sar_mission:
     floor_end_tol: 0.04          # m (+ slope * range) from the floor plane still counts as floor
     floor_end_min_rows: 3        # image rows of missing depth after the floor's end needed to believe it
     floor_end_invalid_frac: 0.8  # share of those rows that must have no depth
-    floor_end_row_step: 1        # every row (Mac: +0.5 ms at 640x360, +2.3 ms at 1280x720 per frame; Jetson
-                                 #   maybe 5-10x slower). 2 if "Depth scan stale" shows up more than before
+    floor_end_row_step: 1        # every row (Mac: ~0.4 ms at 1280x720 per frame - only rows that can see floor
+                                 #   within floor_end_range are read). 2 if "Depth scan stale" shows up more
     # glass + plain walls by COLOUR (4 Dec): depth sees through glass, but the coloured wood floor visibly ends at
     # the glass rail / wall base. Obstacle where it ends (floor_colour.py). Tried on ~600 ZED photos from 2-3 Dec:
     # no edges on open floor; zone mats, red lines and glare stay floor. Orange cones count as floor (depth sees them).
@@ -113,6 +113,7 @@ sar_mission:
     floor_colour_max_range: 2.5  # m; farther edges ignored (few image rows -> poor distance)
     floor_colour_min_rows: 3     # rows (at 360-row mask) of non-floor needed: thinner = court line / glare
     floor_colour_max_age: 0.3    # s; RGB and depth frames must be this close in time
+    depth_check_log_range: 1.0   # m; log when the floor-end or colour check alone puts an obstacle closer (car tests)
     floor_calibration: true      # fit the floor plane at startup (car still, open floor ahead) - fixes a tilted ZED
     floor_calib_frames: 10       # depth frames to fit (median); ~0.5 s at 15-30 Hz
     floor_calib_timeout: 10.0    # s; then fall back to a level camera at camera_height

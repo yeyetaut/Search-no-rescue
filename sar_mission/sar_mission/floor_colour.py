@@ -11,8 +11,6 @@ plain walls, boxes and posters, and nowhere on open floor (zone mats, red lines 
 Orange cones count as floor by colour - the depth scan sees those.
 """
 
-from typing import Tuple
-
 import numpy as np
 
 from sar_mission.depth_scan import FloorPlane, expected_floor_range
@@ -25,12 +23,13 @@ def floor_mask_from_hsv(hsv: np.ndarray, sat_min: int = 50, val_min: int = 60) -
     return (hsv[..., 1] >= sat_min) & (hsv[..., 2] >= val_min)
 
 
-def floor_mask(bgr: np.ndarray, sat_min: int = 50, val_min: int = 60) -> Tuple[np.ndarray, float]:
-    """(floor mask at MASK_HEIGHT rows, scale = mask px per input px). Needs OpenCV (on the car)."""
+def floor_mask(bgr: np.ndarray, sat_min: int = 50, val_min: int = 60) -> np.ndarray:
+    """Floor mask at MASK_HEIGHT rows. Needs OpenCV (on the car). The caller scales it against the depth image
+    it is matched to (mask rows / depth rows): RGB and depth share the view, not always the resolution."""
     import cv2
     s = MASK_HEIGHT / bgr.shape[0]
     small = cv2.resize(bgr, (max(1, round(bgr.shape[1] * s)), MASK_HEIGHT), interpolation=cv2.INTER_AREA)
-    return floor_mask_from_hsv(cv2.cvtColor(small, cv2.COLOR_BGR2HSV), sat_min, val_min), s
+    return floor_mask_from_hsv(cv2.cvtColor(small, cv2.COLOR_BGR2HSV), sat_min, val_min)
 
 
 def nose_on_floor(mask: np.ndarray, bottom_frac: float = 0.04, min_cols: float = 0.4) -> bool:

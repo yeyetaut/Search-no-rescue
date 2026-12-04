@@ -17,12 +17,30 @@ def row(truth, dist, angle, correct):
     return {'truth': truth, 'dist_m': dist, 'angle_deg': angle, 'correct_rate': correct}
 
 
-def test_frame_result_prefers_the_right_class_then_score():
+def test_frame_result_takes_the_top_score_like_the_mission():
     assert frame_result([], 'HOSTAGE')[:2] == (False, False)
     r = frame_result([D('THREAT', 0.9), D('HOSTAGE', 0.4)], 'HOSTAGE')
+    assert r[:4] == (True, False, 'THREAT', 0.9)                # the wrong box would win the vote
+    r = frame_result([D('THREAT', 0.3), D('HOSTAGE', 0.4)], 'HOSTAGE')
     assert r[:4] == (True, True, 'HOSTAGE', 0.4)
-    r = frame_result([D('THREAT', 0.9), D('SAFE', 0.5)], 'HOSTAGE')
-    assert r[:4] == (True, False, 'THREAT', 0.9)
+
+
+def test_frame_result_applies_the_size_gate():
+    small = [D('HOSTAGE', 0.9, height_px=30.0)]
+    assert frame_result(small, 'HOSTAGE')[0]
+    assert frame_result(small, 'HOSTAGE', min_px=40.0)[:2] == (False, False)   # the mission ignores it
+
+
+def test_summary_keeps_detectors_apart(tmp_path, capsys):
+    from sar_mission.range_test import for_detector, print_summary
+    p = str(tmp_path / 'r.csv')
+    append_row(p, summarise_run('SAFE', 1.0, 0.0, [(True, True, 'SAFE', 0.9, 200.0)], [1.0], 'matcher'))
+    append_row(p, summarise_run('SAFE', 1.0, 0.0, [(False, False, None, None, None)], [None], 'yolo'))
+    assert len(for_detector(read_rows(p), 'yolo')) == 1 and len(for_detector(read_rows(p), '')) == 2
+    print_summary(p, 0.7)
+    assert 'pick one with --detector' in capsys.readouterr().out
+    print_summary(p, 0.7, 'matcher')
+    assert 'view_range: 1.0' in capsys.readouterr().out
 
 
 def test_summarise_run_counts_rates_and_wrong_labels():

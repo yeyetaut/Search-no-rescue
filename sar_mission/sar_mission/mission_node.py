@@ -47,14 +47,15 @@ from visualization_msgs.msg import Marker, MarkerArray
 
 from sar_mission.arena import (ArenaFrame, court_occupancy, court_wall_ranges, default_ring, exit_route, in_court,
                                in_target_area, overlay_occupied,
-                               keep_route_off_wall, search_route, to_local, wall_insets_for, wrap_angle, zone_centers)
+                               keep_route_off_wall, search_route, away_from_wall, to_local, wall_insets_for, wrap_angle, zone_centers)
 from sar_mission.avoidance import (blocked_turn_side, obstacle_ranges, StallDetector, AvoidParams, HeadingPID,
                                    SteeringFilter, arc_pose, choose_command,
                                    reverse_turn_done, reverse_turn_side)
 from sar_mission.coverage import (CoverageGrid, CoverageParams, distance_field, exit_time_needed,
                                   field_distance, plan_coverage)
-from sar_mission.depth_scan import (FloorCalibrator, FloorPlane, FloorRefitter, blind_fraction, depth_to_scan,
-                                    fit_floor_plane, load_floor, save_floor)
+from sar_mission.depth_scan import (FloorCalibrator, FloorEndCheck, FloorPlane, FloorRefitter, blind_fraction,
+                                    depth_to_scan, fit_floor_plane, load_floor, refine_floor_plane, save_floor,
+                                    scan_columns)
 from sar_mission.floor_colour import colour_floor_ranges, floor_mask, nose_on_floor
 from sar_mission.exit_star import ExitLatch, detect_star_on_poster, detect_stars
 from sar_mission.planner import GridPlanner, lookahead_point
@@ -179,12 +180,14 @@ class MissionNode(Node):
         self.obst_min_h_level = P('obstacle_min_height_uncalibrated', 0.10)  # when assuming a level camera
         self.obst_min_h_slope = P('obstacle_min_height_slope', 0.02)  # + this many m per m of range
         self.obst_max_h = P('obstacle_max_height', 1.0)
+        self.depth_min_range = P('depth_min_range', 0.3)      # ZED2 min depth: closer readings are noise
+        self.depth_check_log_range = P('depth_check_log_range', 1.0)  # log floor-end/colour obstacles closer
         # plain walls/boxes give no depth: obstacle where the floor stops short with no depth after it
-        self.floor_end_range = P('floor_end_range', 3.0)          # m; 0 = off
-        self.floor_end_tol = P('floor_end_tol', 0.04)
-        self.floor_end_min_rows = P('floor_end_min_rows', 3)
-        self.floor_end_invalid_frac = P('floor_end_invalid_frac', 0.8)
-        self.floor_end_row_step = P('floor_end_row_step', 1)
+        floor_end_range = P('floor_end_range', 3.0)               # m; 0 = off
+        self.floor_end = FloorEndCheck(
+            floor_end_range, P('floor_end_tol', 0.04), self.obst_min_h_slope, P('floor_end_min_rows', 3),
+            P('floor_end_invalid_frac', 0.8), P('floor_end_row_step', 1),
+            min_range=self.depth_min_range) if floor_end_range > 0 else None
         # glass / plain walls by colour: obstacle where the coloured court floor ends (floor_colour.py)
         self.floor_colour = P('floor_colour_check', True)
         self.floor_colour_sat_min = P('floor_colour_sat_min', 50)
@@ -203,7 +206,6 @@ class MissionNode(Node):
         self.floor_calib_file = os.path.expanduser(P('floor_calib_file', '~/sar_reports/floor_calib.json'))
         self.floor_refit = P('floor_refit', True)                  # keep re-fitting while the car stands still
         self.floor_refit_period = P('floor_refit_period', 1.0)     # s between re-fits
-        self.depth_min_range = P('depth_min_range', 0.3)      # ZED2 min depth: closer readings are noise
         self.depth_blind_max = P('depth_blind_fraction', 0.5)  # more invalid than this = view blocked: stop
         self.max_target_range = P('max_target_range', 4.0)
         self.min_poster_px = P('min_poster_px', 40.0)        # smaller = too far to trust the class
@@ -297,6 +299,9 @@ class MissionNode(Node):
         self.floor_source = ''        # 'fit' | 'saved' | 'level'
         self.floor_refitter = FloorRefitter()
         self.last_refit = 0.0
+        self.refit_stop = 0           # counts stops: fits replacing a saved/level plane must span 2 of them
+        self.refit_moving = True
+        self.refit_rng = np.random.default_rng()
         self.K = None
         self.wp_index, self.wp_start = 0, None
         self.exit_color = None
@@ -330,6 +335,7 @@ class MissionNode(Node):
         self.last_map = None          # latest OccupancyGrid (live map: saved as the semantic map)
         self.last_zone_refresh = 0.0
         self.trail = []               # car path in the map frame, for the semantic map picture
+        self.look_trail = []          # (x, y, yaw) along it: where the camera has looked (re-planning)
         self.map_prefix = os.path.join(self.report_dir, time.strftime('sar_map_%Y%m%d_%H%M%S'))
         self.bridge = CvBridge()
         self.tf_buffer = Buffer()
@@ -480,12 +486,6 @@ class MissionNode(Node):
         return self.prepare_planner(GridPlanner(grid.ravel().tolist(), w, h, 0.05, origin, self.inflation_radius,
                                                 self.plan_resolution, unknown_cost=self.unknown_cost))
 
-    def seen_poses(self):
-        """(x, y, heading) along the trail so far: where the camera has already looked (direction of travel)."""
-        t = self.trail
-        return [(t[i][0], t[i][1], math.atan2(t[i + 1][1] - t[i][1], t[i + 1][0] - t[i][0]))
-                for i in range(len(t) - 1)]
-
     def maybe_replan_live_coverage(self):
         """Live map: at a waypoint, re-plan the rest of the search from here (gap filling only, counting what the
         camera has already seen) on the court + the obstacles mapped so far."""
@@ -494,19 +494,33 @@ class MissionNode(Node):
                 or self.live_coverage_replan <= 0 or now - self.last_coverage_plan < self.live_coverage_replan):
             return
         budget = self.cov_params['search_budget_s'] - self.elapsed()
+        seen = list(self.look_trail)
+        start = keep = None
+        if self.pose is not None and self.wp_index < len(self.route):
+            # plan on from the waypoint the car is already turning to, and keep it: planning from here would
+            # send it straight back behind itself (everything ahead is 'seen') - a 3-point turn every re-plan
+            nx, ny = self.arena.arena_to_odom(*self.route[self.wp_index])
+            yaw = math.atan2(ny - self.pose[1], nx - self.pose[0])
+            start, keep = ((nx, ny), yaw), self.wp_index + 1
+            seen.append((nx, ny, yaw))
+            budget -= math.hypot(nx - self.pose[0], ny - self.pose[1]) / self.nominal_speed + self.look_pause
         if budget < 20.0:
             return
-        self.plan_coverage_route(seen=self.seen_poses(), use_lanes=False, budget=budget)
+        self.plan_coverage_route(seen=seen, use_lanes=False, budget=budget, start=start, keep=keep)
 
-    def plan_coverage_route(self, seen=(), use_lanes=True, budget=None):
+    def plan_coverage_route(self, seen=(), use_lanes=True, budget=None, start=None, keep=None):
         """Plan the search route on the map: lanes + gap filling that let the camera see the search area.
-        Mid-run re-plans (live map) pass the poses already looked from, no lanes, and the time left."""
+        Mid-run re-plans (live map) pass the poses already looked from, no lanes, the time left, where to plan
+        from (((x, y), yaw), map frame) and how many waypoints of the current route to keep."""
         if self.state != 'WAIT':
             self.send(0.0, 0.0)          # planning blocks the control loop for a moment
         t_start = time.monotonic()
         self.last_coverage_plan = t_start
-        start, yaw = (self.pose[:2], self.pose[2]) if self.pose else (self.arena.arena_to_odom(
-            *self.zones[self.start_zone]), 0.0)
+        if start is not None:
+            start, yaw = start
+        else:
+            start, yaw = (self.pose[:2], self.pose[2]) if self.pose else (self.arena.arena_to_odom(
+                *self.zones[self.start_zone]), 0.0)
 
         def region(test):
             def inside(X, Y):
@@ -515,7 +529,14 @@ class MissionNode(Node):
             return inside
         target_area = region(lambda ax, ay: in_target_area(ax, ay, self.court_w, self.court_l, self.zone_size,
                                                            self.target_zone_clearance, self.target_wall_margin))
-        drive_area = region(lambda ax, ay: in_court(ax, ay, self.court_w, self.court_l, self.drive_wall_margin))
+        def drivable(ax, ay):
+            # the walls the route keeps off go in the plan itself, so it only counts what the car will see
+            ok = in_court(ax, ay, self.court_w, self.court_l, self.drive_wall_margin)
+            ok &= away_from_wall(ax, ay, self.glass_wall, self.glass_route_margin, self.court_w, self.court_l)
+            for wall in ('-y', '+y'):
+                ok &= away_from_wall(ax, ay, wall, self.route_end_wall_margin, self.court_w, self.court_l)
+            return ok
+        drive_area = region(drivable)
 
         try:
             params = CoverageParams(speed=self.nominal_speed, pause=self.look_pause,
@@ -535,7 +556,10 @@ class MissionNode(Node):
         if self.route_end_wall_margin > 0:
             for wall in ('-y', '+y'):
                 route = keep_route_off_wall(route, wall, self.route_end_wall_margin, self.court_w, self.court_l)
-        self.route = route if self.state == 'WAIT' else self.route[:self.wp_index] + route
+        if self.state == 'WAIT':
+            self.route = route
+        else:
+            self.route = self.route[:keep if keep is not None else self.wp_index] + route
         self.coverage_pts = plan.waypoints()
         self.path, self.path_wp = None, -1
         self.get_logger().info(
@@ -596,15 +620,23 @@ class MissionNode(Node):
         min_h = self.obst_min_h if self.floor_source in ('fit', 'saved') else self.obst_min_h_level
         ranges, angles = depth_to_scan(depth, fx, fy, cx, cy, self.cam_height, min_h, self.obst_max_h,
                                        min_points=self.depth_min_points, floor=self.floor,
-                                       min_range=self.depth_min_range, min_height_slope=self.obst_min_h_slope,
-                                       floor_end_range=self.floor_end_range, floor_end_tol=self.floor_end_tol,
-                                       floor_end_min_rows=self.floor_end_min_rows,
-                                       floor_end_invalid_frac=self.floor_end_invalid_frac,
-                                       floor_end_row_step=self.floor_end_row_step)
+                                       min_range=self.depth_min_range, min_height_slope=self.obst_min_h_slope)
+        extra = {}                    # depth-free checks: plain walls (floor end) and glass (floor colour)
+        if self.floor_end is not None:
+            extra['floor end'] = self.floor_end.ranges(depth, fx, fy, cx, cy, self.floor)
         if self.floor_colour:
-            cr = self.colour_ranges(msg, depth.shape, fx, fy, cx, cy, len(ranges))
+            cr = self.colour_ranges(msg, depth.shape, fx, fy, cx, cy)
             if cr is not None:
-                ranges = np.minimum(ranges, cr)
+                extra['floor colour'] = cr
+        for name, r in extra.items():
+            # untested on the car: log when one of them alone puts something close ahead (stop or phantom?)
+            alone = (r < self.depth_check_log_range) & (r < ranges)
+            if alone.any():
+                i = int(np.argmin(np.where(alone, r, np.inf)))
+                self.get_logger().info(f'{name} check: obstacle {r[i]:.2f} m at {math.degrees(angles[i]):+.0f} deg '
+                                       f'that depth doesn\'t see ({int(alone.sum())} beams)',
+                                       throttle_duration_sec=1.0)
+            ranges = np.minimum(ranges, r)
         if blind_fraction(depth, self.depth_min_range) >= self.depth_blind_max:
             self.get_logger().warn('Depth view blocked (too close to measure) - treating as obstacle',
                                    throttle_duration_sec=2.0)
@@ -616,7 +648,7 @@ class MissionNode(Node):
         filtered = np.median(np.stack(self.scans), axis=0) if len(self.scans) > 1 else ranges
         self.scan = (filtered, angles, time.monotonic())
 
-    def colour_ranges(self, depth_msg, depth_shape, fx, fy, cx, cy, n_beams):
+    def colour_ranges(self, depth_msg, depth_shape, fx, fy, cx, cy):
         """Floor-colour edge per scan beam (glass, plain walls), or None if no usable RGB frame."""
         rgb = self.latest_rgb
         if rgb is None:
@@ -625,7 +657,7 @@ class MissionNode(Node):
         if abs(t(rgb) - t(depth_msg)) > self.floor_colour_max_age:
             return None
         try:
-            mask, _ = floor_mask(self.bridge.imgmsg_to_cv2(rgb, desired_encoding='bgr8'),
+            mask = floor_mask(self.bridge.imgmsg_to_cv2(rgb, desired_encoding='bgr8'),
                                  self.floor_colour_sat_min, self.floor_colour_val_min)
         except Exception as e:  # noqa: BLE001 - a bad frame must not stop the depth scan
             self.get_logger().warn(f'floor colour check: {e}', throttle_duration_sec=5.0)
@@ -634,8 +666,8 @@ class MissionNode(Node):
             self.get_logger().warn('Floor colour check: the floor in front does not look like the court floor - '
                                    'check skipped (off the court? lighting?)', throttle_duration_sec=10.0)
             return None
-        cols = np.arange(0, depth_shape[1], 8)[:n_beams]          # depth_to_scan's default col_step
-        return colour_floor_ranges(mask, mask.shape[0] / depth_shape[0], cols, fx, fy, cx, cy, self.floor,
+        return colour_floor_ranges(mask, mask.shape[0] / depth_shape[0], scan_columns(depth_shape[1]),
+                                   fx, fy, cx, cy, self.floor,
                                    self.floor_colour_max_range, min_rows=self.floor_colour_min_rows)
 
     def calibrate_floor(self, depth, fx, fy, cx, cy) -> bool:
@@ -671,14 +703,25 @@ class MissionNode(Node):
             self.get_logger().warn(f'Could not save the floor calibration: {e}')
 
     def maybe_refit_floor(self, depth, fx, fy, cx, cy):
-        """While the car stands still, re-fit the floor: refines a fitted plane, replaces a saved/level one."""
+        """While the car stands still, re-fit the floor: refines a fitted plane, replaces a saved/level one.
+        Off with floor_calibration: false (level camera on purpose)."""
+        if not (self.floor_refit and self.floor_calib) or self.state == 'WAIT':
+            return
+        if self.speed_est > self.still_speed:
+            self.refit_moving = True
+            return
+        if self.refit_moving:         # a new stop
+            self.refit_moving, self.refit_stop = False, self.refit_stop + 1
         now = time.monotonic()
-        if (not self.floor_refit or self.state == 'WAIT' or self.speed_est > self.still_speed
-                or now - self.last_refit < self.floor_refit_period):
+        if now - self.last_refit < self.floor_refit_period:
             return
         self.last_refit = now
-        fit = fit_floor_plane(depth, fx, fy, cx, cy, self.cam_height, self.floor_max_tilt, self.floor_height_tol)
-        new = self.floor_refitter.update(self.floor, self.floor_source, fit)
+        if self.floor_source == 'fit':    # already near: least squares on its inliers (~1 ms)
+            fit = refine_floor_plane(depth, fx, fy, cx, cy, self.floor)
+        else:                             # saved / level may be well off: full RANSAC, fresh samples each time
+            fit = fit_floor_plane(depth, fx, fy, cx, cy, self.cam_height, self.floor_max_tilt,
+                                  self.floor_height_tol, rng=self.refit_rng)
+        new = self.floor_refitter.update(self.floor, self.floor_source, fit, self.refit_stop)
         if new is None:
             return
         if self.floor_source != 'fit':
@@ -815,6 +858,7 @@ class MissionNode(Node):
         if self.t0 is not None and self.pose is not None and (
                 not self.trail or math.dist(self.trail[-1], self.pose[:2]) > 0.2):
             self.trail.append((float(self.pose[0]), float(self.pose[1])))
+            self.look_trail.append((float(self.pose[0]), float(self.pose[1]), float(self.pose[2])))
         if self.state == 'DONE':
             self.send(0.0, 0.0)
             return

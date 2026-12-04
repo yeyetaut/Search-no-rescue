@@ -1,6 +1,6 @@
-# Depth fixes: floor calibration, low obstacles, plain walls, glass wall (4 Dec 2026)
+# Depth fixes and coverage: floor calibration, low obstacles, plain walls, glass wall, poster facings (4 Dec 2026)
 
-Written on the laptop. **None of this has run on the car yet.** 138 unit tests pass (`python3 -m pytest test`).
+Written on the laptop. **None of this has run on the car yet.** 159 unit tests pass (`python3 -m pytest test`).
 The colour check was also run on the ~600 ZED photos from 2–3 Dec (`poster_capture/`, not in Git).
 
 ## What was wrong (3 Dec)
@@ -16,9 +16,9 @@ The colour check was also run on the ~600 ZED photos from 2–3 Dec (`poster_cap
 | Change | Where | Setting (`config/mission.yaml`) |
 |---|---|---|
 | **Saved floor calibration.** A good start-up fit is written to a file. When the fit fails, the saved one is used, and "level" only if there's no file | `depth_scan.py` (`save_floor`, `load_floor`, `FloorCalibrator(fallback=)`), `mission_node.py` | `floor_calib_file` (delete it if the mount moves) |
-| **Re-fit while stopped.** At look pauses, a saved or level plane is replaced after 3 fits that agree. A fitted plane is nudged by fits within 3° / 3 cm and left alone by wilder ones (a box in view) | `FloorRefitter`, `maybe_refit_floor` | `floor_refit`, `floor_refit_period` |
+| **Re-fit while stopped.** At look pauses, a saved or level plane is replaced after 3 fits that agree, from at least 2 separate stops. A fitted plane is nudged by fits within 3° / 3 cm and left alone by wilder ones (a box in view). Off when `floor_calibration` is false | `FloorRefitter`, `refine_floor_plane`, `maybe_refit_floor` | `floor_refit`, `floor_refit_period` |
 | **Lower obstacle cut-off that rises with distance:** 6 cm + 2 cm per metre with a fitted or saved plane, and 10 cm on the level fallback. A small tilt error lifts the far floor in proportion to range, so this lets low things nearby be seen without far floor turning into phantoms | `depth_to_scan(min_height_slope=)` | `obstacle_min_height` 0.06, `obstacle_min_height_slope` 0.02, `obstacle_min_height_uncalibrated` 0.10 |
-| **Floor-end check (plain walls).** In each image column, where the textured floor stops short of 3 m and only missing depth follows, there's something there, so put an obstacle at the floor's end. A shiny patch has floor again after it, so it doesn't trigger | `floor_end_ranges` | `floor_end_*` |
+| **Floor-end check (plain walls).** In each image column, where the textured floor stops short of 3 m and only missing depth follows, there's something there, so put an obstacle at the floor's end. A shiny patch has floor again after it, so it doesn't trigger | `FloorEndCheck`, `floor_end_ranges` | `floor_end_*` |
 | **Floor-colour check (glass and plain walls).** The court floor is saturated wood, red lines and coloured mats. Glass, its metal rail, the grey floor behind it, white walls, posters and people are nearly colourless. Walking up each column of the RGB image, the first run of non-floor pixels is where something stands. The floor plane turns that row into a distance. Needs no depth and no pose | `floor_colour.py`, `mission_node.colour_ranges` | `floor_colour_*` |
 
 ### Floor-colour check on the 2–3 Dec photos
@@ -27,7 +27,18 @@ The colour check was also run on the ~600 ZED photos from 2–3 Dec (`poster_cap
 - The 8 closest edges over all 124 sampled frames were all real objects within about 0.3 m: posters, boxes and the glass.
 - **Orange cones count as floor by colour.** The depth scan sees cones, so that's fine.
 - **Off the court** (grey concrete: session 1, stop 1 was shot from outside) every column ends at the bumper. The check now switches itself off, with a warning, when the floor right in front of the car isn't court-coloured.
-- **Speed:** 0.6 ms per frame on the Mac. The floor-end check adds 0.5–2.3 ms depending on resolution.
+- **Speed (Mac, 1280×720):** colour check 0.6 ms, floor-end check 0.4 ms (its floor geometry is cached per plane and
+  only rows that can see floor within 3 m are read; it was 4.7 ms before the review), re-fit while stopped 0.2 ms
+  (least squares near the current plane instead of a full RANSAC, which takes 7 ms).
+
+## Coverage (4 Dec, same PR)
+| Change | Where | Setting |
+|---|---|---|
+| **Poster facings.** Each spot counts as 8 facings; a look sees a standee only within 60° of its front. Facings into a wall or box don't count. Gap filling stops at the time budget | `coverage.py` (`_Camera`, `facing_blocked`) | `coverage_facing_bins`, `max_view_angle_deg`, `facing_clearance` |
+| **Measure the recognition range** instead of guessing 1.5 m: `range_test` uses the mission's detector and its size, depth and range gates | `range_test.py` | sets `view_range`, `max_view_angle_deg` |
+| **Live-map coverage.** Plans on the empty court + what's mapped, re-plans every 30 s from the next waypoint without redoing what was seen. Walls to stay off (glass, end walls) are part of the plan, and going back behind the car costs a 3-point turn | `mission_node.plan_coverage_route`, `arena.court_occupancy`, `away_from_wall`, `coverage.clip_lanes` | `live_coverage_replan`, `route_end_wall_margin`, `lane_turn_penalty` |
+
+On a 7×10 m court: 63% of poster fronts seen at a 1.5 m range, 85% at 2.5 m. The range matters more than anything else in the plan.
 
 ## What others do (searched 4 Dec)
 - **Glass.** Stereolabs says the ZED can't detect glass, and recommends ultrasonic or radar
@@ -81,4 +92,16 @@ The colour check was also run on the ~600 ZED photos from 2–3 Dec (`poster_cap
 8. **Odometry reset on loop closure.** In a live-SLAM run, try the ZED driver's `reset_odom_with_loop_closure: true`
    (check the parameter exists in the car's zed_wrapper version). Drive near the plain front wall, as in run 5,
    and compare the drift.
+   In steps 3–5, watch for `floor end check: obstacle ...` / `floor colour check: obstacle ...` lines: these are
+   obstacles the depth doesn't see. Right on a wall or the glass, they're doing their job. On open floor they're
+   phantoms: note where. For the colour check, lower `floor_colour_sat_min`; for the floor-end check, raise `floor_end_min_rows`.
 9. **CPU:** compare the count of "Depth scan stale" lines with the 3 Dec logs. If it went up, set `floor_end_row_step` to 2.
+10. **Recognition range.** One poster at a time, tape-measured, car still:
+    ```
+    ros2 run sar_mission range_test --truth HOSTAGE --dist 1.0 --angle 0     # 1.0-4.0 m in 0.5 m steps
+    ros2 run sar_mission range_test --truth HOSTAGE --dist 2.0 --angle 45    # then 30 / 45 / 60 deg
+    ros2 run sar_mission range_test --summary --detector yolo
+    ```
+    Do at least two classes. Put the suggested `view_range` and `max_view_angle_deg` into `mission.yaml`.
+11. **Coverage plan time.** Check the `planned in X s` log line at the start, and at each live re-plan. If it
+    takes over 2 s, tell whoever's on the code: it blocks depth scans while it runs.
