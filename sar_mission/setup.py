@@ -12,6 +12,8 @@ setup(
         ('share/' + package_name, ['package.xml', 'README.md']),
         ('share/' + package_name + '/launch', glob('launch/*.launch.py')),
         ('share/' + package_name + '/config', glob('config/*.yaml')),
+        ('share/' + package_name + '/rviz', glob('rviz/*.rviz')),
+        ('share/' + package_name + '/scripts', glob('scripts/*.sh')),
         ('share/' + package_name + '/targets', glob('targets/*.jpg')),  # reference posters
     ],
     install_requires=['setuptools'],
@@ -27,5 +29,7 @@ setup(
         'drive_test = sar_mission.drive_test:main',
         'range_test = sar_mission.range_test:main',
         'map_watch = sar_mission.map_watch:main',
+        'camera_check = sar_mission.camera_check:main',
+        'map_check = sar_mission.map_check:main',
     ]},
 )

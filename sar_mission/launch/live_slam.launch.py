@@ -11,10 +11,11 @@ Start the camera and the car first, as for a normal run:
   ros2 launch car_control car_control.launch.py
   ros2 launch sar_mission live_slam.launch.py start_zone:=green start_yaw_deg:=90.0
 
-Mapping by hand with the controller (the car's code never drives; see docs/manual-mapping-2026-12-04):
-  ros2 launch sar_mission live_slam.launch.py mission:=false database_path:=~/maps/arena_premap_<date>.db
-  Press O on the controller once (car_control: joystick mode). map_watch logs when to stop, turn slower
-  or back off from a wall.
+Mapping by hand with the controller (the car's code never drives): run scripts/manual_map.sh, which starts
+everything, checks the camera and runs
+  ros2 launch sar_mission live_slam.launch.py mission:=false rviz:=true camera_height:=<measured> database_path:=...
+map_watch logs when to stop, turn slower or back off from a wall; rviz shows the map being built
+(config rviz/mapping.rviz). See docs/manual-mapping-2026-12-04.
 
 Pre-mapping drive (the car drives a fixed loop, the database becomes the pre-built map): see config/premap.yaml.
 """
@@ -97,7 +98,7 @@ def launch_setup(context):
                 'approx_rgbd_sync': 'true',
                 'imu_topic': '/zed/zed_node/imu/data',
                 'qos': '0',
-                'rviz': get('rviz'),
+                'rviz': 'false',                         # our own view below (map, path, camera)
                 'rtabmapviz': 'false',
             }.items()),
         Node(
@@ -113,6 +114,13 @@ def launch_setup(context):
                                          'start_yaw_deg': float(get('start_yaw_deg')),
                                          'start_x': float(get('start_x')),
                                          'start_y': float(get('start_y'))})],
+        ),
+        Node(
+            package='rviz2',
+            executable='rviz2',
+            name='rviz2',
+            arguments=['-d', os.path.join(share, 'rviz', 'mapping.rviz')],
+            condition=IfCondition(get('rviz')),
         ),
         Node(                                           # hand-driven mapping: advice only, never drives
             package='sar_mission',

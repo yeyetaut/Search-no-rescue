@@ -1,0 +1,13 @@
+# ZED settings for mapping (4 Dec 2026), loaded on top of zed_wrapper's own config:
+#   ros2 launch zed_wrapper zed_camera.launch.py camera_model:=zed2 publish_map_tf:=false \
+#       ros_params_override_path:=$(ros2 pkg prefix sar_mission)/share/sar_mission/config/zed_mapping.yaml
+# Depth went from ~6 Hz to 11-14 Hz on the Jetson with these. scripts/manual_map.sh starts the ZED like this.
+/**:
+    ros__parameters:
+        general:
+            pub_resolution: "CUSTOM"
+            pub_downscale_factor: 2.0    # half-res images and depth (640x360): ~2x the depth rate, 4x smaller map
+        object_detection:
+            od_enabled: false            # the ZED's own object detection costs CPU and isn't used
+        pos_tracking:
+            area_memory: false           # 3 Dec: status stayed SEARCHING and odom jumped up to 1 m; RTAB-Map does loop closure
