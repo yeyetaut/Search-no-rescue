@@ -214,3 +214,17 @@ def test_floor_end_check_caches_geometry_until_the_plane_moves():
     assert np.array_equal(r1, chk.ranges(depth, F, F, CX, CY, LEVEL)) and chk._key is key
     chk.ranges(depth, F, F, CX, CY, _tilted(1.0))
     assert chk._key != key
+
+
+# ---------------------------------------------------------------- floor from the IMU (4 Dec: shiny floor, no fit)
+def test_floor_from_gravity_uses_the_imu_tilt_and_measures_the_height():
+    from sar_mission.depth_scan import floor_from_gravity
+    up = _tilted(-6.4).normal * 9.74                            # camera tilted UP 6.4 deg, accelerometer units
+    plane = floor_from_gravity(up, CAM_H)
+    assert plane.pitch_down_deg == pytest.approx(-6.4, abs=0.01) and plane.height == CAM_H
+    sparse = _floor_depth(-6.4)                                  # floor at CAM_H, mostly no depth
+    sparse[np.random.default_rng(1).random(sparse.shape) < 0.7] = np.nan     # ~70 % of it, like the real floor
+    plane = floor_from_gravity(up, CAM_H + 0.03, sparse, F, F, CX, CY)
+    assert plane.height == pytest.approx(CAM_H, abs=0.005)       # measured from what depth there is
+    assert floor_from_gravity(up, CAM_H, np.full((H, W), np.nan, np.float32), F, F, CX, CY).height == CAM_H
+    assert floor_from_gravity(np.array([0.0, 0.0, 9.8]), CAM_H) is None    # camera pointing at the ceiling

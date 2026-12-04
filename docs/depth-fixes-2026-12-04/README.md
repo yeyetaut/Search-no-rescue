@@ -1,6 +1,7 @@
 # Depth fixes and coverage: floor calibration, low obstacles, plain walls, glass wall, poster facings (4 Dec 2026)
 
-Written on the laptop. **None of this has run on the car yet.** 159 unit tests pass (`python3 -m pytest test`).
+Written on the laptop, then tried on the car on 4 Dec during pre-mapping runs (see "On the car, 4 Dec" below).
+160 unit tests pass (`python3 -m pytest test`).
 The colour check was also run on the ~600 ZED photos from 2–3 Dec (`poster_capture/`, not in Git).
 
 ## What was wrong (3 Dec)
@@ -30,6 +31,20 @@ The colour check was also run on the ~600 ZED photos from 2–3 Dec (`poster_cap
 - **Speed (Mac, 1280×720):** colour check 0.6 ms, floor-end check 0.4 ms (its floor geometry is cached per plane and
   only rows that can see floor within 3 m are read; it was 4.7 ms before the review), re-fit while stopped 0.2 ms
   (least squares near the current plane instead of a full RANSAC, which takes 7 ms).
+
+## On the car, 4 Dec (pre-mapping attempts)
+| Found | Change | Setting |
+|---|---|---|
+| The court gives depth on only ~21% of the lower image, so the start-up floor fit fails, or "succeeds" ~5° off (phantom walls 0.4 m ahead) | **Floor tilt from the ZED IMU** (gravity while still, rotated into the depth frame); the height is the median of the floor depth near `camera_height`. A depth fit is only kept if it agrees within 2° / 3 cm | `floor_imu`, `imu_topic`; `floor_from_gravity`, `imu_floor` |
+| The camera is tilted **6.2–7.0° up**, ~1° roll, 0.141–0.158 m high (not 4° down; `camera_height` 0.18 in mission.yaml came from a bad fit, 0.15 measured) | The floor-end check runs only on a measured plane (fit, IMU or saved); on the level fallback it made phantoms | — |
+| Stalls read as impacts, and the car kept reversing | Off for pre-mapping | `impact_detect: false` in `premap.yaml` |
+| Once a plain wall fills the view, the ZED odometry jumps 6–10 m | **Stop when the raw ZED odometry jumps** more than this between two messages | `pose_jump_stop` (0 = off; 0.5 in `premap.yaml`) |
+| Depth at 6 Hz | ZED `pub_downscale_factor: 2` (640×360) gives 11–14 Hz | ZED config on the car |
+
+**Not solved:** the ZED odometry under-measures distance on this court, about 2 m short by the far wall, so a self-driven loop
+near the far end ends at the wall (twice). `config/premap.yaml` (a fixed mapping loop, loaded with the new
+`params_file:=` argument of `live_slam.launch.py`) is kept, but don't self-drive it near the far wall until that's fixed.
+Next ideas: joystick mapping with the same RTAB-Map settings, or RTAB-Map's own visual odometry.
 
 ## Coverage (4 Dec, same PR)
 | Change | Where | Setting |

@@ -97,7 +97,8 @@ sar_mission:
     obstacle_min_height_slope: 0.02  # m per m of range: absorbs ~1 deg of tilt error (+6 cm at 3 m)
     obstacle_max_height: 1.0
     # plain walls / boxes give the ZED no depth (3 Dec: drove into a wall): an obstacle is put where the
-    # textured floor stops short with no depth after it. Needs floor in view in front of the thing.
+    # textured floor stops short with no depth after it. Needs floor in view in front of the thing, and a
+    # measured floor plane (fit or saved): off on the level fallback, where it saw phantom walls ~0.7 m ahead.
     floor_end_range: 3.0         # m; only floor closer than this is checked (far floor fades out by itself). 0 = off
     floor_end_tol: 0.04          # m (+ slope * range) from the floor plane still counts as floor
     floor_end_min_rows: 3        # image rows of missing depth after the floor's end needed to believe it
@@ -117,6 +118,9 @@ sar_mission:
     floor_calibration: true      # fit the floor plane at startup (car still, open floor ahead) - fixes a tilted ZED
     floor_calib_frames: 10       # depth frames to fit (median); ~0.5 s at 15-30 Hz
     floor_calib_timeout: 10.0    # s; then fall back to a level camera at camera_height
+    floor_imu: true              # fit failed (4 Dec: the shiny court gives depth on ~20 % of the floor): take the
+                                 #   floor tilt from the ZED's accelerometer (gravity), height from what depth there is
+    imu_topic: /zed/zed_node/imu/data
     floor_max_tilt_deg: 15.0     # reject planes tilted more than this (walls, ramps)
     floor_height_tolerance: 0.15 # fitted camera height must be within this of camera_height (m)
     floor_calib_file: ~/sar_reports/floor_calib.json  # a good start-up fit is saved here; used when the fit fails

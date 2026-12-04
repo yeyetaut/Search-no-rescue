@@ -213,6 +213,34 @@ def refine_floor_plane(depth: np.ndarray, fx: float, fy: float, cx: float, cy: f
     return _lsq_plane(inl) if len(inl) >= min_points else None
 
 
+def floor_from_gravity(up: np.ndarray, cam_height: float, depth: Optional[np.ndarray] = None, fx: float = 0.0,
+                       fy: float = 0.0, cx: float = 0.0, cy: float = 0.0, band: float = 0.05,
+                       min_points: int = 30, max_tilt_deg: float = 15.0) -> Optional[FloorPlane]:
+    """Floor plane from the IMU: `up` = the measured specific force (accelerometer, car standing still) turned
+    into the depth optical frame. Its direction is the floor normal, whatever the floor looks like: the court's
+    shiny wood gives the ZED depth on only ~20 % of the lower image (4 Dec), so RANSAC fits fail there.
+
+    The camera height comes from the depth that IS there: the median of -n.P over points within `band` of
+    cam_height (at least min_points), else cam_height itself. None if `up` isn't believable (tilt > max_tilt).
+    """
+    n = np.asarray(up, dtype=np.float64)
+    norm = float(np.linalg.norm(n))
+    if not math.isfinite(norm) or norm < 1e-6:
+        return None
+    n = n / norm
+    if -n[1] < math.cos(math.radians(max_tilt_deg)):     # optical y points down: up must be near -y
+        return None
+    height = float(cam_height)
+    if depth is not None:
+        pts = _lower_half_points(depth, fx, fy, cx, cy, 4, 4.0)
+        if len(pts):
+            h = -pts.dot(n)
+            near = h[np.abs(h - cam_height) < band]
+            if len(near) >= min_points:
+                height = float(np.median(near))
+    return FloorPlane(n, height)
+
+
 class FloorCalibrator:
     """Fits the floor on the first depth frames while the car stands still (median of `frames` fits).
 

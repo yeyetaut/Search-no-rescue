@@ -39,7 +39,7 @@ from rclpy.duration import Duration
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from rclpy.time import Time
-from sensor_msgs.msg import CameraInfo, Image
+from sensor_msgs.msg import CameraInfo, Image, Imu
 from rcl_interfaces.msg import SetParametersResult
 from std_msgs.msg import Float32MultiArray, String
 from tf2_ros import Buffer, TransformListener
@@ -54,7 +54,8 @@ from sar_mission.avoidance import (blocked_turn_side, obstacle_ranges, StallDete
 from sar_mission.coverage import (CoverageGrid, CoverageParams, distance_field, exit_time_needed,
                                   field_distance, plan_coverage)
 from sar_mission.depth_scan import (FloorCalibrator, FloorEndCheck, FloorPlane, FloorRefitter, blind_fraction,
-                                    depth_to_scan, fit_floor_plane, load_floor, refine_floor_plane, save_floor,
+                                    depth_to_scan, fit_floor_plane, floor_from_gravity, load_floor, planes_agree,
+                                    refine_floor_plane, save_floor,
                                     scan_columns)
 from sar_mission.floor_colour import colour_floor_ranges, floor_mask, nose_on_floor
 from sar_mission.exit_star import ExitLatch, detect_star_on_poster, detect_stars
@@ -205,6 +206,13 @@ class MissionNode(Node):
         # the mount doesn't move: a good fit is saved and used when the start-up fit fails (corner start)
         self.floor_calib_file = os.path.expanduser(P('floor_calib_file', '~/sar_reports/floor_calib.json'))
         self.floor_refit = P('floor_refit', True)                  # keep re-fitting while the car stands still
+        self.pose_jump_stop = P('pose_jump_stop', 0.0)    # m in one 0.1 s tick = tracking lost: stop (0 = off)
+        self.jump_ref = None
+        self.odom_jump = None         # set by on_odom when the ZED odometry jumps
+        self.floor_imu = P('floor_imu', True)                      # fit failed: floor tilt from the ZED's IMU
+        self.imu_acc = deque(maxlen=100)                           # recent accelerometer readings (imu frame)
+        self.imu_frame = ''
+        self.depth_frame = ''
         self.floor_refit_period = P('floor_refit_period', 1.0)     # s between re-fits
         self.depth_blind_max = P('depth_blind_fraction', 0.5)  # more invalid than this = view blocked: stop
         self.max_target_range = P('max_target_range', 4.0)
@@ -347,6 +355,8 @@ class MissionNode(Node):
                                  self.on_info, qos)
         self.create_subscription(Image, P('depth_topic', '/zed/zed_node/depth/depth_registered'), self.on_depth, qos)
         self.create_subscription(Image, P('rgb_topic', '/zed/zed_node/rgb/image_rect_color'), self.on_rgb, qos)
+        if self.floor_imu:
+            self.imu_sub = self.create_subscription(Imu, P('imu_topic', '/zed/zed_node/imu/data'), self.on_imu, qos)
         if self.use_planner:
             map_qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
                                  reliability=ReliabilityPolicy.RELIABLE)
@@ -405,9 +415,17 @@ class MissionNode(Node):
         self.pose = (tr.x, tr.y, yaw_from_quat(tf.transform.rotation))
 
     def on_odom(self, msg: Odometry):
+        p = msg.pose.pose
+        if self.pose_jump_stop > 0:
+            # the raw ZED odometry (no loop-closure corrections) can't move more than a few cm per message
+            now = time.monotonic()
+            last, self.jump_ref = self.jump_ref, (now, p.position.x, p.position.y)
+            if last is not None and now - last[0] < 0.5 and self.state != 'WAIT':
+                d = math.dist(last[1:], self.jump_ref[1:])
+                if d > self.pose_jump_stop:
+                    self.odom_jump = d
         if self.pose_source != 'odom':
             return
-        p = msg.pose.pose
         self.pose = (p.position.x, p.position.y, yaw_from_quat(p.orientation))
 
     def on_map(self, msg: OccupancyGrid):
@@ -613,16 +631,20 @@ class MissionNode(Node):
             return
         depth = self.bridge.imgmsg_to_cv2(msg, desired_encoding='32FC1')
         self.depth = depth
+        self.depth_frame = msg.header.frame_id
         fx, fy, cx, cy = self.K
         if self.floor is None and not self.calibrate_floor(depth, fx, fy, cx, cy):
             return                    # no scan yet -> WAIT holds the car still while calibrating
         self.maybe_refit_floor(depth, fx, fy, cx, cy)
-        min_h = self.obst_min_h if self.floor_source in ('fit', 'saved') else self.obst_min_h_level
+        measured = self.floor_source in ('fit', 'imu', 'saved')
+        min_h = self.obst_min_h if measured else self.obst_min_h_level
         ranges, angles = depth_to_scan(depth, fx, fy, cx, cy, self.cam_height, min_h, self.obst_max_h,
                                        min_points=self.depth_min_points, floor=self.floor,
                                        min_range=self.depth_min_range, min_height_slope=self.obst_min_h_slope)
         extra = {}                    # depth-free checks: plain walls (floor end) and glass (floor colour)
-        if self.floor_end is not None:
+        if self.floor_end is not None and measured:
+            # needs a measured plane: with the level guess on a tilted camera (4 Dec: ~6 deg up) the floor
+            # 'ends' ~0.7 m ahead, because farther floor is more than floor_end_tol off the guessed plane
             extra['floor end'] = self.floor_end.ranges(depth, fx, fy, cx, cy, self.floor)
         if self.floor_colour:
             cr = self.colour_ranges(msg, depth.shape, fx, fy, cx, cy)
@@ -681,6 +703,18 @@ class MissionNode(Node):
                                    throttle_duration_sec=2.0)
             return False
         self.floor, self.floor_source = cal.plane, cal.source
+        imu = self.imu_floor(depth, fx, fy, cx, cy)
+        if imu is not None and not (cal.source == 'fit' and planes_agree(cal.plane, imu, 2.0, 0.03)):
+            # the IMU measures the tilt directly; a depth fit on the shiny court can be 5 deg off (4 Dec:
+            # fit 12.1 deg up / 0.116 m vs IMU 7.0 deg / 0.141 m -> phantom walls 0.4 m ahead)
+            why = (f'depth fit disagrees (pitch {cal.plane.pitch_down_deg:+.1f} deg, {cal.plane.height:.3f} m)'
+                   if cal.source == 'fit' else f'floor fit failed ({len(cal.fits)} good frames)')
+            self.floor, self.floor_source = imu, 'imu'
+            self.get_logger().info(
+                f'Floor from the IMU ({why}): camera {imu.height:.3f} m up, pitch {imu.pitch_down_deg:+.1f} deg '
+                f'(+ = down), roll {imu.roll_deg:+.1f} deg')
+            self.save_floor_calibration('IMU gravity')
+            return True
         if cal.source == 'saved':
             self.get_logger().warn(f'Floor fit failed ({len(cal.fits)} good frames in {cal.timeout:.0f} s): '
                                    f'using the saved calibration, pitch {self.floor.pitch_down_deg:+.1f} deg')
@@ -695,6 +729,32 @@ class MissionNode(Node):
                 f'(camera_height in mission.yaml is {self.cam_height:.3f})')
             self.save_floor_calibration('start-up fit')
         return True
+
+    def on_imu(self, msg: Imu):
+        a = msg.linear_acceleration
+        self.imu_acc.append((a.x, a.y, a.z))
+        self.imu_frame = msg.header.frame_id
+        if self.floor is not None and self.floor_source != 'level' and len(self.imu_acc) == self.imu_acc.maxlen:
+            self.destroy_subscription(self.imu_sub)    # only needed at the start (calibration)
+
+    def imu_floor(self, depth, fx, fy, cx, cy):
+        """Floor plane from gravity (the car stands still during calibration), or None. 4 Dec: the shiny court
+        gives too little depth for the RANSAC fit; the ZED's IMU measured the camera 6.4 deg UP, 1 deg roll."""
+        if not self.floor_imu or len(self.imu_acc) < 20 or not self.imu_frame or not self.depth_frame:
+            return None
+        acc = np.array(self.imu_acc)
+        g = acc.mean(axis=0)
+        if not 8.8 < np.linalg.norm(g) < 10.8 or acc.std(axis=0).max() > 0.3:     # not still / not gravity
+            self.get_logger().warn(f'IMU floor: car not still or odd readings (|a| {np.linalg.norm(g):.2f}, '
+                                   f'std {acc.std(axis=0).max():.2f})')
+            return None
+        try:
+            tf = self.tf_buffer.lookup_transform(self.depth_frame, self.imu_frame, Time(), Duration(seconds=0.5))
+        except Exception as e:  # noqa: BLE001
+            self.get_logger().warn(f'IMU floor: no TF {self.imu_frame} -> {self.depth_frame}: {e}')
+            return None
+        up = quat_to_matrix(tf.transform.rotation) @ g     # accelerometer at rest reads +g pointing UP
+        return floor_from_gravity(up, self.cam_height, depth, fx, fy, cx, cy, max_tilt_deg=self.floor_max_tilt)
 
     def save_floor_calibration(self, note):
         try:
@@ -716,15 +776,16 @@ class MissionNode(Node):
         if now - self.last_refit < self.floor_refit_period:
             return
         self.last_refit = now
-        if self.floor_source == 'fit':    # already near: least squares on its inliers (~1 ms)
+        if self.floor_source in ('fit', 'imu'):    # already near: least squares on its inliers (~1 ms)
             fit = refine_floor_plane(depth, fx, fy, cx, cy, self.floor)
         else:                             # saved / level may be well off: full RANSAC, fresh samples each time
             fit = fit_floor_plane(depth, fx, fy, cx, cy, self.cam_height, self.floor_max_tilt,
                                   self.floor_height_tol, rng=self.refit_rng)
-        new = self.floor_refitter.update(self.floor, self.floor_source, fit, self.refit_stop)
+        new = self.floor_refitter.update(self.floor, 'fit' if self.floor_source == 'imu' else self.floor_source,
+                                         fit, self.refit_stop)
         if new is None:
             return
-        if self.floor_source != 'fit':
+        if self.floor_source not in ('fit', 'imu'):
             self.get_logger().info(f'Floor re-fitted while stopped (was {self.floor_source}): camera '
                                    f'{new.height:.3f} m up, pitch {new.pitch_down_deg:+.1f} deg, '
                                    f'roll {new.roll_deg:+.1f} deg')
@@ -854,6 +915,10 @@ class MissionNode(Node):
     def control_loop(self):
         if self.pose_source == 'tf':
             self.update_pose_from_tf()
+        if self.odom_jump is not None and self.state != 'DONE':
+            self.finish(f'ZED odometry jumped {self.odom_jump:.1f} m between two messages - tracking lost '
+                        f'(camera against a wall?), stopping (pose_jump_stop)')
+            return
         self.update_speed_estimate()
         if self.t0 is not None and self.pose is not None and (
                 not self.trail or math.dist(self.trail[-1], self.pose[:2]) > 0.2):

@@ -1,0 +1,23 @@
+# Pre-mapping drive (4 Dec): the car drives a fixed loop by itself while RTAB-Map builds the map that the real
+# run later loads in localization mode. Loaded LAST on top of mission.yaml + live_slam.yaml:
+#   ros2 launch sar_mission live_slam.launch.py start_zone:=yellow database_path:=~/maps/arena_premap_<date>.db \
+#       camera_height:=0.15 params_file:=$(ros2 pkg prefix sar_mission)/share/sar_mission/config/premap.yaml
+# Arena frame: x across (side walls at +-3.5), y along (end walls at +-5, glass at -y). The loop stays 3 m off
+# the glass (y >= -1.5) and 2.5 m off the far end wall (y <= 2.5), where the ZED tracking drifted on 3 Dec, and goes
+# round the outside one way, down the middle, then round the other way and back past the start (loop closures).
+# Written for a start at yellow (2.75, -4.25); the first point is the one nearest that corner.
+sar_mission:
+  ros__parameters:
+    # 4 Dec run 4: corners 1.25 m from the side walls + start-heading error -> it turned into the left wall.
+    # Now 2 m from the side walls, 3.5 m from the glass, 2.5 m from the far wall (the grid maps up to 4 m out).
+    custom_route: [1.5, -1.5,   1.5, 2.5,   -1.5, 2.5,   -1.5, -1.5,   0.0, -1.5,   0.0, 2.5,
+                   1.5, 2.5,   1.5, -1.5,   -1.5, -1.5,   -1.5, 2.5,   0.0, 2.5,   0.0, 0.0,   1.5, -1.5]
+    live_coverage_replan: 0.0    # fixed route: no coverage re-planning
+    perception_hz: 0.5           # posters don't matter here: leave the CPU to RTAB-Map and the depth scan
+    exit_decision_time: 590.0    # don't go looking for an exit: the operator stops the car when the loop is done
+    impact_detect: false         # 4 Dec: stalls read as impacts (none happened), the car kept reversing
+    camera_height: 0.15          # measured by hand 2 Dec; IMU + floor depth 4 Dec: 0.141-0.158 (mission.yaml 0.18 came from a
+                                 #   depth fit on this floor, which can be well off)
+    pose_jump_stop: 0.5          # m between two ZED odometry messages: tracking lost (camera against a wall) -> stop
+    look_pause: 2.0              # stop-and-go for the map: RTAB-Map (1 Hz) gets a sharp, still keyframe at every stop
+    look_interval: 3.0           #   (~1 m apart); keyframes taken mid-turn are blurred and RGB/depth/odom are out of step
