@@ -26,5 +26,6 @@ setup(
         'check_perception = sar_mission.check_perception:main',
         'drive_test = sar_mission.drive_test:main',
         'range_test = sar_mission.range_test:main',
+        'map_watch = sar_mission.map_watch:main',
     ]},
 )

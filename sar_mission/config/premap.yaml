@@ -16,8 +16,6 @@ sar_mission:
     perception_hz: 0.5           # posters don't matter here: leave the CPU to RTAB-Map and the depth scan
     exit_decision_time: 590.0    # don't go looking for an exit: the operator stops the car when the loop is done
     impact_detect: false         # 4 Dec: stalls read as impacts (none happened), the car kept reversing
-    camera_height: 0.15          # measured by hand 2 Dec; IMU + floor depth 4 Dec: 0.141-0.158 (mission.yaml 0.18 came from a
-                                 #   depth fit on this floor, which can be well off)
     pose_jump_stop: 0.5          # m between two ZED odometry messages: tracking lost (camera against a wall) -> stop
     look_pause: 2.0              # stop-and-go for the map: RTAB-Map (1 Hz) gets a sharp, still keyframe at every stop
     look_interval: 3.0           #   (~1 m apart); keyframes taken mid-turn are blurred and RGB/depth/odom are out of step

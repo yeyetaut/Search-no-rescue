@@ -11,8 +11,10 @@ Start the camera and the car first, as for a normal run:
   ros2 launch car_control car_control.launch.py
   ros2 launch sar_mission live_slam.launch.py start_zone:=green start_yaw_deg:=90.0
 
-Mapping only, the car does not drive (push it by hand / joystick and check the grid in rviz):
-  ros2 launch sar_mission live_slam.launch.py mission:=false rviz:=true
+Mapping by hand with the controller (the car's code never drives; see docs/manual-mapping-2026-12-04):
+  ros2 launch sar_mission live_slam.launch.py mission:=false database_path:=~/maps/arena_premap_<date>.db
+  Press O on the controller once (car_control: joystick mode). map_watch logs when to stop, turn slower
+  or back off from a wall.
 
 Pre-mapping drive (the car drives a fixed loop, the database becomes the pre-built map): see config/premap.yaml.
 """
@@ -24,7 +26,7 @@ import time
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, OpaqueFunction
-from launch.conditions import IfCondition
+from launch.conditions import IfCondition, UnlessCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
@@ -112,6 +114,13 @@ def launch_setup(context):
                                          'start_x': float(get('start_x')),
                                          'start_y': float(get('start_y'))})],
         ),
+        Node(                                           # hand-driven mapping: advice only, never drives
+            package='sar_mission',
+            executable='map_watch',
+            name='map_watch',
+            output='screen',
+            condition=UnlessCondition(get('mission')),
+        ),
     ]
 
 
@@ -128,7 +137,7 @@ def generate_launch_description():
         DeclareLaunchArgument('rviz', default_value='false'),
         DeclareLaunchArgument('params_file', default_value='',
                               description='extra mission parameters loaded last, e.g. config/premap.yaml'),
-        DeclareLaunchArgument('camera_height', default_value='0.18', description='ZED lens height above the floor (m), as camera_height in mission.yaml'),
+        DeclareLaunchArgument('camera_height', default_value='0.15', description='ZED lens height above the floor (m), as camera_height in mission.yaml'),
         DeclareLaunchArgument('database_path', default_value=f'~/sar_reports/live_map_{stamp}.db',
                               description='RTAB-Map database for this run (kept as proof of the on-board map)'),
         OpaqueFunction(function=launch_setup),

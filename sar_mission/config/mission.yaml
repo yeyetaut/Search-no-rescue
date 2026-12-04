@@ -88,7 +88,7 @@ sar_mission:
     # ---------------- obstacle avoidance (depth camera)
     depth_topic: /zed/zed_node/depth/depth_registered
     depth_info_topic: /zed/zed_node/depth/camera_info
-    camera_height: 0.18          # ZED lens height (m); 3 Dec RANSAC floor fit: 0.177 (median of 10 frames). Fallback + fit window centre
+    camera_height: 0.15          # ZED lens height (m): 0.15 by hand, 0.141-0.158 from the IMU + floor depth (4 Dec; the 3 Dec RANSAC 0.177 was off)
     # obstacle = depth point higher than min_height + slope * range above the floor plane (4 Dec)
     obstacle_min_height: 0.06    # with a fitted or saved floor plane. 3 Dec the floor read 5-7 cm high at 0.4 m, but
                                  #   that was with the LEVEL fallback (fit failed every run) - CHECK on the car with
