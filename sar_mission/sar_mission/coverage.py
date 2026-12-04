@@ -34,7 +34,7 @@ Also here: Dijkstra distance fields (used for the exit time budget) and the exit
 import heapq
 import math
 from dataclasses import dataclass, field
-from typing import Callable, List, Optional, Tuple
+from typing import Callable, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -325,12 +325,15 @@ _HEADINGS = [wrap_angle(math.radians(45 * k)) for k in range(8)]
 
 def plan_coverage(planner: GridPlanner, start: Point, start_yaw: float, region_fn: MaskFn,
                   candidate_fn: MaskFn, p: CoverageParams = CoverageParams(),
-                  lane_angle: float = 0.0) -> CoveragePlan:
+                  lane_angle: float = 0.0, seen: Sequence[Tuple[float, float, float]] = (),
+                  use_lanes: bool = True) -> CoveragePlan:
     """Search route (map frame) that lets the camera see the cells where region_fn is true.
 
     region_fn: where targets can be (e.g. the 10 x 10 m search area).
     candidate_fn: where gap-filling moves may go (e.g. search area + buffer corridor).
     lane_angle: direction of the arena's x axis in the map frame (lanes are tried along x and y).
+    seen: (x, y, heading) poses the camera has already looked from (re-planning mid-run): counted as covered.
+    use_lanes: False = gap filling only, from `start` (re-planning mid-run: lanes would redo covered ground).
     """
     g = CoverageGrid(planner, p.res)
     region = region_fn(g.X, g.Y) & ~g.occ
@@ -354,8 +357,12 @@ def plan_coverage(planner: GridPlanner, start: Point, start_yaw: float, region_f
     def frac(covered):
         return (int(np.count_nonzero(covered)) - n_blocked) / n_pairs
 
+    already = blocked.copy()
+    for x, y, h in seen:
+        already[cam.visible(g.to_cell((x, y)), h)] = True
+
     def fresh():
-        return blocked.copy()
+        return already.copy()
 
     # --- gap-filling lattice: straight legs between points 1 m apart, 8 directions
     step = max(1, int(round(p.spacing / g.res)))
@@ -466,6 +473,12 @@ def plan_coverage(planner: GridPlanner, start: Point, start_yaw: float, region_f
             time_left -= travel / p.speed + p.pause
             pos, yaw, cell_now = (x, y), _HEADINGS[k], end
         return out, length
+
+    if not use_lanes:
+        covered = fresh()
+        fill, fill_len = gap_fill(covered, start, start_yaw, p.search_budget_s)
+        return CoveragePlan(viewpoints=fill, area_m2=plan.area_m2, covered_fraction=float(frac(covered)),
+                            length_m=fill_len, est_time_s=fill_len / p.speed + len(fill) * p.pause)
 
     # --- lanes (both orientations, each spacing), simulated on the map with A* detours, then gap filling.
     # Keep the plan that fits the time budget with the best coverage (to 1 %), then the fastest.

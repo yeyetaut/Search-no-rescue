@@ -45,7 +45,8 @@ from std_msgs.msg import Float32MultiArray, String
 from tf2_ros import Buffer, TransformListener
 from visualization_msgs.msg import Marker, MarkerArray
 
-from sar_mission.arena import (ArenaFrame, court_wall_ranges, default_ring, exit_route, in_court, in_target_area,
+from sar_mission.arena import (ArenaFrame, court_occupancy, court_wall_ranges, default_ring, exit_route, in_court,
+                               in_target_area, overlay_occupied,
                                keep_route_off_wall, search_route, to_local, wall_insets_for, wrap_angle, zone_centers)
 from sar_mission.avoidance import (blocked_turn_side, obstacle_ranges, StallDetector, AvoidParams, HeadingPID,
                                    SteeringFilter, arc_pose, choose_command,
@@ -131,10 +132,12 @@ class MissionNode(Node):
                                                      P('lane_half_length', 3.0)))
         # --- coverage search on the pre-built map (route_mode 'lanes' = the fixed route above)
         self.route_mode = P('route_mode', 'coverage') if len(custom) < 2 else 'custom'   # a custom route wins
-        if self.live_map and self.route_mode == 'coverage':
-            # coverage planning needs the whole map up front; a live map is empty at the start
-            self.get_logger().warn('map_mode live: no map yet to plan coverage on - using the lane route')
-            self.route_mode = 'lanes'
+        # live map: it's empty at the start, so coverage is planned on the known empty court (+ whatever the live
+        # map has by then) and re-planned from where the car is every live_coverage_replan s, at a waypoint
+        self.live_coverage_replan = P('live_coverage_replan', 30.0)   # s; 0 = plan once at the start
+        self.route_end_wall_margin = P('route_end_wall_margin', 0.0)  # coverage waypoints kept this far from the
+                                                                       # end walls (live: tracking drifts there)
+        self.last_coverage_plan = 0.0
         self.target_zone_clearance = P('target_zone_clearance', 0.8)  # targets are >= 1 m from zones (rules)
         self.target_wall_margin = P('target_wall_margin', 0.2)        # standees can't be inside the wall
         self.drive_wall_margin = P('drive_wall_margin', 0.4)          # gap-filling moves stay this far from walls
@@ -464,11 +467,44 @@ class MissionNode(Node):
             self.get_logger().error(f'zone distance fields failed: {e}')
             self.zone_dist = {}
 
-    def plan_coverage_route(self):
-        """Plan the search route on the map: lanes + gap filling that let the camera see the search area."""
+    def coverage_planner(self) -> GridPlanner:
+        """The map to plan coverage on: the pre-built map, or (live) the empty court + what's mapped so far."""
+        if not self.live_map:
+            return self.planner
+        grid, w, h, origin = court_occupancy(self.arena, self.court_w, self.court_l, 0.05)
+        m = self.last_map
+        if m is not None and m.info.width and m.info.height:
+            i = m.info
+            overlay_occupied(grid, origin, 0.05, m.data, i.width, i.height, i.resolution,
+                             (i.origin.position.x, i.origin.position.y))
+        return self.prepare_planner(GridPlanner(grid.ravel().tolist(), w, h, 0.05, origin, self.inflation_radius,
+                                                self.plan_resolution, unknown_cost=self.unknown_cost))
+
+    def seen_poses(self):
+        """(x, y, heading) along the trail so far: where the camera has already looked (direction of travel)."""
+        t = self.trail
+        return [(t[i][0], t[i][1], math.atan2(t[i + 1][1] - t[i][1], t[i + 1][0] - t[i][0]))
+                for i in range(len(t) - 1)]
+
+    def maybe_replan_live_coverage(self):
+        """Live map: at a waypoint, re-plan the rest of the search from here (gap filling only, counting what the
+        camera has already seen) on the court + the obstacles mapped so far."""
+        now = time.monotonic()
+        if (not self.live_map or self.route_mode != 'coverage' or self.state != 'SEARCH'
+                or self.live_coverage_replan <= 0 or now - self.last_coverage_plan < self.live_coverage_replan):
+            return
+        budget = self.cov_params['search_budget_s'] - self.elapsed()
+        if budget < 20.0:
+            return
+        self.plan_coverage_route(seen=self.seen_poses(), use_lanes=False, budget=budget)
+
+    def plan_coverage_route(self, seen=(), use_lanes=True, budget=None):
+        """Plan the search route on the map: lanes + gap filling that let the camera see the search area.
+        Mid-run re-plans (live map) pass the poses already looked from, no lanes, and the time left."""
         if self.state != 'WAIT':
             self.send(0.0, 0.0)          # planning blocks the control loop for a moment
         t_start = time.monotonic()
+        self.last_coverage_plan = t_start
         start, yaw = (self.pose[:2], self.pose[2]) if self.pose else (self.arena.arena_to_odom(
             *self.zones[self.start_zone]), 0.0)
 
@@ -482,19 +518,23 @@ class MissionNode(Node):
         drive_area = region(lambda ax, ay: in_court(ax, ay, self.court_w, self.court_l, self.drive_wall_margin))
 
         try:
-            params = CoverageParams(speed=self.nominal_speed, pause=self.look_pause, **self.cov_params)
-            plan = plan_coverage(self.planner, start, yaw, target_area, drive_area, params,
-                                 lane_angle=-self.arena.theta)
-        except Exception as e:  # noqa: BLE001 - never lose the run to the planner: keep the lane route
-            self.get_logger().error(f'coverage planning failed ({e}): keeping the lane route')
+            params = CoverageParams(speed=self.nominal_speed, pause=self.look_pause,
+                                    **dict(self.cov_params, **({'search_budget_s': budget} if budget else {})))
+            plan = plan_coverage(self.coverage_planner(), start, yaw, target_area, drive_area, params,
+                                 lane_angle=-self.arena.theta, seen=seen, use_lanes=use_lanes)
+        except Exception as e:  # noqa: BLE001 - never lose the run to the planner: keep the current route
+            self.get_logger().error(f'coverage planning failed ({e}): keeping the current route')
             self.coverage_planned = True
             return
         self.coverage_planned = True
         if not plan.viewpoints:
-            self.get_logger().warn('coverage planner found no route: keeping the lane route')
+            self.get_logger().warn('coverage planner found no route: keeping the current route')
             return
         route = [self.arena.odom_to_arena(*w)[:2] for w in plan.waypoints()]
         route = self.off_glass([(round(float(x), 2), round(float(y), 2)) for x, y in route])
+        if self.route_end_wall_margin > 0:
+            for wall in ('-y', '+y'):
+                route = keep_route_off_wall(route, wall, self.route_end_wall_margin, self.court_w, self.court_l)
         self.route = route if self.state == 'WAIT' else self.route[:self.wp_index] + route
         self.coverage_pts = plan.waypoints()
         self.path, self.path_wp = None, -1
@@ -781,8 +821,8 @@ class MissionNode(Node):
         if self.state == 'WAIT':
             if self.pose is not None and not self.arena_anchored:
                 self.anchor_arena()
-            if self.arena_anchored and self.planner is not None and self.route_mode == 'coverage' \
-                    and not self.coverage_planned:
+            if self.arena_anchored and (self.planner is not None or self.live_map) \
+                    and self.route_mode == 'coverage' and not self.coverage_planned:
                 self.plan_coverage_route()
             if self.route_mode == 'coverage' and not self.coverage_planned and self.use_planner:
                 now = time.monotonic()
@@ -799,7 +839,7 @@ class MissionNode(Node):
                     # localisation jumped while waiting (e.g. RTAB-Map relocalised): the anchor was wrong
                     self.get_logger().warn('Pose moved since the arena frame was anchored: re-anchoring')
                     self.anchor_arena()
-                    if self.route_mode == 'coverage' and self.planner is not None:
+                    if self.route_mode == 'coverage' and (self.planner is not None or self.live_map):
                         self.coverage_planned = False
                         self.plan_coverage_route()
                 self.t0 = time.monotonic()
@@ -1131,6 +1171,7 @@ class MissionNode(Node):
         self.wp_start = time.monotonic()
         self.progress_ref = None
         self.path, self.path_wp = None, -1
+        self.maybe_replan_live_coverage()
         self.replan()
 
     def check_stuck(self, now, v, steer) -> bool:

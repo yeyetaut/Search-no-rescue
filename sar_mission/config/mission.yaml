@@ -37,6 +37,8 @@ sar_mission:
                                  #   prefers seeing places from several sides (1 = old "seen once from anywhere")
     max_view_angle_deg: 60.0     # poster recognised up to this far off its front - MEASURE (range_test.py)
     facing_clearance: 0.4        # m; a facing pointing into a wall/box this close can't be seen, so isn't counted
+    route_end_wall_margin: 0.0   # m; coverage waypoints kept this far from the end walls (live_slam.yaml: 2.0)
+    live_coverage_replan: 30.0   # live map only: s between re-plans of the rest of the search (0 = never)
     search_budget: 240.0         # s the planned search route may take at nominal_speed (aim: exit by 5 min)
     map_wait_timeout: 20.0       # s to wait for /map before starting on the lane route
     lanes: [-1.75, 0.0, 1.75]    # route_mode lanes: x of the serpentine lanes
