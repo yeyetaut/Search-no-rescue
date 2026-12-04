@@ -25,5 +25,6 @@ setup(
         'mission = sar_mission.mission_node:main',
         'check_perception = sar_mission.check_perception:main',
         'drive_test = sar_mission.drive_test:main',
+        'range_test = sar_mission.range_test:main',
     ]},
 )
