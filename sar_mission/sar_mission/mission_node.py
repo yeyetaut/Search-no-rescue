@@ -145,7 +145,10 @@ class MissionNode(Node):
                                turn_radius=P('turn_radius', 1.5),
                                reverse_turns=P('allow_reverse', False) and P('three_point_turns', True),
                                turn_penalty_s=P('lane_turn_penalty', 10.0),
-                               search_budget_s=P('search_budget', 240.0))
+                               search_budget_s=P('search_budget', 240.0),
+                               facing_bins=P('coverage_facing_bins', 8),
+                               max_view_angle_deg=P('max_view_angle_deg', 60.0),
+                               facing_clearance=P('facing_clearance', 0.4))
         self.map_wait_timeout = P('map_wait_timeout', 20.0)
         self.wp_radius = P('waypoint_radius', 0.8)
         self.exit_zone_radius = P('exit_zone_radius', 0.25)   # final exit waypoint: whole car inside the zone
@@ -496,7 +499,8 @@ class MissionNode(Node):
         self.coverage_pts = plan.waypoints()
         self.path, self.path_wp = None, -1
         self.get_logger().info(
-            f'Coverage route: {len(route)} waypoints, sees {plan.covered_fraction:.0%} of {plan.area_m2:.0f} m2, '
+            f'Coverage route: {len(route)} waypoints, sees {plan.covered_fraction:.0%} of {plan.area_m2:.0f} m2'
+            f'{" (poster fronts, all facings)" if params.facing_bins > 1 else ""}, '
             f'{plan.length_m:.0f} m, ~{plan.est_time_s / 60:.1f} min at {self.nominal_speed} m/s '
             f'(planned in {time.monotonic() - t_start:.1f} s): {route}')
 

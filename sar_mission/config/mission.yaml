@@ -33,6 +33,10 @@ sar_mission:
     lane_turn_penalty: 10.0      # s added per lane change that needs a 3-point turn
     lane_overrun: 0.0            # lanes end this far past the search area (walled court: 0)
     coverage_target: 0.95        # fraction of the search area the plan must let the camera see
+    coverage_facing_bins: 8      # targets are one-sided standees: count each spot x 8 possible facings, so the plan
+                                 #   prefers seeing places from several sides (1 = old "seen once from anywhere")
+    max_view_angle_deg: 60.0     # poster recognised up to this far off its front - MEASURE (range_test.py)
+    facing_clearance: 0.4        # m; a facing pointing into a wall/box this close can't be seen, so isn't counted
     search_budget: 240.0         # s the planned search route may take at nominal_speed (aim: exit by 5 min)
     map_wait_timeout: 20.0       # s to wait for /map before starting on the lane route
     lanes: [-1.75, 0.0, 1.75]    # route_mode lanes: x of the serpentine lanes
