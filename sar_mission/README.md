@@ -17,7 +17,8 @@ RTAB-Map (pre-built map) ─► /map ─► coverage route + A* ──┘       
 | `arena.py` | arena ↔ map frames, zone positions, fallback lane route |
 | `coverage.py` | search route planned on the pre-built map (lanes + gap filling) so the camera sees the whole search area; distance fields for the exit time budget |
 | `planner.py` | A* on the pre-built occupancy grid (obstacles inflated by car width) |
-| `depth_scan.py` | ZED depth image → 2D obstacle scan; floor plane fitted at startup (tilt-proof) |
+| `depth_scan.py` | ZED depth image → 2D obstacle scan; floor plane fitted at startup (tilt-proof), saved and re-fitted; obstacle where the floor ends with no depth after it (plain walls) |
+| `floor_colour.py` | obstacle where the coloured court floor ends in the RGB image: glass wall and plain walls, no depth or pose needed |
 | `avoidance.py` | steer towards the path while keeping clear of the scan's obstacles |
 | `target_matcher.py` | recognises the 15 target posters (ORB features + homography + verification); the poster's class and corner quad, then position from depth |
 | `detectors.py` | one interface over the poster detectors: `matcher` (target_matcher.py) or a trained `yolo` model; YOLO class names → the 4 scored classes |
@@ -114,8 +115,11 @@ default route runs into things, `custom_route` in `config/mission.yaml`. Measure
 **Floor plane.** At startup the node fits the floor from the first ~10 depth frames, so a ZED tilted a
 few degrees no longer sees the far floor as an obstacle. Start the car **still, with open floor in
 front** (not facing a wall). Check the log line `Floor calibrated ...: camera X m up, pitch Y deg`.
-Put X into `camera_height`, because if the fit fails the node falls back to a level camera at that
-height. A pitch of more than about 10° means the mount has moved.
+Put X into `camera_height`. A good fit is saved to `floor_calib_file` (`~/sar_reports/floor_calib.json`)
+and used whenever the start-up fit fails (corner start, shiny floor); only with no saved file does it fall
+back to a level camera, with a 10 cm obstacle cut-off. While the car stands still (look pauses) it keeps
+re-fitting. **Delete the file if the ZED mount is moved.** A pitch of more than about 10° means the mount
+has moved. Details: [docs/depth-fixes-2026-12-04](../docs/depth-fixes-2026-12-04/README.md).
 
 ## 3. Run
 
@@ -246,8 +250,10 @@ but have not run on the car yet.
 5. **Start position (code, untested):** the arena frame assumed the car stands at the zone centre (0.75 m from
    both walls); on 3 Dec it stood closer to the side wall, shifting the virtual walls by the same amount. Pass
    the measured spot: `start_x:=2.9 start_y:=-4.3` (arena frame, metres) on either launch file.
-6. **Floor calibration fails in the corner** (no depth on the shiny floor near the car), so it falls back to a
-   level camera; low obstacles (< ~20 cm) may be missed if the camera is pitched down.
+6. **Floor calibration fails in the corner** (no depth on the shiny floor near the car). **(code, untested, 4 Dec)**
+   it now uses the saved calibration and re-fits while stopped; see
+   [docs/depth-fixes-2026-12-04](../docs/depth-fixes-2026-12-04/README.md), which also covers plain walls
+   (floor-end check) and the glass wall (floor-colour check).
 
 ## Tuning the PIDs (before the first mission run)
 There are two loops. Gains can be changed live with `ros2 param set`, so you don't need to restart.

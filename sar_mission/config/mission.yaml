@@ -30,9 +30,15 @@ sar_mission:
     camera_fov_deg: 90.0         # usable horizontal field of view (ZED2 ~110)
     lane_spacings: [1.5, 2.0, 2.5, 3.5]   # lane patterns tried; the best that fits search_budget is used.
                                  #   Gaps < 2 x turn_radius need a 3-point turn per lane change (costed below)
-    lane_turn_penalty: 10.0      # s added per lane change that needs a 3-point turn
+    lane_turn_penalty: 10.0      # s added per lane change that needs a 3-point turn, and per gap-filling move to a point behind the car
     lane_overrun: 0.0            # lanes end this far past the search area (walled court: 0)
     coverage_target: 0.95        # fraction of the search area the plan must let the camera see
+    coverage_facing_bins: 8      # targets are one-sided standees: count each spot x 8 possible facings, so the plan
+                                 #   prefers seeing places from several sides (1 = old "seen once from anywhere")
+    max_view_angle_deg: 60.0     # poster recognised up to this far off its front - MEASURE (range_test.py)
+    facing_clearance: 0.4        # m; a facing pointing into a wall/box this close can't be seen, so isn't counted
+    route_end_wall_margin: 0.0   # m; coverage waypoints kept this far from the end walls (live_slam.yaml: 2.0)
+    live_coverage_replan: 30.0   # live map only: s between re-plans of the rest of the search (0 = never)
     search_budget: 240.0         # s the planned search route may take at nominal_speed (aim: exit by 5 min)
     map_wait_timeout: 20.0       # s to wait for /map before starting on the lane route
     lanes: [-1.75, 0.0, 1.75]    # route_mode lanes: x of the serpentine lanes
@@ -83,13 +89,45 @@ sar_mission:
     depth_topic: /zed/zed_node/depth/depth_registered
     depth_info_topic: /zed/zed_node/depth/camera_info
     camera_height: 0.18          # ZED lens height (m); 3 Dec RANSAC floor fit: 0.177 (median of 10 frames). Fallback + fit window centre
-    obstacle_min_height: 0.10    # 3 Dec: clear flat floor read 5-7 cm high at 0.4 m; crates/boxes/cones are taller
+    # obstacle = depth point higher than min_height + slope * range above the floor plane (4 Dec)
+    obstacle_min_height: 0.06    # with a fitted or saved floor plane. 3 Dec the floor read 5-7 cm high at 0.4 m, but
+                                 #   that was with the LEVEL fallback (fit failed every run) - CHECK on the car with
+                                 #   a fitted plane (tools: floor_check.py); raise to 0.08 if the floor shows up
+    obstacle_min_height_uncalibrated: 0.10  # when no fit and no saved calibration: assumed-level camera
+    obstacle_min_height_slope: 0.02  # m per m of range: absorbs ~1 deg of tilt error (+6 cm at 3 m)
     obstacle_max_height: 1.0
+    # plain walls / boxes give the ZED no depth (3 Dec: drove into a wall): an obstacle is put where the
+    # textured floor stops short with no depth after it. Needs floor in view in front of the thing, and a
+    # measured floor plane (fit or saved): off on the level fallback, where it saw phantom walls ~0.7 m ahead.
+    floor_end_range: 3.0         # m; only floor closer than this is checked (far floor fades out by itself). 0 = off
+    floor_end_tol: 0.04          # m (+ slope * range) from the floor plane still counts as floor
+    floor_end_min_rows: 3        # image rows of missing depth after the floor's end needed to believe it
+    floor_end_invalid_frac: 0.8  # share of those rows that must have no depth
+    floor_end_row_step: 1        # every row (Mac: ~0.4 ms at 1280x720 per frame - only rows that can see floor
+                                 #   within floor_end_range are read). 2 if "Depth scan stale" shows up more
+    # glass + plain walls by COLOUR (4 Dec): depth sees through glass, but the coloured wood floor visibly ends at
+    # the glass rail / wall base. Obstacle where it ends (floor_colour.py). Tried on ~600 ZED photos from 2-3 Dec:
+    # no edges on open floor; zone mats, red lines and glare stay floor. Orange cones count as floor (depth sees them).
+    floor_colour_check: true     # needs the RGB topic; skips itself if the floor under the nose isn't court-coloured
+    floor_colour_sat_min: 50     # OpenCV HSV saturation (0-255) a floor pixel needs; white/grey/glass are below ~30
+    floor_colour_val_min: 60     # brightness a floor pixel needs (dark = shadow / black objects)
+    floor_colour_max_range: 2.5  # m; farther edges ignored (few image rows -> poor distance)
+    floor_colour_min_rows: 3     # rows (at 360-row mask) of non-floor needed: thinner = court line / glare
+    floor_colour_max_age: 0.3    # s; RGB and depth frames must be this close in time
+    depth_check_log_range: 1.0   # m; log when the floor-end or colour check alone puts an obstacle closer (car tests)
     floor_calibration: true      # fit the floor plane at startup (car still, open floor ahead) - fixes a tilted ZED
     floor_calib_frames: 10       # depth frames to fit (median); ~0.5 s at 15-30 Hz
     floor_calib_timeout: 10.0    # s; then fall back to a level camera at camera_height
+    floor_imu: true              # fit failed (4 Dec: the shiny court gives depth on ~20 % of the floor): take the
+                                 #   floor tilt from the ZED's accelerometer (gravity), height from what depth there is
+    imu_topic: /zed/zed_node/imu/data
     floor_max_tilt_deg: 15.0     # reject planes tilted more than this (walls, ramps)
     floor_height_tolerance: 0.15 # fitted camera height must be within this of camera_height (m)
+    floor_calib_file: ~/sar_reports/floor_calib.json  # a good start-up fit is saved here; used when the fit fails
+                                 #   (corner start, shiny floor). Delete it if the ZED mount is moved.
+    floor_refit: true            # re-fit the floor while stopped (look pauses): a saved/level plane is replaced
+                                 #   after 3 agreeing fits; a fitted one is nudged by fits within 3 deg / 3 cm
+    floor_refit_period: 1.0      # s between re-fits
     car_half_width: 0.30
     clear_dist: 1.2
     stop_dist: 0.45

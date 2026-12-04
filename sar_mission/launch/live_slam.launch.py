@@ -13,6 +13,8 @@ Start the camera and the car first, as for a normal run:
 
 Mapping only, the car does not drive (push it by hand / joystick and check the grid in rviz):
   ros2 launch sar_mission live_slam.launch.py mission:=false rviz:=true
+
+Pre-mapping drive (the car drives a fixed loop, the database becomes the pre-built map): see config/premap.yaml.
 """
 
 import os
@@ -104,6 +106,7 @@ def launch_setup(context):
             condition=IfCondition(get('mission')),
             parameters=[os.path.join(share, 'config', 'mission.yaml'),
                         os.path.join(share, 'config', 'live_slam.yaml'),
+                        *([os.path.expanduser(get('params_file'))] if get('params_file') else []),
                         run_params_file({'start_zone': get('start_zone'),
                                          'start_yaw_deg': float(get('start_yaw_deg')),
                                          'start_x': float(get('start_x')),
@@ -123,6 +126,8 @@ def generate_launch_description():
                               description='car heading in the arena frame (deg); 999 = facing the court centre'),
         DeclareLaunchArgument('mission', default_value='true', description='start the mission node (the car drives)'),
         DeclareLaunchArgument('rviz', default_value='false'),
+        DeclareLaunchArgument('params_file', default_value='',
+                              description='extra mission parameters loaded last, e.g. config/premap.yaml'),
         DeclareLaunchArgument('camera_height', default_value='0.18', description='ZED lens height above the floor (m), as camera_height in mission.yaml'),
         DeclareLaunchArgument('database_path', default_value=f'~/sar_reports/live_map_{stamp}.db',
                               description='RTAB-Map database for this run (kept as proof of the on-board map)'),

@@ -7,7 +7,10 @@ sar_mission:
     odom_frame: map              # the live map starts at the car's start pose: x forward, y left
     use_global_planner: true     # A* on whatever has been mapped so far (needed for the /map subscription)
     map_topic: /rtabmap/map      # zed_wrapper's rtabmap.launch.py runs RTAB-Map in the 'rtabmap' namespace
-    route_mode: lanes            # coverage planning needs a full map up front; set custom_route to override
+    route_mode: coverage         # 4 Dec: planned on the known empty court (+ whatever is mapped by then), re-planned
+                                 #   from where the car is every live_coverage_replan s. 'lanes' = old fixed route
+    live_coverage_replan: 30.0   # s between mid-run re-plans (at a waypoint); 0 = plan once at the start
+    route_end_wall_margin: 2.0   # coverage waypoints stay 2 m from the plain end walls (same reason as ring below)
     unknown_cost: 1.5            # most of the arena is unmapped at first: don't make A* avoid it too hard
     map_wait_timeout: 0.0        # don't wait for a map before driving
     # Stay away from the plain end walls: with the camera close to one the ZED's tracking drifted

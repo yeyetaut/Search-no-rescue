@@ -90,6 +90,18 @@ def wall_insets_for(wall: str, inset: float) -> Tuple[float, float, float, float
     return tuple(out)
 
 
+def away_from_wall(ax, ay, wall: str, margin: float, width: float = COURT_WIDTH, length: float = COURT_LENGTH):
+    """True where (ax, ay) is at least `margin` from one named wall ('' = everywhere). Works on arrays: the
+    area-mask form of keep_route_off_wall, for planners that should never put a waypoint there."""
+    if not wall or margin <= 0:
+        return np.ones(np.shape(ax), bool)
+    if wall not in WALLS:
+        raise ValueError(f'unknown wall {wall!r}: use one of {WALLS} or ""')
+    d = {'-x': np.asarray(ax) + width / 2, '+x': width / 2 - np.asarray(ax),
+         '-y': np.asarray(ay) + length / 2, '+y': length / 2 - np.asarray(ay)}[wall]
+    return d >= margin
+
+
 def keep_route_off_wall(route: Sequence[Point], wall: str, margin: float, width: float = COURT_WIDTH,
                         length: float = COURT_LENGTH) -> List[Point]:
     """Move waypoints so they stay at least `margin` from one wall (e.g. the glass wall: depth sees through
@@ -201,3 +213,37 @@ def exit_route(current: Point, exit_zone: Point, ring=default_ring()) -> List[Po
         route.append(corner)
     route.append(exit_zone)
     return route
+
+
+def court_occupancy(arena: 'ArenaFrame', width: float = COURT_WIDTH, length: float = COURT_LENGTH,
+                    res: float = 0.05, pad: float = 0.5):
+    """Occupancy grid (RTAB-Map style: 0 free, 100 occupied) of the empty court in the odom/map frame, for
+    planning before anything is mapped (live SLAM). Returns (data, width_cells, height_cells, origin): cells
+    inside the court are free, the `pad` m band around it is wall."""
+    import numpy as np
+    corners = [arena.arena_to_odom(sx * (width / 2 + pad), sy * (length / 2 + pad))
+               for sx in (-1, 1) for sy in (-1, 1)]
+    x0, y0 = min(c[0] for c in corners), min(c[1] for c in corners)
+    x1, y1 = max(c[0] for c in corners), max(c[1] for c in corners)
+    w, h = int(math.ceil((x1 - x0) / res)), int(math.ceil((y1 - y0) / res))
+    X, Y = np.meshgrid(x0 + (np.arange(w) + 0.5) * res, y0 + (np.arange(h) + 0.5) * res)
+    ax, ay, _ = arena.odom_to_arena(X, Y)
+    grid = np.where(in_court(ax, ay, width, length), 0, 100).astype(np.int16)
+    return grid, w, h, (x0, y0)
+
+
+def overlay_occupied(grid, origin: Point, res: float, other, other_w: int, other_h: int, other_res: float,
+                     other_origin: Point, threshold: int = 50):
+    """Mark `grid` cells occupied (100) where another occupancy grid (e.g. the live map so far) is occupied.
+    grid: H x W int array, changed in place and returned. other: flat data, row-major (RTAB-Map /map)."""
+    import numpy as np
+    h, w = grid.shape
+    X, Y = np.meshgrid(origin[0] + (np.arange(w) + 0.5) * res, origin[1] + (np.arange(h) + 0.5) * res)
+    c = np.floor((X - other_origin[0]) / other_res).astype(int)
+    r = np.floor((Y - other_origin[1]) / other_res).astype(int)
+    inside = (r >= 0) & (r < other_h) & (c >= 0) & (c < other_w)
+    o = np.asarray(other, dtype=np.int16).reshape(other_h, other_w)
+    occ = np.zeros_like(inside)
+    occ[inside] = o[r[inside], c[inside]] >= threshold
+    grid[occ] = 100
+    return grid
