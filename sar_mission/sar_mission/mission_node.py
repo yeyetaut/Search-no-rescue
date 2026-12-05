@@ -56,7 +56,7 @@ from sar_mission.avoidance import (blocked_turn_side, obstacle_ranges, JoltMeter
                                    SteeringFilter, arc_pose, choose_command,
                                    reverse_turn_done, reverse_turn_side)
 from sar_mission.coverage import (CoverageGrid, CoverageParams, distance_field, exit_time_needed,
-                                  field_distance, plan_coverage)
+                                  expected_new_targets, field_distance, plan_coverage, time_points_lost)
 from sar_mission.depth_scan import (FloorCalibrator, FloorEndCheck, FloorPlane, FloorRefitter, blind_fraction,
                                     depth_to_scan, fit_floor_plane, floor_from_gravity, load_floor, planes_agree,
                                     refine_floor_plane, save_floor,
@@ -198,6 +198,15 @@ class MissionNode(Node):
         self.exit_margin = P('exit_margin', 20.0)             # ... + this many seconds
         self.early_exit = P('early_exit_when_all_found', True)
         self.num_targets = P('num_targets', 12)
+        # search route done but targets still missing: search on only while the targets it's expected to find
+        # are worth more than the exit-time points it costs (v2: 6.67 per target, 1 point per 30 s after 5 min)
+        self.extra_search = P('extra_search', True)
+        self.extra_search_chunk = P('extra_search_chunk', 120.0)        # s planned per stretch, then decide again
+        self.target_detect_prob = P('target_detect_prob', 0.8)          # chance a target in view gets reported
+        self.points_per_target = P('points_per_target', 6.67)           # class + position
+        self.extra_search_min_net = P('extra_search_min_net', 0.5)      # points it must win by
+        self.time_points_full_until = P('time_points_full_until', 300.0)  # run clock (s): full exit points
+        self.time_points = P('time_points', 20.0)
         self.answer_fill = P('answer_fill_unconfirmed', True)   # free answer slots: add targets seen 1-2 times
         self.safe_revisit = P('exit_revisit_safe_posters', True)  # no exit sign yet: look at the SAFE posters again
         self.car_body_half_width = P('car_body_half_width', 0.13)  # m, half the real car width - MEASURE
@@ -577,10 +586,13 @@ class MissionNode(Node):
             return
         self.plan_coverage_route(seen=seen, use_lanes=False, budget=budget, start=start, keep=keep)
 
-    def plan_coverage_route(self, seen=(), use_lanes=True, budget=None, start=None, keep=None):
+    def plan_coverage_route(self, seen=(), use_lanes=True, budget=None, start=None, keep=None,
+                            overrides=None, accept=None) -> bool:
         """Plan the search route on the map: lanes + gap filling that let the camera see the search area.
         Mid-run re-plans (live map) pass the poses already looked from, no lanes, the time left, where to plan
-        from (((x, y), yaw), map frame) and how many waypoints of the current route to keep."""
+        from (((x, y), yaw), map frame) and how many waypoints of the current route to keep.
+        overrides: CoverageParams fields to change for this plan. accept(plan) -> bool: last say before the
+        route is used. Returns True if the route was changed."""
         if self.state != 'WAIT':
             self.send(0.0, 0.0)          # planning blocks the control loop for a moment
         t_start = time.monotonic()
@@ -609,17 +621,20 @@ class MissionNode(Node):
 
         try:
             params = CoverageParams(speed=self.nominal_speed, pause=self.look_pause,
-                                    **dict(self.cov_params, **({'search_budget_s': budget} if budget else {})))
+                                    **dict(self.cov_params, **({'search_budget_s': budget} if budget else {}),
+                                           **(overrides or {})))
             plan = plan_coverage(self.coverage_planner(), start, yaw, target_area, drive_area, params,
                                  lane_angle=-self.arena.theta, seen=seen, use_lanes=use_lanes)
         except Exception as e:  # noqa: BLE001 - never lose the run to the planner: keep the current route
             self.get_logger().error(f'coverage planning failed ({e}): keeping the current route')
             self.coverage_planned = True
-            return
+            return False
         self.coverage_planned = True
         if not plan.viewpoints:
             self.get_logger().warn('coverage planner found no route: keeping the current route')
-            return
+            return False
+        if accept is not None and not accept(plan):
+            return False
         route = [self.arena.odom_to_arena(*w)[:2] for w in plan.waypoints()]
         route = self.off_glass([(round(float(x), 2), round(float(y), 2)) for x, y in route])
         if self.route_end_wall_margin > 0:
@@ -636,6 +651,51 @@ class MissionNode(Node):
             f'{" (poster fronts, all facings)" if params.facing_bins > 1 else ""}, '
             f'{plan.length_m:.0f} m, ~{plan.est_time_s / 60:.1f} min at {self.nominal_speed} m/s '
             f'(planned in {time.monotonic() - t_start:.1f} s): {route}')
+        return True
+
+    def try_extra_search(self, t: float) -> bool:
+        """The search route is done. If targets are still missing, plan a stretch over ground the camera hasn't
+        seen and take it only if the points it's expected to find beat the exit-time points it costs.
+        Returns True if the car keeps searching (route extended). The exit time budget still wins: time_to_leave
+        cuts the stretch short."""
+        if not self.extra_search or self.pose is None or self.planner is None:
+            return False
+        with self.registry_lock:
+            found = len(self.registry.distinct())
+        missing = self.num_targets - found
+        if missing <= 0:
+            return False
+        slack = self.exit_deadline - t - (self.exit_need or 0.0)     # s of search left before it must leave
+        budget = min(self.extra_search_chunk, slack)
+        if budget < 20.0:
+            self.get_logger().info(f'Extra search: {missing} targets missing but only {slack:.0f} s to spare: exiting')
+            return False
+        v = self.speed_ref()
+        arrive_now = t + self.exit_distance() / max(v, 0.05)          # expected exit time if it leaves now
+        slow = self.nominal_speed / max(v, 0.05)                      # plans assume nominal_speed; real is slower
+        verdict = {}
+
+        def worth_it(plan) -> bool:
+            extra_s = plan.est_time_s * max(1.0, slow)
+            n = expected_new_targets(missing, plan.start_fraction, plan.covered_fraction, self.target_detect_prob)
+            gain = n * self.points_per_target
+            cost = time_points_lost(arrive_now, extra_s, self.time_points_full_until, self.tmax, self.time_points)
+            ok = gain - cost >= self.extra_search_min_net
+            verdict.update(ok=ok)
+            self.get_logger().info(
+                f'Extra search: {found}/{self.num_targets} found, seen {plan.start_fraction:.0%} -> '
+                f'{plan.covered_fraction:.0%} of the area in ~{extra_s:.0f} s: +{gain:.1f} pts expected '
+                f'({n:.2f} targets) vs -{cost:.1f} pts exit time -> {"searching on" if ok else "exiting"}')
+            return ok
+
+        changed = self.plan_coverage_route(seen=list(self.look_trail), use_lanes=False, budget=budget,
+                                           overrides={'target_fraction': 1.0}, accept=worth_it)
+        if changed:
+            self.reset_goal_state()
+            self.replan()
+        elif 'ok' not in verdict:
+            self.get_logger().info('Extra search: no unseen ground the car can reach in time: exiting')
+        return changed
 
     def on_clicked_point(self, msg: PointStamped):
         """Calibration helper: click 'Publish Point' in rviz to print map and arena coordinates."""
@@ -1072,7 +1132,7 @@ class MissionNode(Node):
                 self.start_exit(f'all {self.num_targets} targets found')
             elif t > self.search_time_limit:
                 self.start_exit('search time limit')
-            elif self.wp_index >= len(self.route):
+            elif self.wp_index >= len(self.route) and not self.try_extra_search(t):
                 self.start_exit('search route complete')
         if self.state == 'EXIT_PENDING':
             self.start_exit('retry')
