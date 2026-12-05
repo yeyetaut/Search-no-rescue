@@ -19,6 +19,8 @@ RUN_ARGS: Dict[str, Tuple[str, str]] = {
     'answer_start_x': ('0.0', "car's start position in the judges' frame (m), for the answer file"),
     'answer_start_y': ('0.0', ''),
     'answer_start_yaw_deg': ('0.0', "car's start heading in the judges' frame (deg)"),
+    # after a restart: seconds of the 13-min session left, so every deadline moves earlier to fit
+    'time_available': ('600.0', 's of the session left at this launch (600 = a full run)'),
 }
 STRING_ARGS = ('start_zone',)
 

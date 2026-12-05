@@ -42,7 +42,9 @@ def heading_clearance(ranges: np.ndarray, angles: np.ndarray, heading: float, ha
     r, a = ranges[finite], angles[finite]
     along = r * np.cos(a - heading)
     lateral = np.abs(r * np.sin(a - heading))
-    blocking = (along > 0) & (lateral < half_width)
+    # >= 0: a range of 0 means 'touching' (blind view, car past a virtual wall, inside a hit circle) and must
+    # block every heading. With > 0 it blocked nothing and the car drove on at full speed (5 Dec review)
+    blocking = (along >= 0) & (lateral < half_width)
     return float(along[blocking].min()) if blocking.any() else math.inf
 
 
@@ -85,9 +87,8 @@ def path_clearance(ranges: np.ndarray, angles: np.ndarray, headings: Sequence[fl
     t = dx[hh, k, nn] * np.cos(tk) + dy[hh, k, nn] * np.sin(tk)      # along-path offset from that sample
     lat = np.abs(-dx[hh, k, nn] * np.sin(tk) + dy[hh, k, nn] * np.cos(tk))
     along = s[k] + t
-    blocks = (lat < half_width) & (along > 0) & (along <= max_len)
-    return np.where(blocks, along, np.inf).min(axis=1)
-    return along.min(axis=1)
+    blocks = (lat < half_width) & (along >= -1e-9) & (along <= max_len)   # range 0 blocks (see heading_clearance)
+    return np.where(blocks, np.maximum(along, 0.0), np.inf).min(axis=1)
 
 
 def choose_command(goal_bearing: float, ranges: Sequence[float], angles: Sequence[float],
@@ -295,9 +296,10 @@ class StallDetector:
     """
 
     def __init__(self, moving_speed: float = 0.15, stopped_speed: float = 0.05, impact_time: float = 0.6,
-                 start_grace: float = 2.5):
+                 start_grace: float = 2.5, moving_after: float = 0.5):
         self.moving_speed, self.stopped_speed = moving_speed, stopped_speed
         self.impact_time, self.start_grace = impact_time, start_grace
+        self.moving_after = moving_after      # s of forward command before a speed reading counts as 'moving'
         self.reset()
 
     def reset(self):
@@ -312,7 +314,10 @@ class StallDetector:
         if self.cmd_since is None:
             self.cmd_since = now
         if speed >= self.moving_speed:
-            self.was_moving = True
+            # the speed estimate ignores direction and lags ~0.3-0.4 s: right after a reverse it still reads the
+            # reverse speed, which made the ESC's reverse->forward delay look like an impact (5 Dec review)
+            if now - self.cmd_since >= self.moving_after:
+                self.was_moving = True
             self.slow_since = None
             return None
         if speed >= self.stopped_speed:

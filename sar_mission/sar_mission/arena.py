@@ -201,6 +201,44 @@ def search_route(start: Point, ring=default_ring(), lanes: Sequence[float] = (-1
     return loop + serp
 
 
+def car_inside_zone(ax: float, ay: float, ayaw: float, zone: Point, zone_size: float, rear_offset: float,
+                    half_width: float, front_offset: float = 0.05, margin: float = 0.05) -> bool:
+    """True when the whole car is inside the square zone (centre `zone`, side zone_size), `margin` in from its
+    edges. (ax, ay, ayaw) is the camera pose in the arena frame; the car reaches front_offset ahead of the camera
+    and rear_offset behind it, half_width either side. This is the exit rule: a much bigger target than a small
+    circle at the zone centre, which made the car circle next to the walls (5 Dec review)."""
+    c, s = math.cos(ayaw), math.sin(ayaw)
+    lim = zone_size / 2 - margin
+    for along in (front_offset, -rear_offset):
+        for side in (half_width, -half_width):
+            x = ax + along * c - side * s
+            y = ay + along * s + side * c
+            if abs(x - zone[0]) > lim or abs(y - zone[1]) > lim:
+                return False
+    return True
+
+
+def revisit_points(target: Point, seen_from: Sequence[Point], near: float = 1.2, far: float = 2.4,
+                   width: float = COURT_WIDTH, length: float = COURT_LENGTH, wall_margin: float = 0.5) -> List[Point]:
+    """Waypoints to look at a target again, square on from the side it was seen from: `far` then `near` in front
+    of it, so the car arrives facing it. Points closer than wall_margin to a wall are dropped. Used to look for
+    the exit star on the SAFE posters already found when the sign hasn't been read yet."""
+    tx, ty = target
+    if seen_from:
+        sx = float(np.median([p[0] for p in seen_from]))
+        sy = float(np.median([p[1] for p in seen_from]))
+    else:
+        sx, sy = 0.0, 0.0                                   # unknown: from the court centre
+    d = math.hypot(sx - tx, sy - ty)
+    if d < 1e-6:
+        sx, sy, d = -tx, -ty, math.hypot(tx, ty) or 1.0
+        if d < 1e-6:
+            return []
+    ux, uy = (sx - tx) / d, (sy - ty) / d
+    pts = [(round(tx + k * ux, 2), round(ty + k * uy, 2)) for k in (far, near)]
+    return [p for p in pts if in_court(p[0], p[1], width, length, wall_margin)]
+
+
 def exit_route(current: Point, exit_zone: Point, ring=default_ring()) -> List[Point]:
     """Route to the exit zone: go to the loop corner in front of the exit zone, then into it.
 

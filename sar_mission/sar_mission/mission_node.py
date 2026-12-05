@@ -47,7 +47,8 @@ from std_msgs.msg import Float32MultiArray, String
 from tf2_ros import Buffer, TransformListener
 from visualization_msgs.msg import Marker, MarkerArray
 
-from sar_mission.arena import (ArenaFrame, court_occupancy, court_wall_ranges, default_ring, exit_route, in_court,
+from sar_mission.arena import (car_inside_zone, revisit_points,
+                               ArenaFrame, court_occupancy, court_wall_ranges, default_ring, exit_route, in_court,
                                in_target_area, overlay_occupied,
                                keep_route_off_wall, search_route, away_from_wall, to_local, wall_insets_for, wrap_angle, zone_centers)
 from sar_mission.avoidance import (blocked_turn_side, obstacle_ranges, JoltMeter, StallDetector, AvoidParams,
@@ -181,11 +182,25 @@ class MissionNode(Node):
         self.exit_decision_time = P('exit_decision_time', 450.0)
         self.exit_deadline = P('exit_deadline', 540.0)         # time budget: be in the exit zone by this
         self.mission_time_limit = P('mission_time_limit', 590.0)
+        # time_available (launch argument): s of the session left at this launch. After a restart the 13-min
+        # session may have less than Tmax = 600 s left: every deadline moves earlier by the shortfall and the
+        # planned search shrinks in proportion, so the car is in the exit zone before the session ends
+        self.time_available = float(P('time_available', 600.0))
+        self.tmax = float(P('tmax', 600.0))
+        short = self.tmax - self.time_available
+        if short > 0:
+            for name in ('search_time_limit', 'exit_decision_time', 'exit_deadline', 'mission_time_limit'):
+                setattr(self, name, max(30.0, getattr(self, name) - short))
+            self.cov_params['search_budget_s'] *= max(0.1, self.time_available / self.tmax)
+        self.early_exit_after = P('early_exit_after', 300.0) - max(0.0, short)   # full time points until here
         self.nominal_speed = P('nominal_speed', 0.3)          # m/s the car really drives at - MEASURE
         self.exit_safety = P('exit_safety', 1.5)              # exit drive time x this ...
         self.exit_margin = P('exit_margin', 20.0)             # ... + this many seconds
         self.early_exit = P('early_exit_when_all_found', True)
         self.num_targets = P('num_targets', 12)
+        self.answer_fill = P('answer_fill_unconfirmed', True)   # free answer slots: add targets seen 1-2 times
+        self.safe_revisit = P('exit_revisit_safe_posters', True)  # no exit sign yet: look at the SAFE posters again
+        self.car_body_half_width = P('car_body_half_width', 0.13)  # m, half the real car width - MEASURE
         # --- answer file: (x, y, class) per target in the judges' world frame, given at the start as the
         #     car's start position and heading in that frame (defaults: the car's own start frame)
         self.answer_start = (float(P('answer_start_x', 0.0)), float(P('answer_start_y', 0.0)),
@@ -316,6 +331,7 @@ class MissionNode(Node):
         self.rear_clearance = P('rear_clearance', 0.25)       # no map obstacle / wall this close to the bumper
         self.report_dir = os.path.expanduser(P('report_dir', '~/sar_reports'))
         self.answer_path = os.path.expanduser(P('answer_file', '~/sar_reports/answers.csv'))
+        self.backup_old_answers()
 
         # --- state
         self.state = 'WAIT'
@@ -383,7 +399,11 @@ class MissionNode(Node):
         self.create_subscription(Image, P('depth_topic', '/zed/zed_node/depth/depth_registered'), self.on_depth, qos)
         self.create_subscription(Image, P('rgb_topic', '/zed/zed_node/rgb/image_rect_color'), self.on_rgb, qos)
         if self.floor_imu or (self.impact_detect and self.impact_min_jolt > 0):
-            self.imu_sub = self.create_subscription(Imu, P('imu_topic', '/zed/zed_node/imu/data'), self.on_imu, qos)
+            # the ZED IMU runs at a few hundred Hz and depth processing blocks this thread for tens of ms: a deep
+            # queue keeps the samples (the sensor-data default of 5 dropped them and shrank crash spikes)
+            imu_qos = QoSProfile(depth=200, reliability=ReliabilityPolicy.BEST_EFFORT)
+            self.imu_sub = self.create_subscription(Imu, P('imu_topic', '/zed/zed_node/imu/data'), self.on_imu,
+                                                    imu_qos)
         if self.use_planner:
             map_qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
                                  reliability=ReliabilityPolicy.RELIABLE)
@@ -887,7 +907,8 @@ class MissionNode(Node):
                 if ps is not None:
                     poster_stars[id(m)] = ps
         if self.exit_color is None:
-            stars = list(poster_stars.values()) + detect_stars(bgr)
+            stars = [st for st in list(poster_stars.values()) + detect_stars(bgr)
+                     if st.colour != self.start_zone]          # the start zone is never the exit
             if stars:
                 self.get_logger().info(f'saw {stars[0].colour} star ({self.latch.sightings + 1} sightings)',
                                        throttle_duration_sec=1.0)
@@ -930,7 +951,8 @@ class MissionNode(Node):
             poster_name = f'{m.name} ({ps.colour.upper()} Star)' if ps else m.name
             with self.registry_lock:
                 tg = self.registry.add(m.label, conf, ax, ay, self.elapsed(), poster=poster_name,
-                                       map_x=float(pos[0]), map_y=float(pos[1]))
+                                       map_x=float(pos[0]), map_y=float(pos[1]),
+                                       seen_from=self.arena.odom_to_arena(pose[0], pose[1])[:2])
             self.get_logger().info(
                 f'poster "{poster_name}" -> {m.label} (dist={z:.2f} m, map=({pos[0]:.2f}, {pos[1]:.2f}), '
                 f'arena=({ax:.2f}, {ay:.2f}), score={m.score:.2f}, {m.inliers} inl) '
@@ -1025,6 +1047,11 @@ class MissionNode(Node):
                         self.plan_coverage_route()
                 self.t0 = time.monotonic()
                 self.start_pose = tuple(self.pose)
+                self.get_logger().info(
+                    f'Answer frame: the camera position now = world ({self.answer_start[0]:.2f}, '
+                    f'{self.answer_start[1]:.2f}) heading {math.degrees(self.answer_start[2]):.0f} deg '
+                    f'(answer_start_*). Time available {self.time_available:.0f} s: exit by {self.exit_deadline:.0f} s, '
+                    f'hard stop {self.mission_time_limit:.0f} s')
                 self.write_answers()      # a (re)start clears the answer file
                 self.set_state('SEARCH')
                 self.wp_start = self.t0
@@ -1040,7 +1067,8 @@ class MissionNode(Node):
         if self.state == 'SEARCH':
             with self.registry_lock:
                 all_found = len(self.registry.distinct()) >= self.num_targets   # one per standee
-            if self.early_exit and all_found and self.exit_color:
+            # before ~5 min an earlier exit earns nothing more, and more searching may find a missed target
+            if self.early_exit and all_found and self.exit_color and t + (self.exit_need or 0.0) >= self.early_exit_after:
                 self.start_exit(f'all {self.num_targets} targets found')
             elif t > self.search_time_limit:
                 self.start_exit('search time limit')
@@ -1093,8 +1121,12 @@ class MissionNode(Node):
             if not force and self.elapsed() < self.exit_decision_time:
                 if self.state != 'EXIT_PENDING':
                     self.get_logger().warn(f'{why}, but no exit sign seen yet: repeating the corridor loop')
-                    ring = self.off_glass(search_route(self.arena_pose()[:2], self.ring)[:5])
-                    self.route = self.route[:self.wp_index] + ring
+                    here = self.arena_pose()[:2]
+                    looks = self.safe_revisit_route(here) if self.safe_revisit else []
+                    ring = self.off_glass(search_route(here, self.ring)[:5])
+                    if looks:
+                        self.get_logger().info(f'Looking at the SAFE posters again for the exit star: {looks}')
+                    self.route = self.route[:self.wp_index] + looks + ring
                     self.set_state('EXIT_PENDING')
                     self.reset_goal_state()
                     self.replan()
@@ -1112,6 +1144,21 @@ class MissionNode(Node):
         self.get_logger().info(f'{why}: heading to {color.upper()} exit via {self.route[self.wp_index:]}')
         self.set_state('EXIT')
         self.replan()
+
+    def safe_revisit_route(self, here) -> list:
+        """Waypoints that look square on at each SAFE poster found so far (nearest first): the exit star is on
+        one of them."""
+        with self.registry_lock:
+            safe = [(t.x, t.y, list(t.seen_from)) for t in self.registry.distinct(1) if t.label == 'SAFE']
+        route, pos = [], tuple(here)
+        while safe:
+            k = min(range(len(safe)), key=lambda i: math.dist(pos, safe[i][:2]))
+            tx, ty, seen = safe.pop(k)
+            pts = revisit_points((tx, ty), seen, width=self.court_w, length=self.court_l)
+            if pts:
+                route += pts
+                pos = pts[-1]
+        return route
 
     def finish(self, why: str):
         self.send(0.0, 0.0)
@@ -1145,9 +1192,16 @@ class MissionNode(Node):
         path = self.current_path(waypoint)
         goal = path[-1] if path else waypoint   # waypoint snapped out of an obstacle by the planner
         final_exit = self.state == 'EXIT' and self.wp_index == len(self.route) - 1
-        # the exit counts only at the real zone centre: the snapped A* goal can be well outside the zone
-        if math.dist(waypoint if final_exit else goal, (x, y)) < (self.exit_zone_radius if final_exit
-                                                                  else self.wp_radius):
+        # final exit: done once the whole car is inside the zone square (or the camera at its centre). Not the
+        # snapped A* goal: that can be well outside the zone
+        if final_exit:
+            ax, ay, ayaw = self.arena_pose()
+            arrived = (car_inside_zone(ax, ay, ayaw, self.route[-1], self.zone_size, self.car_rear_offset,
+                                       self.car_body_half_width)
+                       or math.dist(waypoint, (x, y)) < self.exit_zone_radius)
+        else:
+            arrived = math.dist(goal, (x, y)) < self.wp_radius
+        if arrived:
             self.get_logger().info(f'Reached waypoint {self.wp_index} ({gx}, {gy})')
             return self.next_waypoint()
         if now - self.wp_start > self.wp_timeout and not final_exit:   # never 'skip' into the exit zone
@@ -1197,7 +1251,7 @@ class MissionNode(Node):
             self.publish_steer_debug(heading, steer)
         if self.handle_impact(now, v, steer, bearing, ranges, angles):
             return                        # ran into something unseen: stopped / backing off
-        if self.check_stuck(now, v, steer):
+        if self.check_stuck(now, v, steer, bearing, ranges, angles):
             return                        # started reversing or skipped the waypoint
         self.send(v, steer)
 
@@ -1232,7 +1286,8 @@ class MissionNode(Node):
         if self.stall.update(now, forward, self.speed_est) != 'impact':
             return False                  # 'no start' is left to check_stuck (ESC start-up, full-lock stalls)
         self.stall.reset()
-        jolt = self.jolt.peak(now, self.stall.impact_time + 0.7) if self.impact_min_jolt > 0 else None
+        # 'impact' fires ~1-1.5 s after the contact (speed estimate window + impact_time): look back 2.5 s
+        jolt = self.jolt.peak(now, 2.5) if self.impact_min_jolt > 0 else None
         if jolt is not None and jolt < self.impact_min_jolt:
             # logged every time: these numbers set impact_min_jolt
             self.get_logger().info(f'Stopped while driving forward, but no jolt ({jolt:.1f} < {self.impact_min_jolt:.1f} '
@@ -1373,19 +1428,29 @@ class MissionNode(Node):
         self.maybe_replan_live_coverage()
         self.replan()
 
-    def check_stuck(self, now, v, steer) -> bool:
+    def check_stuck(self, now, v, steer, bearing=0.0, ranges=None, angles=None) -> bool:
         x, y, _ = self.pose
         if self.progress_ref is None or math.hypot(x - self.progress_ref[1], y - self.progress_ref[2]) > 0.15:
             self.progress_ref = (now, x, y)
             return False
         if now - self.progress_ref[0] > self.stuck_time:
             self.progress_ref = (now, x, y)
-            wheel = -1 if steer > 0 else 1          # back out with the wheels turned the other way
-            if not (self.allow_reverse and self.start_reverse(now, wheel, 0, self.stuck_reverse_dist, 'Stuck')):
-                if self.state == 'EXIT' and self.wp_index >= len(self.route) - 1:
+            final_exit = self.state == 'EXIT' and self.wp_index >= len(self.route) - 1
+            if abs(steer) > 1e-3 or ranges is None:
+                wheel = -1 if steer > 0 else 1      # back out with the wheels turned the other way
+            else:                                   # blocked (steer 0): swing the nose to the goal / open side
+                wheel = -blocked_turn_side(bearing, ranges, angles)
+            # stuck reverses count towards the blocked-reverse limit, then the waypoint is skipped (5 Dec: a
+            # blocked car reversed every 5 s until the waypoint timeout). The exit zone is never given up on.
+            may_reverse = self.allow_reverse and (final_exit or self.blocked_reverses < self.max_blocked_reverses)
+            if may_reverse and self.start_reverse(now, wheel, 0, self.stuck_reverse_dist, 'Stuck'):
+                self.blocked_reverses += 1
+            else:
+                if final_exit:
                     # skipping the last exit waypoint would end the mission wherever the car is
                     self.get_logger().warn('Stuck short of the exit zone, no room to reverse - still trying',
                                            throttle_duration_sec=2.0)
+                    self.send(0.0, 0.0)             # stop pushing (a bump costs a point); try again next tick
                 else:
                     self.get_logger().warn('Stuck (no progress) - skipping waypoint')
                     self.next_waypoint()
@@ -1413,7 +1478,20 @@ class MissionNode(Node):
         if self.start_pose is None:
             return []
         with self.registry_lock:
-            return self.registry.answers(self.to_answer_frame, self.num_targets)
+            return self.registry.answers(self.to_answer_frame, self.num_targets, fill=self.answer_fill)
+
+    def backup_old_answers(self):
+        """A new launch starts an empty answer file (only the last run is scored); the old one is kept as
+        answers_<time>.csv in case this launch was a mistake."""
+        try:
+            if os.path.exists(self.answer_path) and os.path.getsize(self.answer_path) > 0:
+                stem, ext = os.path.splitext(self.answer_path)
+                old = f'{stem}_{time.strftime("%Y%m%d_%H%M%S", time.localtime(os.path.getmtime(self.answer_path)))}{ext}'
+                os.replace(self.answer_path, old)
+                self.get_logger().info(f'Previous answer file kept as {old}')
+            self.write_answers()
+        except Exception as e:  # noqa: BLE001 - never stop the launch over this
+            self.get_logger().error(f'could not reset the answer file: {e}')
 
     def write_answers(self):
         """The judged answer file: one 'x, y, CLASS' line per target, most-seen first, at most num_targets."""
@@ -1463,16 +1541,19 @@ class MissionNode(Node):
         grid = dict(data=msg.data, width=i.width, height=i.height, resolution=i.resolution,
                     origin=(i.origin.position.x, i.origin.position.y, yaw_from_quat(i.origin.orientation)))
         with self.registry_lock:
-            targets = self.registry.report()
+            targets = self.registry.report(distinct=True)       # one per standee, as in the answer file
         try:
-            paths = save_semantic_map(
-                self.map_prefix, grid, targets, self.trail,
-                to_world=self.to_answer_frame if self.start_pose is not None else None,
-                extra=dict(map_frame=msg.header.frame_id, exit_color=self.exit_color, state=self.state,
-                           elapsed_s=round(self.elapsed(), 1), start_zone=self.start_zone,
-                           world_frame=f'judges\' world frame (world_x, world_y): car started at '
-                                       f'({self.answer_start[0]:.2f}, {self.answer_start[1]:.2f}) heading '
-                                       f'{math.degrees(self.answer_start[2]):.0f} deg'))
+            # this run's set, plus semantic_map_latest.* (a fixed name: no hunting for the right run's files)
+            paths = []
+            for prefix in (self.map_prefix, os.path.join(self.report_dir, 'semantic_map_latest')):
+                paths += save_semantic_map(
+                    prefix, grid, targets, self.trail,
+                    to_world=self.to_answer_frame if self.start_pose is not None else None,
+                    extra=dict(map_frame=msg.header.frame_id, exit_color=self.exit_color, state=self.state,
+                               elapsed_s=round(self.elapsed(), 1), start_zone=self.start_zone,
+                               world_frame=f'judges\' world frame (world_x, world_y): car started at '
+                                           f'({self.answer_start[0]:.2f}, {self.answer_start[1]:.2f}) heading '
+                                           f'{math.degrees(self.answer_start[2]):.0f} deg'))
         except Exception as e:  # noqa: BLE001 - never lose the run over a file write
             self.get_logger().error(f'semantic map save failed: {e}')
             return

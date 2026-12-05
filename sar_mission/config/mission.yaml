@@ -39,7 +39,9 @@ sar_mission:
     facing_clearance: 0.4        # m; a facing pointing into a wall/box this close can't be seen, so isn't counted
     route_end_wall_margin: 0.0   # m; coverage waypoints kept this far from the end walls (live_slam.yaml: 2.0)
     live_coverage_replan: 30.0   # live map only: s between re-plans of the rest of the search (0 = never)
-    search_budget: 240.0         # s the planned search route may take at nominal_speed (aim: exit by 5 min)
+    search_budget: 300.0         # s the planned search route may take at nominal_speed. 5 Dec: 300 (was 240). The
+                                 #   look pauses add ~20 %, so the exit lands at ~6.5 min: an exit before 5 min earns
+                                 #   nothing more, each later minute costs 2 pts, each target found is worth 6.7
     map_wait_timeout: 20.0       # s to wait for /map before starting on the lane route
     lanes: [-1.75, 0.0, 1.75]    # route_mode lanes: x of the serpentine lanes
     lane_half_length: 3.0
@@ -72,16 +74,26 @@ sar_mission:
     # it finds a target. Plan: search route sized to finish ~4-5 min (search_budget), exit when it's done;
     # the time budget only forces the exit if the route runs long.
     waypoint_radius: 0.8
-    exit_zone_radius: 0.25       # final exit waypoint: camera this close to the zone centre (whole car inside)
+    exit_zone_radius: 0.25       # final exit: done when the whole car is inside the zone square (car_body_half_width,
+                                 #   car_rear_offset), or the camera this close to the zone centre
+    car_body_half_width: 0.13    # m, half the car's real width (for 'whole car inside the exit zone') - MEASURE
     waypoint_timeout: 30.0
     nominal_speed: 0.3           # m/s the car REALLY drives at `speed` - MEASURE (time it over 5 m)
     exit_safety: 1.5             # time budget: leave when elapsed + exit drive time * exit_safety
     exit_margin: 20.0            #   + exit_margin reaches exit_deadline (distance from the map)
     exit_deadline: 540.0         # be inside the exit zone by 9 min (1 min spare before Tmax)
     search_time_limit: 480.0     # backstop only; the time budget above normally decides
-    exit_decision_time: 450.0    # route done but no exit sign: keep looping until then, then guess
+    exit_decision_time: 540.0    # route done but no exit sign: keep looking until then, then guess. 5 Dec: 540 (was
+                                 #   450), so the time budget alone forces the guess: a wrong zone loses ~20 pts,
+                                 #   another minute of looking costs 2
+    exit_revisit_safe_posters: true  # no exit sign yet: drive back to look square on at each SAFE poster found
+                                 #   (the star is on one of them), then loop
+    tmax: 600.0                  # s, the scored run's time limit (v2 rules)
+    time_available: 600.0        # s of the 13-min session left at launch: give it after a restart
+                                 #   (time_available:=... on the launch line); all deadlines move earlier to fit
     mission_time_limit: 590.0    # hard stop just before Tmax = 600 s
-    early_exit_when_all_found: true  # leave as soon as num_targets are confirmed and the exit sign is known
+    early_exit_when_all_found: true  # leave once num_targets standees are confirmed and the exit sign is known,
+    early_exit_after: 300.0      #   but not to arrive before this (s): until 5 min an earlier exit earns nothing
     num_targets: 12
     fallback_exit_color: ''      # colour to use if the sign is never seen ('' = nearest other zone)
 
@@ -173,7 +185,8 @@ sar_mission:
     # CHECK on the day which wall is glass: '-x' | '+x' | '-y' | '+y' | '' (none)
     glass_wall: '-y'
     glass_wall_inset: 0.5        # m extra virtual-wall margin on the glass (off on the final drive into a zone)
-    glass_route_margin: 3.0      # m search waypoints keep from the glass wall
+    glass_route_margin: 2.0      # m search waypoints keep from the glass wall. 5 Dec: 2.0 (was 3.0, which left the
+                                 #   strip within ~1.5 m of the glass never seen)
     clip_map_to_court: true      # A* only inside the court: glass reflections make 'free space' beyond the walls
     # impact detection (needs no pose): forward commanded, was moving, then stopped for impact_time
     # -> stop pushing, mark an obstacle hit_ahead in front, back off impact_reverse_dist
@@ -235,11 +248,13 @@ sar_mission:
     # ---------------- output
     cmd_vel_topic: /cmd_vel
     report_dir: ~/sar_reports
-    # Judged answer file: 'x, y, CLASS' per line, most-seen first, at most num_targets lines, cleared
-    # when a run starts. Positions are in the judges' world frame: give the car's start position and
+    # Judged answer file: 'x, y, CLASS' per line, most-seen first, at most num_targets lines. Each launch starts
+    # an empty one (the previous file is kept as answers_<time>.csv). Positions are in the judges' world frame: give the car's start position and
     # heading in that frame at launch (answer_start_x:=... answer_start_y:=... answer_start_yaw_deg:=...).
     # Defaults 0/0/0 = the car's own start frame (x forward, y left).
     answer_file: ~/sar_reports/answers.csv
     answer_start_x: 0.0
     answer_start_y: 0.0
     answer_start_yaw_deg: 0.0
+    answer_fill_unconfirmed: true  # fewer than num_targets confirmed: fill the free lines with targets seen 1-2 times
+                                 #   (a wrong line costs nothing)

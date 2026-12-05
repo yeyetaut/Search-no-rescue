@@ -30,10 +30,14 @@ class Target:
     ys: List[float] = field(default_factory=list)
     map_xs: List[float] = field(default_factory=list)
     map_ys: List[float] = field(default_factory=list)
+    seen_from: List[Tuple[float, float]] = field(default_factory=list)   # car position (same frame as x, y)
 
     def add(self, label: str, conf: float, x: float, y: float, poster: str = '',
-            map_x: Optional[float] = None, map_y: Optional[float] = None):
+            map_x: Optional[float] = None, map_y: Optional[float] = None,
+            seen_from: Optional[Tuple[float, float]] = None):
         self.n_obs += 1
+        if seen_from is not None:
+            self.seen_from.append((float(seen_from[0]), float(seen_from[1])))
         self.xs.append(x)
         self.ys.append(y)
         self.x = statistics.median(self.xs)
@@ -65,7 +69,8 @@ class TargetRegistry:
         self.targets: List[Target] = []
 
     def add(self, label: str, conf: float, x: float, y: float, t: float, poster: str = '',
-            map_x: Optional[float] = None, map_y: Optional[float] = None) -> Target:
+            map_x: Optional[float] = None, map_y: Optional[float] = None,
+            seen_from: Optional[Tuple[float, float]] = None) -> Target:
         """Merge a recognition into the nearest target of the same class, or start a new one.
 
         Different classes are never merged: two posters can stand closer together than merge_radius.
@@ -78,13 +83,14 @@ class TargetRegistry:
         if best is None:
             best = Target(id=len(self.targets) + 1, x=x, y=y, map_x=map_x, map_y=map_y, first_seen=t)
             self.targets.append(best)
-        best.add(label, conf, x, y, poster, map_x=map_x, map_y=map_y)
+        best.add(label, conf, x, y, poster, map_x=map_x, map_y=map_y, seen_from=seen_from)
         return best
 
-    def report(self) -> List[dict]:
-        """Targets seen at least `min_obs` times, in the order they were first seen."""
+    def report(self, distinct: bool = False) -> List[dict]:
+        """Targets seen at least `min_obs` times, in the order they were first seen. distinct: one per standee
+        (distinct()), for what the judges see (the semantic map); all of them for the run log."""
         out = []
-        for t in self.targets:
+        for t in (self.distinct() if distinct else self.targets):
             if t.n_obs < self.min_obs:
                 continue
             row = {'id': t.id, 'class': t.label, 'poster': t.poster, 'x': round(t.x, 2), 'y': round(t.y, 2),
@@ -95,24 +101,31 @@ class TargetRegistry:
             out.append(row)
         return sorted(out, key=lambda r: r['first_seen_s'])
 
-    def distinct(self) -> List[Target]:
-        """Confirmed targets (>= min_obs), most observations first, one per standee: a target closer than
-        duplicate_radius to a better-seen one is the same standee read as another class (targets of different
-        classes are never merged in add()), so it is dropped rather than reported as a second answer."""
+    def distinct(self, min_obs: Optional[int] = None) -> List[Target]:
+        """Targets seen at least min_obs times (default: the confirmation count), most observations first, one
+        per standee: a target closer than duplicate_radius to a better-seen one is the same standee read as
+        another class (targets of different classes are never merged in add()), so it is dropped rather than
+        reported as a second answer."""
+        min_obs = self.min_obs if min_obs is None else min_obs
         out: List[Target] = []
         for t in sorted(self.targets, key=lambda t: -t.n_obs):
-            if t.n_obs < self.min_obs:
+            if t.n_obs < min_obs:
                 continue
             if any(math.hypot(t.x - k.x, t.y - k.y) < self.duplicate_radius for k in out):
                 continue
             out.append(t)
         return out
 
-    def answers(self, to_world, max_n: int = 12) -> List[Tuple[float, float, str]]:
+    def answers(self, to_world, max_n: int = 12, fill: bool = False) -> List[Tuple[float, float, str]]:
         """(x, y, class) for the judged answer file: one per standee (distinct()), most observations first (only
-        the first max_n entries count), positioned with to_world(map_x, map_y) -> (x, y)."""
+        the first max_n entries count), positioned with to_world(map_x, map_y) -> (x, y).
+        fill: if fewer than max_n are confirmed, add targets seen fewer times (down to once) in the free slots,
+        most seen first - a wrong entry costs nothing, a right one scores."""
         rows = []
-        for t in self.distinct():
+        chosen = self.distinct(1 if fill else None)
+        if fill:                                   # confirmed ones first, then the rest by observations
+            chosen.sort(key=lambda t: (t.n_obs < self.min_obs, -t.n_obs))
+        for t in chosen:
             if t.map_x is None or t.map_y is None:
                 continue
             x, y = to_world(t.map_x, t.map_y)

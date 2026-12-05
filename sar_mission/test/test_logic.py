@@ -439,9 +439,10 @@ def test_glass_wall_inset_and_route_margin():
 def test_stall_detector_impact_and_no_start():
     from sar_mission.avoidance import StallDetector
     d = StallDetector()
-    assert d.update(0.0, True, 0.3) is None                 # moving
-    assert d.update(0.5, True, 0.0) is None                 # just stopped
-    assert d.update(1.2, True, 0.0) == 'impact'             # stopped 0.7 s while commanded forward
+    assert d.update(0.0, True, 0.3) is None                 # starting off (a reading this early doesn't count)
+    assert d.update(0.6, True, 0.3) is None                 # moving
+    assert d.update(1.0, True, 0.0) is None                 # just stopped
+    assert d.update(1.7, True, 0.0) == 'impact'             # stopped 0.7 s while commanded forward
     d.reset()
     assert d.update(0.0, True, 0.0) is None
     assert d.update(2.6, True, 0.0) == 'no start'

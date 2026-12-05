@@ -108,3 +108,17 @@ The mission logs a `Timing:` line every 10 s: how often the driving loop really 
 frames per second and ms each, and poster checks per second. If it warns `driving loop fell behind`, the Jetson is
 overloaded: close the desktop apps (the Settings app took 45 % CPU on 4 Dec), then lower `yolo_imgsz` or `perception_hz`.
 
+
+## Run day: launch line
+Every launch (including a restart) needs the per-run settings typed in:
+```
+ros2 launch sar_mission live_slam.launch.py start_zone:=<colour> \
+    answer_start_x:=<m> answer_start_y:=<m> answer_start_yaw_deg:=<deg> time_available:=<s left>
+```
+- `answer_start_*`: where the **camera** is at the start, in the judges' frame. Ask the judges which point on the car
+  their start coordinates mean; the camera is ~0.2 m ahead of the car's centre. The mission logs
+  `Answer frame: ...` when it starts moving: check it.
+- `time_available`: seconds of the 13-min session left, minus ~30 s for the start-up. 600 = a full run. After a
+  restart every deadline moves earlier so the car is in the exit zone before the session ends.
+- Each launch starts an empty answer file (`~/sar_reports/answers.csv`); the previous one is kept as `answers_<time>.csv`.
+- The map for the bonus is also saved as `~/sar_reports/semantic_map_latest.*` (live mode only).
