@@ -131,6 +131,12 @@ sar_mission:
     car_half_width: 0.30
     clear_dist: 1.2
     stop_dist: 0.45
+    avoid_along_arcs: true       # 5 Dec: measure the room along each heading on the full-lock arc (turn_radius) the
+                                 #   car really drives, not a straight line: 4 Dec it saw the wall at 0.4-0.7 m but
+                                 #   turned into it, because the straight corridors said 'room' the arc didn't have
+    escape_dist: 0.8             # m; nothing clear for clear_dist and the best path has less than this: stop and
+                                 #   reverse ('blocked') while the camera still sees, instead of creeping to stop_dist
+                                 #   (at a 1.5 m turn radius the car can't turn away from a wall that close)
     speed: 0.5                   # 0.1-0.6 = car's slow throttle
     max_steer: 0.3               # full lock sent to car_control: 0.2 = +-30 servo units (same as the joystick),
                                  #   0.25 = +-34, 0.3 = +-37 (car_control allows up to +-60). 3 Dec: raised from
@@ -176,6 +182,9 @@ sar_mission:
     impact_stopped_speed: 0.05   # m/s counts as stopped
     impact_time: 0.6             # s stopped while driving forward
     impact_max_steer_frac: 0.7   # ignore stops at > 70 % lock (the motor stalls at full lock, 3 Dec)
+    impact_min_jolt: 2.5         # m/s^2 on the ZED IMU needed for an impact (5 Dec; 0 = off). 4 Dec it 'hit' things it
+                                 #   never touched: stalls / a frozen pose. 2.5 is a GUESS: measure with jolt_watch
+                                 #   (driving vs a gentle bump) and set it between; every stop logs its jolt
     hit_ahead: 0.35              # m camera -> marked obstacle
     hit_radius: 0.3
     impact_reverse_dist: 0.8
@@ -203,11 +212,14 @@ sar_mission:
     min_match_score: 0.45        # matcher: verification score needed to accept a poster match (0..1)
     yolo_model: ''               # yolo: path to trained weights (.pt / .onnx / .engine), e.g. ~/models/posters.pt
     yolo_conf: 0.5               # yolo: minimum box confidence
-    yolo_imgsz: 1280             # yolo: inference size; 1280 keeps far posters visible, 960/640 = faster
+    yolo_imgsz: 960              # yolo: inference size. poster_v5 was trained at 960: matching it is ~1.8x less work
+                                 #   than 1280. A TensorRT .engine (ros2 run sar_mission yolo_export) only runs at the
+                                 #   size it was exported with
     yolo_device: ''              # yolo: '' = auto, 'cpu', or '0' for the GPU
     yolo_class_map: ['']         # yolo: only if class names lack survivor/injured/hostage/threat,
                                  #   e.g. ['person_star=SAFE', 'gunman=THREAT']
     perception_hz: 3.0           # poster + exit star checks per second (runs in a background thread)
+    timing_log_period: 10.0      # s between 'Timing:' log lines (driving loop lag, depth ms, poster checks/s); 0 = off
     min_poster_px: 40.0          # ignore posters whose longest side is shorter than this (too far to classify)
     max_target_range: 4.0        # ignore matches further than this (m); reliable range is ~2 m at HD720
     target_merge_radius: 0.6

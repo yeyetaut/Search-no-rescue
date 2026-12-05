@@ -186,7 +186,7 @@ def run(a) -> None:
     targets_dir = P.get('targets_dir', '') or os.path.join(get_package_share_directory('sar_mission'), 'targets')
     det = make_detector(kind, targets_dir=targets_dir, min_score=P.get('min_match_score', 0.45),
                         yolo_model=os.path.expanduser(a.yolo_model or P.get('yolo_model', '')),
-                        yolo_conf=P.get('yolo_conf', 0.5), yolo_imgsz=P.get('yolo_imgsz', 1280),
+                        yolo_conf=P.get('yolo_conf', 0.5), yolo_imgsz=P.get('yolo_imgsz', 960),
                         yolo_class_map=P.get('yolo_class_map', ['']), yolo_device=P.get('yolo_device', ''))
     print(f'Detector: {det.describe()}')
 

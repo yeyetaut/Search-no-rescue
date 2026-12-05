@@ -48,7 +48,8 @@ from visualization_msgs.msg import Marker, MarkerArray
 from sar_mission.arena import (ArenaFrame, court_occupancy, court_wall_ranges, default_ring, exit_route, in_court,
                                in_target_area, overlay_occupied,
                                keep_route_off_wall, search_route, away_from_wall, to_local, wall_insets_for, wrap_angle, zone_centers)
-from sar_mission.avoidance import (blocked_turn_side, obstacle_ranges, StallDetector, AvoidParams, HeadingPID,
+from sar_mission.avoidance import (blocked_turn_side, obstacle_ranges, JoltMeter, StallDetector, AvoidParams,
+                                   HeadingPID,
                                    SteeringFilter, arc_pose, choose_command,
                                    reverse_turn_done, reverse_turn_side)
 from sar_mission.coverage import (CoverageGrid, CoverageParams, distance_field, exit_time_needed,
@@ -62,6 +63,7 @@ from sar_mission.exit_star import ExitLatch, detect_star_on_poster, detect_stars
 from sar_mission.planner import GridPlanner, lookahead_point
 from sar_mission.semantic_map import save_semantic_map
 from sar_mission.detectors import make_detector
+from sar_mission.loop_timing import LoopTiming
 from sar_mission.target_matcher import depth_at, pixel_to_camera
 from sar_mission.targets import TargetRegistry
 
@@ -223,7 +225,7 @@ class MissionNode(Node):
         self.detector = make_detector(
             P('detector', 'matcher'), targets_dir=targets_dir, min_score=P('min_match_score', 0.45),
             yolo_model=os.path.expanduser(P('yolo_model', '')), yolo_conf=P('yolo_conf', 0.5),
-            yolo_imgsz=P('yolo_imgsz', 1280), yolo_class_map=P('yolo_class_map', ['']),
+            yolo_imgsz=P('yolo_imgsz', 960), yolo_class_map=P('yolo_class_map', ['']),
             yolo_device=P('yolo_device', ''))
         self.get_logger().info(f'Poster detector: {self.detector.describe()}')
         self.registry = TargetRegistry(P('target_merge_radius', 0.6), P('target_min_observations', 3))
@@ -232,7 +234,10 @@ class MissionNode(Node):
         # --- control
         self.avoid = AvoidParams(half_width=P('car_half_width', 0.30), clear_dist=P('clear_dist', 1.2),
                                  stop_dist=P('stop_dist', 0.45), max_steer=P('max_steer', 0.2),
-                                 steer_gain=P('steer_gain', 0.5), speed=P('speed', 0.3))
+                                 steer_gain=P('steer_gain', 0.5), speed=P('speed', 0.3),
+                                 # room measured along the arc the car can really drive (5 Dec)
+                                 turn_radius=P('turn_radius', 1.5) if P('avoid_along_arcs', True) else 0.0,
+                                 escape_dist=P('escape_dist', 0.8))
         # --- global planning on the pre-built map
         self.use_planner = P('use_global_planner', True)
         self.inflation_radius = P('inflation_radius', 0.35)
@@ -282,6 +287,10 @@ class MissionNode(Node):
         self.hit_ahead = P('hit_ahead', 0.35)                 # m from the camera to the marked obstacle
         self.hit_radius = P('hit_radius', 0.3)                # m, size of the marked obstacle
         self.impact_reverse_dist = P('impact_reverse_dist', 0.8)
+        # 5 Dec: a stop only counts as an impact with a jolt on the IMU. 4 Dec the car 'hit' things it never
+        # touched: the weak throttle stalls, and the pose (-> speed) freezes when a wall fills the camera view
+        self.impact_min_jolt = P('impact_min_jolt', 2.5)             # m/s^2; 0 = no jolt needed (old behaviour)
+        self.jolt = JoltMeter()
         # A* only inside the court: reflections in the glass make 'free space' beyond the walls (3 Dec)
         self.clip_map_to_court = P('clip_map_to_court', True)
         self.reverse_startup = P('reverse_startup_s', 3.0)    # ESC brake -> reverse takes 1.3-2.6 s (3 Dec)
@@ -355,7 +364,7 @@ class MissionNode(Node):
                                  self.on_info, qos)
         self.create_subscription(Image, P('depth_topic', '/zed/zed_node/depth/depth_registered'), self.on_depth, qos)
         self.create_subscription(Image, P('rgb_topic', '/zed/zed_node/rgb/image_rect_color'), self.on_rgb, qos)
-        if self.floor_imu:
+        if self.floor_imu or (self.impact_detect and self.impact_min_jolt > 0):
             self.imu_sub = self.create_subscription(Imu, P('imu_topic', '/zed/zed_node/imu/data'), self.on_imu, qos)
         if self.use_planner:
             map_qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
@@ -369,6 +378,10 @@ class MissionNode(Node):
         self.steer_debug_pub = self.create_publisher(Float32MultiArray, '/sar/steer_debug', 10)
         self.create_timer(0.1, self.control_loop)
         self.create_timer(2.0, self.publish_report)
+        self.timing = LoopTiming(control_period=0.1)
+        timing_period = P('timing_log_period', 10.0)
+        if timing_period > 0:
+            self.create_timer(timing_period, self.log_timing)
         if self.live_map:
             if self.pose_source != 'tf' or self.odom_frame != 'map':
                 self.get_logger().warn('map_mode live works best with pose_source: tf, odom_frame: map '
@@ -626,7 +639,20 @@ class MissionNode(Node):
     def on_info(self, msg: CameraInfo):
         self.K = (msg.k[0], msg.k[4], msg.k[2], msg.k[5])
 
+    def log_timing(self):
+        line, warnings = self.timing.summary()
+        self.get_logger().info(line)
+        for w in warnings:
+            self.get_logger().warn(w)
+
     def on_depth(self, msg: Image):
+        t_start = time.monotonic()
+        try:
+            self.process_depth(msg)
+        finally:
+            self.timing.add('depth', time.monotonic() - t_start)
+
+    def process_depth(self, msg: Image):
         if self.K is None:
             return
         depth = self.bridge.imgmsg_to_cv2(msg, desired_encoding='32FC1')
@@ -734,7 +760,9 @@ class MissionNode(Node):
         a = msg.linear_acceleration
         self.imu_acc.append((a.x, a.y, a.z))
         self.imu_frame = msg.header.frame_id
-        if self.floor is not None and self.floor_source != 'level' and len(self.imu_acc) == self.imu_acc.maxlen:
+        if self.impact_detect and self.impact_min_jolt > 0:
+            self.jolt.add(time.monotonic(), a.x, a.y, a.z)
+        elif self.floor is not None and self.floor_source != 'level' and len(self.imu_acc) == self.imu_acc.maxlen:
             self.destroy_subscription(self.imu_sub)    # only needed at the start (calibration)
 
     def imu_floor(self, depth, fx, fy, cx, cy):
@@ -809,6 +837,7 @@ class MissionNode(Node):
                     self.process_frame(msg)
                 except Exception as e:  # noqa: BLE001 - never let perception kill the thread
                     self.get_logger().error(f'perception error: {e}', throttle_duration_sec=5.0)
+                self.timing.add('posters', time.monotonic() - t_start)
             time.sleep(max(0.02, self.perception_period - (time.monotonic() - t_start)))
 
     def process_frame(self, msg: Image):
@@ -913,6 +942,7 @@ class MissionNode(Node):
             self.last_pose_sample = (now, self.pose[0], self.pose[1])
 
     def control_loop(self):
+        self.timing.tick()
         if self.pose_source == 'tf':
             self.update_pose_from_tf()
         if self.odom_jump is not None and self.state != 'DONE':
@@ -1156,6 +1186,14 @@ class MissionNode(Node):
         if self.stall.update(now, forward, self.speed_est) != 'impact':
             return False                  # 'no start' is left to check_stuck (ESC start-up, full-lock stalls)
         self.stall.reset()
+        jolt = self.jolt.peak(now, self.stall.impact_time + 0.7) if self.impact_min_jolt > 0 else None
+        if jolt is not None and jolt < self.impact_min_jolt:
+            # logged every time: these numbers set impact_min_jolt
+            self.get_logger().info(f'Stopped while driving forward, but no jolt ({jolt:.1f} < {self.impact_min_jolt:.1f} '
+                                   f'm/s^2): a stall or a frozen pose, not an impact - left to the stuck check')
+            return False
+        if jolt is None and self.impact_min_jolt > 0:
+            self.get_logger().warn('Impact check: no IMU data - deciding on the speed alone', throttle_duration_sec=10.0)
         x, y, yaw = self.pose
         hit = (x + self.hit_ahead * math.cos(yaw), y + self.hit_ahead * math.sin(yaw))
         self.hit_points = (self.hit_points + [hit])[-20:]
@@ -1164,8 +1202,9 @@ class MissionNode(Node):
         self.path, self.path_wp = None, -1
         self.progress_ref = None
         ax, ay, _ = self.arena.odom_to_arena(*hit)
-        self.get_logger().warn(f'IMPACT: driving forward but stopped - unseen obstacle (glass?) marked at map '
-                               f'({hit[0]:.2f}, {hit[1]:.2f}) = arena ({ax:.2f}, {ay:.2f})')
+        self.get_logger().warn(f'IMPACT: driving forward but stopped' + (f' with a {jolt:.1f} m/s^2 jolt' if jolt
+                               else '') + f' - unseen obstacle (glass?) marked at map ({hit[0]:.2f}, {hit[1]:.2f}) '
+                               f'= arena ({ax:.2f}, {ay:.2f})')
         if self.allow_reverse:
             side = blocked_turn_side(bearing, ranges, angles)
             if self.start_reverse(now, wheel=-side, side=0, dist=self.impact_reverse_dist, why='Impact: backing off'):

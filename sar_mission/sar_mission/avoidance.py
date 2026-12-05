@@ -4,11 +4,17 @@ For a fan of candidate headings we compute how far the car could drive along eac
 body (a corridor `half_width` wide) hits a scan point. Among headings that are clear for at least
 `clear_dist`, we pick the one closest to the goal direction. If nothing is clear we take the heading
 with the most room, and stop if even that is shorter than `stop_dist`.
+
+With turn_radius > 0 (5 Dec) the room along a heading is measured along the path the car can really drive
+there: a full-lock arc until it points that way, then straight. The car can't turn on the spot; with the old
+straight corridors a heading 50 deg off looked clear while the arc to it (1.1 m forward at a 1.5 m radius) ran
+into the wall the car then hit (4 Dec runs: colour check saw the wall at 0.4-0.7 m, 'avoid', still hit it).
 """
 
 import math
+from collections import deque
 from dataclasses import dataclass
-from typing import Sequence, Tuple
+from typing import Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -23,6 +29,9 @@ class AvoidParams:
     speed: float = 0.3            # "slow" throttle
     candidate_step_deg: float = 3.0
     candidate_span_deg: float = 50.0  # look +/- this much for candidate headings
+    turn_radius: float = 0.0      # m at full lock; > 0 = measure room along the arc the car drives (path_clearance)
+    escape_dist: float = 0.0      # no heading clear for clear_dist and the best has less room than this: stop
+                                  #   ('blocked', so the mission reverses) instead of creeping on (0 = off)
 
 
 def heading_clearance(ranges: np.ndarray, angles: np.ndarray, heading: float, half_width: float) -> float:
@@ -35,6 +44,50 @@ def heading_clearance(ranges: np.ndarray, angles: np.ndarray, heading: float, ha
     lateral = np.abs(r * np.sin(a - heading))
     blocking = (along > 0) & (lateral < half_width)
     return float(along[blocking].min()) if blocking.any() else math.inf
+
+
+def path_clearance(ranges: np.ndarray, angles: np.ndarray, headings: Sequence[float], half_width: float,
+                   radius: float, max_len: float = 3.0, step: float = 0.05) -> np.ndarray:
+    """For each heading: how far the car can drive along the path it really takes there (full-lock arc of
+    `radius` until it points that way, then straight) before its body (`half_width` either side of the
+    path) reaches a scan point. Same answer as heading_clearance when radius = 0. inf = clear to max_len.
+
+    A scan point blocks the path where the path passes closest to it (if that is within half_width), at that
+    distance along the path. Points behind the start or past the end of the path don't block.
+    """
+    headings = np.asarray(headings, dtype=np.float64)
+    finite = np.isfinite(ranges)
+    if not finite.any():
+        return np.full(headings.shape, np.inf)
+    r, a = np.asarray(ranges, np.float64)[finite], np.asarray(angles, np.float64)[finite]
+    px, py = r * np.cos(a), r * np.sin(a)                            # car frame: x forward, y left
+    s = np.arange(0.0, max_len + step / 2, step)                     # (S,)
+    sign = np.sign(headings)[:, None]                                # (H, 1)
+    if radius > 0:
+        turn = radius * np.abs(headings)[:, None]                    # arc length to reach the heading
+        phi = np.minimum(s[None, :], turn) / radius                  # (H, S) angle turned so far
+        ax, ay = radius * np.sin(phi), sign * radius * (1 - np.cos(phi))
+        th = sign * phi
+    else:                                                            # turns on the spot: straight along h
+        turn = np.zeros((len(headings), 1))
+        ax = ay = np.zeros((len(headings), len(s)))
+        th = np.repeat(headings[:, None], len(s), axis=1)
+    straight = np.maximum(s[None, :] - turn, 0.0)
+    cx = ax + straight * np.cos(th)                                  # (H, S) path centre
+    cy = ay + straight * np.sin(th)
+    dx = px[None, None, :] - cx[:, :, None]                          # (H, S, N)
+    dy = py[None, None, :] - cy[:, :, None]
+    d2 = dx * dx + dy * dy
+    k = np.argmin(d2, axis=1)                                        # (H, N) nearest path sample per point
+    hh = np.arange(len(headings))[:, None]
+    nn = np.arange(len(px))[None, :]
+    tk = th[hh, k]
+    t = dx[hh, k, nn] * np.cos(tk) + dy[hh, k, nn] * np.sin(tk)      # along-path offset from that sample
+    lat = np.abs(-dx[hh, k, nn] * np.sin(tk) + dy[hh, k, nn] * np.cos(tk))
+    along = s[k] + t
+    blocks = (lat < half_width) & (along > 0) & (along <= max_len)
+    return np.where(blocks, along, np.inf).min(axis=1)
+    return along.min(axis=1)
 
 
 def choose_command(goal_bearing: float, ranges: Sequence[float], angles: Sequence[float],
@@ -52,9 +105,14 @@ def choose_command(goal_bearing: float, ranges: Sequence[float], angles: Sequenc
     step = math.radians(p.candidate_step_deg)
     n = int(round(span / step))
     candidates = [k * step for k in range(-n, n + 1)]
-    clearance = {h: heading_clearance(ranges, angles, h, p.half_width) for h in candidates}
-
-    goal_clear = heading_clearance(ranges, angles, target, p.half_width)
+    if p.turn_radius > 0:
+        room = path_clearance(ranges, angles, candidates + [target], p.half_width, p.turn_radius,
+                              max_len=max(3.0, 2 * p.clear_dist))
+        clearance = dict(zip(candidates, room[:-1].tolist()))
+        goal_clear = float(room[-1])
+    else:
+        clearance = {h: heading_clearance(ranges, angles, h, p.half_width) for h in candidates}
+        goal_clear = heading_clearance(ranges, angles, target, p.half_width)
     if goal_clear >= p.clear_dist:
         heading, mode = target, 'clear'
     else:
@@ -63,7 +121,7 @@ def choose_command(goal_bearing: float, ranges: Sequence[float], angles: Sequenc
             heading, mode = min(free, key=lambda h: abs(h - target)), 'avoid'
         else:
             heading = max(candidates, key=lambda h: (clearance[h], -abs(h - target)))
-            if clearance[heading] < p.stop_dist:
+            if clearance[heading] < max(p.stop_dist, p.escape_dist):
                 return 0.0, 0.0, 'blocked', heading
             mode = 'avoid'
 
@@ -268,6 +326,46 @@ class StallDetector:
         if now - self.cmd_since >= self.start_grace:
             return 'no start'
         return None
+
+
+class JoltMeter:
+    """Peak jolt from the ZED IMU over the last few seconds: how far the acceleration jumps away from its slow
+    average (gravity + steady driving), smoothed over `smooth` s against motor vibration. m/s^2.
+
+    A collision stops the car within a few hundredths of a second: from 0.3 m/s that is several m/s^2. A stall
+    (the weak 104 throttle, 4 Dec) or a frozen pose (camera against a wall) has no such spike. The impact check
+    uses it to tell them apart; the threshold (impact_min_jolt) has to be measured on the car (jolt_watch).
+    """
+
+    def __init__(self, tau: float = 1.0, smooth: float = 0.03, keep: float = 3.0):
+        self.tau, self.smooth, self.keep = tau, smooth, keep
+        self.avg = None            # slow average of the acceleration vector (gravity + steady driving)
+        self.last_t = 0.0
+        self.recent = deque()      # (t, acc) within `smooth`, and their running sum
+        self.recent_sum = np.zeros(3)
+        self.jolts = deque()       # (t, jolt) within `keep`
+
+    def add(self, t: float, ax: float, ay: float, az: float):
+        """One IMU sample (called a few hundred times a second: kept cheap)."""
+        a = np.array([ax, ay, az], dtype=np.float64)
+        if self.avg is None:
+            self.avg, self.last_t = a.copy(), t
+        dt = min(max(t - self.last_t, 0.0), 0.1)
+        self.last_t = t
+        self.recent.append((t, a))
+        self.recent_sum += a
+        while t - self.recent[0][0] >= self.smooth and len(self.recent) > 1:
+            self.recent_sum -= self.recent.popleft()[1]
+        while self.jolts and t - self.jolts[0][0] >= self.keep:
+            self.jolts.popleft()
+        smoothed = self.recent_sum / len(self.recent)
+        self.jolts.append((t, float(np.linalg.norm(smoothed - self.avg))))
+        self.avg += (dt / self.tau) * (a - self.avg)                  # slow: a crash spike barely moves it
+
+    def peak(self, now: float, window: float) -> Optional[float]:
+        """Largest jolt in the last `window` s, or None with no IMU data then."""
+        js = [j for s, j in self.jolts if now - s <= window]
+        return max(js) if js else None
 
 
 def obstacle_ranges(x: float, y: float, yaw: float, angles: Sequence[float], points: Sequence[Tuple[float, float]],

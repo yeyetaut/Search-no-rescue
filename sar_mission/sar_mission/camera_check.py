@@ -65,7 +65,7 @@ def main(argv=None):
     rclpy.init(args=argv)
     node = Node('camera_check')
     tf_buffer = Buffer()
-    TransformListener(tf_buffer, node)
+    _tf_listener = TransformListener(tf_buffer, node)  # noqa: F841 - must stay alive
     acc, depth_t = [], []
     state = {'depth': None, 'K': None, 'depth_frame': None, 'imu_frame': None}
 

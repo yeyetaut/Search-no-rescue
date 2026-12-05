@@ -452,3 +452,81 @@ def test_obstacle_ranges_hits_remembered_point():
     from sar_mission.avoidance import obstacle_ranges
     r = obstacle_ranges(0.0, 0.0, 0.0, [0.0, math.pi / 2], [(1.0, 0.0)], 0.3)
     assert math.isclose(float(r[0]), 0.7, abs_tol=1e-5) and math.isinf(float(r[1]))
+
+
+# ---------------------------------------------------------------- 5 Dec: room along the arc the car drives
+def _wall_ahead(dist, fov_deg=50):
+    angles = np.radians(np.arange(-fov_deg, fov_deg + 1, 1.0))
+    return dist / np.cos(angles), angles
+
+
+def test_arcs_match_straight_corridors_at_radius_zero():
+    from sar_mission.avoidance import heading_clearance, path_clearance
+    rng = np.random.default_rng(3)
+    a = np.radians(np.arange(-45, 46, 1.0))
+    for _ in range(50):
+        r = rng.uniform(0.3, 4, a.shape)
+        r[rng.random(a.shape) < 0.6] = np.inf
+        hs = np.radians(np.arange(-50, 51, 5.0))
+        pc = path_clearance(r, a, hs, 0.3, 0.0, max_len=6.0, step=0.02)
+        hc = np.array([heading_clearance(r, a, h, 0.3) for h in hs])
+        hc[hc > 6] = np.inf
+        assert np.allclose(np.nan_to_num(pc, posinf=99), np.nan_to_num(hc, posinf=99), atol=1e-6)
+
+
+def test_box_ahead_can_not_be_dodged_inside_the_turning_circle():
+    from sar_mission.avoidance import path_clearance
+    ranges, angles = _scan_with_obstacle(0.9, 0, width_deg=16)
+    hs = np.radians([-40, 40])
+    # a straight corridor 40 deg off misses the box, but the 1.5 m arc there is only 0.26 m to the side at 0.9 m
+    assert np.isinf(path_clearance(ranges, angles, hs, 0.3, 0.0)).all()
+    assert (path_clearance(ranges, angles, hs, 0.3, 1.5) < 0.9).all()
+
+
+def test_wall_close_ahead_reverses_instead_of_creeping_on():
+    ranges, angles = _wall_ahead(0.6)
+    old = AvoidParams()
+    v, _, mode, _ = choose_command(math.radians(30), ranges, angles, old)
+    assert mode == 'avoid' and v > 0                                   # 4 Dec: drove on into the wall
+    new = AvoidParams(turn_radius=1.5, escape_dist=0.8)
+    v, _, mode, _ = choose_command(math.radians(30), ranges, angles, new)
+    assert (v, mode) == (0.0, 'blocked')
+
+
+def test_arcs_still_drive_normally_in_the_open_and_along_a_side_wall():
+    new = AvoidParams(turn_radius=1.5, escape_dist=0.8)
+    v, steer, mode, _ = choose_command(0.0, *_scan_with_obstacle(np.inf, 0), new)
+    assert (v, steer, mode) == (0.3, 0.0, 'clear')
+    angles = np.radians(np.arange(-50, 51, 1.0))
+    side = np.where(angles > 0, 1.0 / np.maximum(np.sin(angles), 1e-3), np.inf)     # wall 1 m to the left
+    v, _, mode, _ = choose_command(0.0, side, angles, new)
+    assert mode == 'clear' and v > 0
+    ranges, angles = _wall_ahead(2.0)
+    v, _, mode, _ = choose_command(0.0, ranges, angles, new)           # far wall: keep going for now
+    assert v > 0
+
+
+def test_obstacle_on_one_side_steers_the_other_way_along_a_clear_arc():
+    new = AvoidParams(turn_radius=1.5, escape_dist=0.8)
+    ranges, angles = _scan_with_obstacle(1.2, 15, width_deg=30)        # box ahead-left
+    v, steer, mode, heading = choose_command(math.radians(10), ranges, angles, new)
+    assert v > 0 and heading < 0
+
+
+def test_jolt_meter_sees_a_crash_but_not_a_stall_or_vibration():
+    from sar_mission.avoidance import JoltMeter
+    rng = np.random.default_rng(1)
+    hz, g = 400, np.array([0.0, 9.81, 0.0])
+
+    def run(decel):            # 2 s driving with vibration, then the car stops with `decel(t)` m/s^2
+        m = JoltMeter()
+        for i in range(int(3 * hz)):
+            t = i / hz
+            a = g + rng.normal(0, 0.8, 3) + np.array([0.0, 0.0, -decel(t - 2.0)])
+            m.add(t, *a)
+        return m.peak(3.0, 1.5)
+
+    crash = run(lambda t: 6.0 if 0 <= t < 0.05 else 0.0)        # 0.3 m/s -> 0 in 0.05 s
+    stall = run(lambda t: 0.6 if 0 <= t < 0.5 else 0.0)         # 0.3 m/s -> 0 in 0.5 s
+    assert crash > 2.5 > stall
+    assert JoltMeter().peak(0.0, 1.0) is None
