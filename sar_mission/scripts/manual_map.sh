@@ -5,11 +5,12 @@
 # It starts the ZED, checks the camera (tilt, height, depth rate), starts the Arduino link and car_control,
 # then RTAB-Map + rviz + map_watch. Nothing in it drives the car. Ctrl-C when you're back at the start: the map is
 # saved, everything is stopped and the map is checked. Steps and driving tips: docs/manual-mapping-2026-12-04.
-set -u
-source /opt/ros/foxy/setup.bash
+source /opt/ros/foxy/setup.bash                       # before set -u: the ROS setup scripts read unset variables
 source ~/ros2_ws/install/setup.bash
 [ -f ~/tour/env.sh ] && source ~/tour/env.sh          # Fast DDS over UDP (3 Dec discovery fix)
-SHARE=$(ros2 pkg prefix sar_mission)/share/sar_mission
+set -u
+SHARE=$(ros2 pkg prefix sar_mission 2>/dev/null)/share/sar_mission
+[ -d "$SHARE/config" ] || { echo "sar_mission isn't built: cd ~/ros2_ws && colcon build --packages-select sar_mission"; exit 1; }
 STAMP=$(date +%Y%m%d_%H%M)
 DB=~/maps/arena_premap_$STAMP.db
 LOGS=~/maps/logs_$STAMP
@@ -69,7 +70,7 @@ ask "Press O ONCE on the controller (controller mode). Check the wheels answer t
 echo "== 4. Mapping"
 xset q > /dev/null 2>&1 && RVIZ=true || { RVIZ=false; echo "  no desktop on $DISPLAY: rviz not opened"; }
 start map "ros2 launch sar_mission live_slam.launch.py mission:=false rviz:=$RVIZ camera_height:=$HEIGHT \
-    database_path:=$DB"
+    database_path:=$DB sigterm_timeout:=30 sigkill_timeout:=30"
 MAP_PGID=${PGIDS[-1]}
 trap 'echo; echo "Saving the map ..."; kill -INT -- -$MAP_PGID 2>/dev/null' INT
 echo "  map: $DB"

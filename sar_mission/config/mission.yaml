@@ -224,6 +224,8 @@ sar_mission:
     max_target_range: 4.0        # ignore matches further than this (m); reliable range is ~2 m at HD720
     target_merge_radius: 0.6
     target_min_observations: 3
+    target_duplicate_radius: 0.4 # answers: a confirmed target this close to a better-seen one (another class) is
+                                 #   the same standee misread, so only the better-seen one is answered
 
     # ---------------- exit star (on the SAFE poster; detector from our HW4 star_exit_pkg)
     rgb_topic: /zed/zed_node/rgb/image_rect_color

@@ -8,7 +8,6 @@ Prints the results, then `CAMERA_HEIGHT=<m>` on the last line (manual_map.sh pas
 it to tell floor from obstacles). Exit code 0 = good, 1 = something to fix first (printed).
 """
 
-import math
 import sys
 import time
 from typing import List, Optional

@@ -21,7 +21,6 @@ Pre-mapping drive (the car drives a fixed loop, the database becomes the pre-bui
 """
 
 import os
-import tempfile
 import time
 
 from ament_index_python.packages import get_package_share_directory
@@ -31,6 +30,8 @@ from launch.conditions import IfCondition, UnlessCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
+
+from sar_mission.launch_args import RUN_ARGS, run_params, run_params_file
 
 
 def rtabmap_args(camera_height: float) -> str:
@@ -55,22 +56,6 @@ def rtabmap_args(camera_height: float) -> str:
         '--Kp/MaxFeatures 400',
         '--Vis/MaxFeatures 600',
     ])
-
-
-def run_params_file(params: dict) -> str:
-    """Per-run settings as a yaml file keyed by the node's name, loaded last.
-
-    On Foxy a launch dict (or -p) is applied as '/**' and loses to the 'sar_mission:' entries in
-    mission.yaml, so start_zone etc. were silently ignored. A file with the same node key, loaded
-    after mission.yaml, wins.
-    """
-    path = os.path.join(tempfile.gettempdir(), f'sar_mission_run_{os.getpid()}.yaml')
-    lines = ['sar_mission:', '  ros__parameters:']
-    for k, v in params.items():
-        lines.append(f"    {k}: {v!r}" if not isinstance(v, str) else f"    {k}: '{v}'")
-    with open(path, 'w') as f:
-        f.write('\n'.join(lines) + '\n')
-    return path
 
 
 def launch_setup(context):
@@ -110,10 +95,7 @@ def launch_setup(context):
             parameters=[os.path.join(share, 'config', 'mission.yaml'),
                         os.path.join(share, 'config', 'live_slam.yaml'),
                         *([os.path.expanduser(get('params_file'))] if get('params_file') else []),
-                        run_params_file({'start_zone': get('start_zone'),
-                                         'start_yaw_deg': float(get('start_yaw_deg')),
-                                         'start_x': float(get('start_x')),
-                                         'start_y': float(get('start_y'))})],
+                        run_params_file(run_params(get))],
         ),
         Node(
             package='rviz2',
@@ -135,12 +117,11 @@ def launch_setup(context):
 def generate_launch_description():
     stamp = time.strftime('%Y%m%d_%H%M%S')
     return LaunchDescription([
-        DeclareLaunchArgument('start_zone', default_value='green'),
-        DeclareLaunchArgument('start_x', default_value='999.0',
-                              description="car's real start position in the arena frame (m); 999 = zone centre"),
-        DeclareLaunchArgument('start_y', default_value='999.0'),
-        DeclareLaunchArgument('start_yaw_deg', default_value='999.0',
-                              description='car heading in the arena frame (deg); 999 = facing the court centre'),
+        *[DeclareLaunchArgument(k, default_value=d, description=desc) for k, (d, desc) in RUN_ARGS.items()],
+        # Ctrl-C: give RTAB-Map time to write the database. ros2 launch escalates to SIGTERM after 5 s by default,
+        # which can cut a long map short (the launch's processes read these two settings when stopping)
+        DeclareLaunchArgument('sigterm_timeout', default_value='30'),
+        DeclareLaunchArgument('sigkill_timeout', default_value='30'),
         DeclareLaunchArgument('mission', default_value='true', description='start the mission node (the car drives)'),
         DeclareLaunchArgument('rviz', default_value='false'),
         DeclareLaunchArgument('params_file', default_value='',

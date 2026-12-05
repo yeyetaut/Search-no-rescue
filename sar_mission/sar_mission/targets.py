@@ -58,9 +58,10 @@ class Target:
 
 
 class TargetRegistry:
-    def __init__(self, merge_radius: float = 0.6, min_obs: int = 3):
+    def __init__(self, merge_radius: float = 0.6, min_obs: int = 3, duplicate_radius: float = 0.4):
         self.merge_radius = merge_radius
         self.min_obs = min_obs
+        self.duplicate_radius = duplicate_radius
         self.targets: List[Target] = []
 
     def add(self, label: str, conf: float, x: float, y: float, t: float, poster: str = '',
@@ -94,12 +95,25 @@ class TargetRegistry:
             out.append(row)
         return sorted(out, key=lambda r: r['first_seen_s'])
 
-    def answers(self, to_world, max_n: int = 12) -> List[Tuple[float, float, str]]:
-        """(x, y, class) for the judged answer file: confirmed targets, most observations first (only the
-        first max_n entries count), positioned with to_world(map_x, map_y) -> (x, y)."""
-        rows = []
+    def distinct(self) -> List[Target]:
+        """Confirmed targets (>= min_obs), most observations first, one per standee: a target closer than
+        duplicate_radius to a better-seen one is the same standee read as another class (targets of different
+        classes are never merged in add()), so it is dropped rather than reported as a second answer."""
+        out: List[Target] = []
         for t in sorted(self.targets, key=lambda t: -t.n_obs):
-            if t.n_obs < self.min_obs or t.map_x is None or t.map_y is None:
+            if t.n_obs < self.min_obs:
+                continue
+            if any(math.hypot(t.x - k.x, t.y - k.y) < self.duplicate_radius for k in out):
+                continue
+            out.append(t)
+        return out
+
+    def answers(self, to_world, max_n: int = 12) -> List[Tuple[float, float, str]]:
+        """(x, y, class) for the judged answer file: one per standee (distinct()), most observations first (only
+        the first max_n entries count), positioned with to_world(map_x, map_y) -> (x, y)."""
+        rows = []
+        for t in self.distinct():
+            if t.map_x is None or t.map_y is None:
                 continue
             x, y = to_world(t.map_x, t.map_y)
             rows.append((round(float(x), 2), round(float(y), 2), t.label))

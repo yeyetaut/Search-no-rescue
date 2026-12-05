@@ -273,6 +273,7 @@ class SteeringFilter:
 
     def reset(self):
         self.smoothed = self.output = 0.0
+        self.last_change = -math.inf      # else the old hold timer blocks the first steer after a reverse
 
 
 def _sign(x: float) -> int:

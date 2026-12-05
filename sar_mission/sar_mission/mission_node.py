@@ -21,12 +21,14 @@ the ~0.1-0.4 s it takes per frame never stalls the 10 Hz drive loop.
 """
 
 import dataclasses
+import functools
 import json
 import math
 import os
 import signal
 import threading
 import time
+import traceback
 from collections import deque
 
 import numpy as np
@@ -82,6 +84,20 @@ def quat_to_matrix(q) -> np.ndarray:
         [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
         [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
         [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]])
+
+
+def guarded(fn):
+    """For executor callbacks: on Foxy an exception escapes rclpy.spin and ends the whole run (the car stops for
+    good). Log it and carry on instead: a bad depth frame or a failed file write costs one update, not the run."""
+    @functools.wraps(fn)
+    def wrapper(self, *args, **kwargs):
+        try:
+            return fn(self, *args, **kwargs)
+        except Exception as e:  # noqa: BLE001
+            self.get_logger().error(f'{fn.__name__} failed: {e!r}\n{traceback.format_exc()}',
+                                    throttle_duration_sec=5.0)
+            return None
+    return wrapper
 
 
 class MissionNode(Node):
@@ -228,7 +244,8 @@ class MissionNode(Node):
             yolo_imgsz=P('yolo_imgsz', 960), yolo_class_map=P('yolo_class_map', ['']),
             yolo_device=P('yolo_device', ''))
         self.get_logger().info(f'Poster detector: {self.detector.describe()}')
-        self.registry = TargetRegistry(P('target_merge_radius', 0.6), P('target_min_observations', 3))
+        self.registry = TargetRegistry(P('target_merge_radius', 0.6), P('target_min_observations', 3),
+                                       P('target_duplicate_radius', 0.4))
         self.registry_lock = threading.Lock()
         self.latch = ExitLatch(window=P('sign_vote_window', 10), required=P('sign_votes_needed', 5))
         # --- control
@@ -334,8 +351,9 @@ class MissionNode(Node):
         self.mode = ''
         self.report_path = None
         self.planner = None           # GridPlanner built from the map
-        self.path = None              # current A* path (map frame) for waypoint self.path_wp
-        self.path_wp = -1
+        # current A* plan: (waypoint index, goal in the map frame, path). One tuple, swapped in whole, so the
+        # control loop never pairs a path with another waypoint or goal (the planner runs in a thread)
+        self.plan = None
         self.pause_until = 0.0
         self.last_pause = time.monotonic()
         self.speed_est = 0.0
@@ -441,6 +459,7 @@ class MissionNode(Node):
             return
         self.pose = (p.position.x, p.position.y, yaw_from_quat(p.orientation))
 
+    @guarded
     def on_map(self, msg: OccupancyGrid):
         i = msg.info
         if i.width == 0 or i.height == 0:
@@ -449,7 +468,6 @@ class MissionNode(Node):
         self.planner = self.prepare_planner(GridPlanner(
             msg.data, i.width, i.height, i.resolution, (i.origin.position.x, i.origin.position.y),
             self.inflation_radius, self.plan_resolution, unknown_cost=self.unknown_cost))
-        self.path_wp = -1  # force replan on the new map
         now = time.monotonic()
         if self.cov_grid is None or (self.live_map and now - self.last_zone_refresh >= self.zone_refresh_period):
             if self.cov_grid is None:
@@ -592,7 +610,7 @@ class MissionNode(Node):
         else:
             self.route = self.route[:keep if keep is not None else self.wp_index] + route
         self.coverage_pts = plan.waypoints()
-        self.path, self.path_wp = None, -1
+        self.plan = None
         self.get_logger().info(
             f'Coverage route: {len(route)} waypoints, sees {plan.covered_fraction:.0%} of {plan.area_m2:.0f} m2'
             f'{" (poster fronts, all facings)" if params.facing_bins > 1 else ""}, '
@@ -615,26 +633,39 @@ class MissionNode(Node):
         # A* takes up to ~0.9 s on a big map on the Jetson: run it in the background so the 10 Hz control
         # loop (and the depth scan) keep going. Snapshot what it needs; drop the result if the waypoint changed.
         pl, start, wp = self.planner, tuple(self.pose[:2]), self.wp_index
-        goal = self.arena.arena_to_odom(*self.route[wp])
+        goal = self.current_goal()
         self.plan_busy = True
 
         def work():
             try:
-                path = pl.plan(start, goal)
-            except Exception as e:  # noqa: BLE001 - a failed plan just means driving reactively
-                self.get_logger().error(f'A* failed: {e}', throttle_duration_sec=5.0)
-                path = None
+                try:
+                    path = pl.plan(start, goal)
+                except Exception as e:  # noqa: BLE001 - a failed plan just means driving reactively
+                    self.get_logger().error(f'A* failed: {e}', throttle_duration_sec=5.0)
+                    path = None
+                if wp != self.wp_index or self.current_goal() != goal:
+                    return                   # the waypoint or the route changed while planning: drop it
+                if path is None:
+                    self.get_logger().warn(f'No path to waypoint {wp} - driving reactively',
+                                           throttle_duration_sec=5.0)
+                self.plan = (wp, goal, path)
             finally:
                 self.plan_busy = False
-            if wp != self.wp_index:
-                return
-            if path is None:
-                self.get_logger().warn(f'No path to waypoint {wp} - driving reactively', throttle_duration_sec=5.0)
-            self.path_wp = -1            # never pair a new path with an old waypoint index
-            self.path = path
-            self.path_wp = wp
 
         threading.Thread(target=work, daemon=True).start()
+
+    def current_goal(self):
+        """The current waypoint in the map frame, or None past the end of the route."""
+        if self.wp_index >= len(self.route):
+            return None
+        return tuple(self.arena.arena_to_odom(*self.route[self.wp_index]))
+
+    def current_path(self, goal):
+        """The A* path for this waypoint and goal, or None (not planned yet, no path, or planned for another)."""
+        plan = self.plan
+        if plan is None or plan[0] != self.wp_index or plan[1] != goal:
+            return None
+        return plan[2] or None
 
     def on_info(self, msg: CameraInfo):
         self.K = (msg.k[0], msg.k[4], msg.k[2], msg.k[5])
@@ -649,6 +680,9 @@ class MissionNode(Node):
         t_start = time.monotonic()
         try:
             self.process_depth(msg)
+        except Exception as e:  # noqa: BLE001 - skip the frame: the scan goes stale and the car stops safely
+            self.get_logger().error(f'depth processing failed: {e!r}\n{traceback.format_exc()}',
+                                    throttle_duration_sec=5.0)
         finally:
             self.timing.add('depth', time.monotonic() - t_start)
 
@@ -943,6 +977,14 @@ class MissionNode(Node):
 
     def control_loop(self):
         self.timing.tick()
+        try:
+            self.control_step()
+        except Exception as e:  # noqa: BLE001 - on Foxy an exception would end the run: stop for this tick only
+            self.get_logger().error(f'control loop failed: {e!r}\n{traceback.format_exc()}',
+                                    throttle_duration_sec=5.0)
+            self.send(0.0, 0.0)
+
+    def control_step(self):
         if self.pose_source == 'tf':
             self.update_pose_from_tf()
         if self.odom_jump is not None and self.state != 'DONE':
@@ -997,7 +1039,7 @@ class MissionNode(Node):
             self.start_exit(f'time budget (exit drive needs ~{self.exit_need:.0f} s)', force=True)
         if self.state == 'SEARCH':
             with self.registry_lock:
-                all_found = len(self.registry.report()) >= self.num_targets
+                all_found = len(self.registry.distinct()) >= self.num_targets   # one per standee
             if self.early_exit and all_found and self.exit_color:
                 self.start_exit(f'all {self.num_targets} targets found')
             elif t > self.search_time_limit:
@@ -1053,7 +1095,9 @@ class MissionNode(Node):
                     self.get_logger().warn(f'{why}, but no exit sign seen yet: repeating the corridor loop')
                     ring = self.off_glass(search_route(self.arena_pose()[:2], self.ring)[:5])
                     self.route = self.route[:self.wp_index] + ring
-                    self.state = 'EXIT_PENDING'
+                    self.set_state('EXIT_PENDING')
+                    self.reset_goal_state()
+                    self.replan()
                 if self.wp_index >= len(self.route):
                     self.route += self.route[-5:]
                 return
@@ -1064,9 +1108,10 @@ class MissionNode(Node):
             self.exit_color = color
         here = self.arena_pose()[:2]
         self.route = self.route[:self.wp_index] + exit_route(here, self.zones[color], self.ring)
-        self.wp_start = time.monotonic()
+        self.reset_goal_state()
         self.get_logger().info(f'{why}: heading to {color.upper()} exit via {self.route[self.wp_index:]}')
         self.set_state('EXIT')
+        self.replan()
 
     def finish(self, why: str):
         self.send(0.0, 0.0)
@@ -1096,12 +1141,13 @@ class MissionNode(Node):
 
         x, y, yaw = self.pose
         gx, gy = self.route[self.wp_index]
-        goal = self.arena.arena_to_odom(gx, gy)
-        path = self.path if self.path and self.path_wp == self.wp_index else None
-        if path:
-            goal = path[-1]          # waypoint snapped out of an obstacle by the planner
+        waypoint = self.current_goal()
+        path = self.current_path(waypoint)
+        goal = path[-1] if path else waypoint   # waypoint snapped out of an obstacle by the planner
         final_exit = self.state == 'EXIT' and self.wp_index == len(self.route) - 1
-        if math.dist(goal, (x, y)) < (self.exit_zone_radius if final_exit else self.wp_radius):
+        # the exit counts only at the real zone centre: the snapped A* goal can be well outside the zone
+        if math.dist(waypoint if final_exit else goal, (x, y)) < (self.exit_zone_radius if final_exit
+                                                                  else self.wp_radius):
             self.get_logger().info(f'Reached waypoint {self.wp_index} ({gx}, {gy})')
             return self.next_waypoint()
         if now - self.wp_start > self.wp_timeout and not final_exit:   # never 'skip' into the exit zone
@@ -1199,7 +1245,7 @@ class MissionNode(Node):
         self.hit_points = (self.hit_points + [hit])[-20:]
         if self.planner is not None:
             self.prepare_planner(self.planner)
-        self.path, self.path_wp = None, -1
+        self.plan = None
         self.progress_ref = None
         ax, ay, _ = self.arena.odom_to_arena(*hit)
         self.get_logger().warn(f'IMPACT: driving forward but stopped' + (f' with a {jolt:.1f} m/s^2 jolt' if jolt
@@ -1309,16 +1355,21 @@ class MissionNode(Node):
         self.heading_pid.soft_reset()
         self.send(0.0, 0.0)
 
-    def next_waypoint(self):
-        if self.look_pause > 0:
-            self.start_pause(time.monotonic())
+    def reset_goal_state(self):
+        """A new goal at the current waypoint index (next waypoint, or the route changed): forget the old path
+        and the per-waypoint counters."""
         self.reverse_turns_used = 0
         self.blocked_reverses = 0
         self.blocked_since = None
-        self.wp_index += 1
         self.wp_start = time.monotonic()
         self.progress_ref = None
-        self.path, self.path_wp = None, -1
+        self.plan = None
+
+    def next_waypoint(self):
+        if self.look_pause > 0:
+            self.start_pause(time.monotonic())
+        self.wp_index += 1
+        self.reset_goal_state()
         self.maybe_replan_live_coverage()
         self.replan()
 
@@ -1331,12 +1382,21 @@ class MissionNode(Node):
             self.progress_ref = (now, x, y)
             wheel = -1 if steer > 0 else 1          # back out with the wheels turned the other way
             if not (self.allow_reverse and self.start_reverse(now, wheel, 0, self.stuck_reverse_dist, 'Stuck')):
-                self.get_logger().warn('Stuck (no progress) - skipping waypoint')
-                self.next_waypoint()
+                if self.state == 'EXIT' and self.wp_index >= len(self.route) - 1:
+                    # skipping the last exit waypoint would end the mission wherever the car is
+                    self.get_logger().warn('Stuck short of the exit zone, no room to reverse - still trying',
+                                           throttle_duration_sec=2.0)
+                else:
+                    self.get_logger().warn('Stuck (no progress) - skipping waypoint')
+                    self.next_waypoint()
             return True
         return False
 
     def send(self, v: float, steer: float):
+        if v <= 0.0:
+            # stopped or reversing: 'was moving' must not survive into the next forward start, or the ESC's
+            # 1-2.6 s start-up delay after a pause / reverse reads as an impact (5 Dec review)
+            self.stall.reset()
         cmd = Twist()
         cmd.linear.x = float(v)
         cmd.angular.z = float(steer)
@@ -1375,6 +1435,7 @@ class MissionNode(Node):
                                                       f'{self.answer_start[1]:.2f}) heading '
                                                       f'{math.degrees(self.answer_start[2]):.0f} deg')
 
+    @guarded
     def publish_report(self):
         if self.t0 is None:
             return
@@ -1388,6 +1449,7 @@ class MissionNode(Node):
         self.write_answers()
         self.publish_markers(json.loads(js)['targets'])
 
+    @guarded
     def save_semantic_map(self, final: bool = False):
         """Live SLAM only: save the map built during this run with every target's class and location."""
         if not self.live_map or self.t0 is None:
@@ -1465,6 +1527,7 @@ def main(args=None):
         signal.signal(signal.SIGINT, signal.SIG_IGN)
         for _ in range(5):
             node.send(0.0, 0.0)
+        time.sleep(0.2)                  # let the stop commands go out before the node is destroyed
         if node.t0 is not None:
             node.publish_report()
             node.save_semantic_map(final=True)
