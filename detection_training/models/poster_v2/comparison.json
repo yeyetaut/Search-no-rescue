@@ -1,0 +1,593 @@
+{
+  "all": {
+    "images": 104,
+    "thresholds": {
+      "0.25": {
+        "baseline": {
+          "SAFE": {
+            "ground_truth": 45,
+            "predictions": 41,
+            "tp": 36,
+            "fn": 9,
+            "fp": 5,
+            "precision": 0.8780487804878049,
+            "recall": 0.8
+          },
+          "INJURED": {
+            "ground_truth": 24,
+            "predictions": 0,
+            "tp": 0,
+            "fn": 24,
+            "fp": 0,
+            "precision": null,
+            "recall": 0.0
+          },
+          "HOSTAGE": {
+            "ground_truth": 33,
+            "predictions": 7,
+            "tp": 3,
+            "fn": 30,
+            "fp": 4,
+            "precision": 0.42857142857142855,
+            "recall": 0.09090909090909091
+          },
+          "THREAT": {
+            "ground_truth": 36,
+            "predictions": 51,
+            "tp": 23,
+            "fn": 13,
+            "fp": 28,
+            "precision": 0.45098039215686275,
+            "recall": 0.6388888888888888
+          },
+          "ALL": {
+            "ground_truth": 138,
+            "predictions": 99,
+            "tp": 62,
+            "fn": 76,
+            "fp": 37,
+            "precision": 0.6262626262626263,
+            "recall": 0.4492753623188406
+          }
+        },
+        "v2": {
+          "SAFE": {
+            "ground_truth": 45,
+            "predictions": 37,
+            "tp": 34,
+            "fn": 11,
+            "fp": 3,
+            "precision": 0.918918918918919,
+            "recall": 0.7555555555555555
+          },
+          "INJURED": {
+            "ground_truth": 24,
+            "predictions": 29,
+            "tp": 20,
+            "fn": 4,
+            "fp": 9,
+            "precision": 0.6896551724137931,
+            "recall": 0.8333333333333334
+          },
+          "HOSTAGE": {
+            "ground_truth": 33,
+            "predictions": 27,
+            "tp": 19,
+            "fn": 14,
+            "fp": 8,
+            "precision": 0.7037037037037037,
+            "recall": 0.5757575757575758
+          },
+          "THREAT": {
+            "ground_truth": 36,
+            "predictions": 25,
+            "tp": 24,
+            "fn": 12,
+            "fp": 1,
+            "precision": 0.96,
+            "recall": 0.6666666666666666
+          },
+          "ALL": {
+            "ground_truth": 138,
+            "predictions": 118,
+            "tp": 97,
+            "fn": 41,
+            "fp": 21,
+            "precision": 0.8220338983050848,
+            "recall": 0.7028985507246377
+          }
+        }
+      },
+      "0.5": {
+        "baseline": {
+          "SAFE": {
+            "ground_truth": 45,
+            "predictions": 30,
+            "tp": 29,
+            "fn": 16,
+            "fp": 1,
+            "precision": 0.9666666666666667,
+            "recall": 0.6444444444444445
+          },
+          "INJURED": {
+            "ground_truth": 24,
+            "predictions": 0,
+            "tp": 0,
+            "fn": 24,
+            "fp": 0,
+            "precision": null,
+            "recall": 0.0
+          },
+          "HOSTAGE": {
+            "ground_truth": 33,
+            "predictions": 3,
+            "tp": 2,
+            "fn": 31,
+            "fp": 1,
+            "precision": 0.6666666666666666,
+            "recall": 0.06060606060606061
+          },
+          "THREAT": {
+            "ground_truth": 36,
+            "predictions": 34,
+            "tp": 21,
+            "fn": 15,
+            "fp": 13,
+            "precision": 0.6176470588235294,
+            "recall": 0.5833333333333334
+          },
+          "ALL": {
+            "ground_truth": 138,
+            "predictions": 67,
+            "tp": 52,
+            "fn": 86,
+            "fp": 15,
+            "precision": 0.7761194029850746,
+            "recall": 0.37681159420289856
+          }
+        },
+        "v2": {
+          "SAFE": {
+            "ground_truth": 45,
+            "predictions": 27,
+            "tp": 26,
+            "fn": 19,
+            "fp": 1,
+            "precision": 0.9629629629629629,
+            "recall": 0.5777777777777777
+          },
+          "INJURED": {
+            "ground_truth": 24,
+            "predictions": 23,
+            "tp": 17,
+            "fn": 7,
+            "fp": 6,
+            "precision": 0.7391304347826086,
+            "recall": 0.7083333333333334
+          },
+          "HOSTAGE": {
+            "ground_truth": 33,
+            "predictions": 13,
+            "tp": 13,
+            "fn": 20,
+            "fp": 0,
+            "precision": 1.0,
+            "recall": 0.3939393939393939
+          },
+          "THREAT": {
+            "ground_truth": 36,
+            "predictions": 16,
+            "tp": 16,
+            "fn": 20,
+            "fp": 0,
+            "precision": 1.0,
+            "recall": 0.4444444444444444
+          },
+          "ALL": {
+            "ground_truth": 138,
+            "predictions": 79,
+            "tp": 72,
+            "fn": 66,
+            "fp": 7,
+            "precision": 0.9113924050632911,
+            "recall": 0.5217391304347826
+          }
+        }
+      }
+    }
+  },
+  "zed_left": {
+    "images": 84,
+    "thresholds": {
+      "0.25": {
+        "baseline": {
+          "SAFE": {
+            "ground_truth": 29,
+            "predictions": 26,
+            "tp": 24,
+            "fn": 5,
+            "fp": 2,
+            "precision": 0.9230769230769231,
+            "recall": 0.8275862068965517
+          },
+          "INJURED": {
+            "ground_truth": 21,
+            "predictions": 0,
+            "tp": 0,
+            "fn": 21,
+            "fp": 0,
+            "precision": null,
+            "recall": 0.0
+          },
+          "HOSTAGE": {
+            "ground_truth": 23,
+            "predictions": 7,
+            "tp": 3,
+            "fn": 20,
+            "fp": 4,
+            "precision": 0.42857142857142855,
+            "recall": 0.13043478260869565
+          },
+          "THREAT": {
+            "ground_truth": 18,
+            "predictions": 28,
+            "tp": 10,
+            "fn": 8,
+            "fp": 18,
+            "precision": 0.35714285714285715,
+            "recall": 0.5555555555555556
+          },
+          "ALL": {
+            "ground_truth": 91,
+            "predictions": 61,
+            "tp": 37,
+            "fn": 54,
+            "fp": 24,
+            "precision": 0.6065573770491803,
+            "recall": 0.4065934065934066
+          }
+        },
+        "v2": {
+          "SAFE": {
+            "ground_truth": 29,
+            "predictions": 23,
+            "tp": 22,
+            "fn": 7,
+            "fp": 1,
+            "precision": 0.9565217391304348,
+            "recall": 0.7586206896551724
+          },
+          "INJURED": {
+            "ground_truth": 21,
+            "predictions": 26,
+            "tp": 19,
+            "fn": 2,
+            "fp": 7,
+            "precision": 0.7307692307692307,
+            "recall": 0.9047619047619048
+          },
+          "HOSTAGE": {
+            "ground_truth": 23,
+            "predictions": 19,
+            "tp": 14,
+            "fn": 9,
+            "fp": 5,
+            "precision": 0.7368421052631579,
+            "recall": 0.6086956521739131
+          },
+          "THREAT": {
+            "ground_truth": 18,
+            "predictions": 12,
+            "tp": 12,
+            "fn": 6,
+            "fp": 0,
+            "precision": 1.0,
+            "recall": 0.6666666666666666
+          },
+          "ALL": {
+            "ground_truth": 91,
+            "predictions": 80,
+            "tp": 67,
+            "fn": 24,
+            "fp": 13,
+            "precision": 0.8375,
+            "recall": 0.7362637362637363
+          }
+        }
+      },
+      "0.5": {
+        "baseline": {
+          "SAFE": {
+            "ground_truth": 29,
+            "predictions": 22,
+            "tp": 21,
+            "fn": 8,
+            "fp": 1,
+            "precision": 0.9545454545454546,
+            "recall": 0.7241379310344828
+          },
+          "INJURED": {
+            "ground_truth": 21,
+            "predictions": 0,
+            "tp": 0,
+            "fn": 21,
+            "fp": 0,
+            "precision": null,
+            "recall": 0.0
+          },
+          "HOSTAGE": {
+            "ground_truth": 23,
+            "predictions": 3,
+            "tp": 2,
+            "fn": 21,
+            "fp": 1,
+            "precision": 0.6666666666666666,
+            "recall": 0.08695652173913043
+          },
+          "THREAT": {
+            "ground_truth": 18,
+            "predictions": 17,
+            "tp": 8,
+            "fn": 10,
+            "fp": 9,
+            "precision": 0.47058823529411764,
+            "recall": 0.4444444444444444
+          },
+          "ALL": {
+            "ground_truth": 91,
+            "predictions": 42,
+            "tp": 31,
+            "fn": 60,
+            "fp": 11,
+            "precision": 0.7380952380952381,
+            "recall": 0.34065934065934067
+          }
+        },
+        "v2": {
+          "SAFE": {
+            "ground_truth": 29,
+            "predictions": 16,
+            "tp": 15,
+            "fn": 14,
+            "fp": 1,
+            "precision": 0.9375,
+            "recall": 0.5172413793103449
+          },
+          "INJURED": {
+            "ground_truth": 21,
+            "predictions": 22,
+            "tp": 17,
+            "fn": 4,
+            "fp": 5,
+            "precision": 0.7727272727272727,
+            "recall": 0.8095238095238095
+          },
+          "HOSTAGE": {
+            "ground_truth": 23,
+            "predictions": 9,
+            "tp": 9,
+            "fn": 14,
+            "fp": 0,
+            "precision": 1.0,
+            "recall": 0.391304347826087
+          },
+          "THREAT": {
+            "ground_truth": 18,
+            "predictions": 6,
+            "tp": 6,
+            "fn": 12,
+            "fp": 0,
+            "precision": 1.0,
+            "recall": 0.3333333333333333
+          },
+          "ALL": {
+            "ground_truth": 91,
+            "predictions": 53,
+            "tp": 47,
+            "fn": 44,
+            "fp": 6,
+            "precision": 0.8867924528301887,
+            "recall": 0.5164835164835165
+          }
+        }
+      }
+    }
+  },
+  "original": {
+    "images": 20,
+    "thresholds": {
+      "0.25": {
+        "baseline": {
+          "SAFE": {
+            "ground_truth": 16,
+            "predictions": 15,
+            "tp": 12,
+            "fn": 4,
+            "fp": 3,
+            "precision": 0.8,
+            "recall": 0.75
+          },
+          "INJURED": {
+            "ground_truth": 3,
+            "predictions": 0,
+            "tp": 0,
+            "fn": 3,
+            "fp": 0,
+            "precision": null,
+            "recall": 0.0
+          },
+          "HOSTAGE": {
+            "ground_truth": 10,
+            "predictions": 0,
+            "tp": 0,
+            "fn": 10,
+            "fp": 0,
+            "precision": null,
+            "recall": 0.0
+          },
+          "THREAT": {
+            "ground_truth": 18,
+            "predictions": 23,
+            "tp": 13,
+            "fn": 5,
+            "fp": 10,
+            "precision": 0.5652173913043478,
+            "recall": 0.7222222222222222
+          },
+          "ALL": {
+            "ground_truth": 47,
+            "predictions": 38,
+            "tp": 25,
+            "fn": 22,
+            "fp": 13,
+            "precision": 0.6578947368421053,
+            "recall": 0.5319148936170213
+          }
+        },
+        "v2": {
+          "SAFE": {
+            "ground_truth": 16,
+            "predictions": 14,
+            "tp": 12,
+            "fn": 4,
+            "fp": 2,
+            "precision": 0.8571428571428571,
+            "recall": 0.75
+          },
+          "INJURED": {
+            "ground_truth": 3,
+            "predictions": 3,
+            "tp": 1,
+            "fn": 2,
+            "fp": 2,
+            "precision": 0.3333333333333333,
+            "recall": 0.3333333333333333
+          },
+          "HOSTAGE": {
+            "ground_truth": 10,
+            "predictions": 8,
+            "tp": 5,
+            "fn": 5,
+            "fp": 3,
+            "precision": 0.625,
+            "recall": 0.5
+          },
+          "THREAT": {
+            "ground_truth": 18,
+            "predictions": 13,
+            "tp": 12,
+            "fn": 6,
+            "fp": 1,
+            "precision": 0.9230769230769231,
+            "recall": 0.6666666666666666
+          },
+          "ALL": {
+            "ground_truth": 47,
+            "predictions": 38,
+            "tp": 30,
+            "fn": 17,
+            "fp": 8,
+            "precision": 0.7894736842105263,
+            "recall": 0.6382978723404256
+          }
+        }
+      },
+      "0.5": {
+        "baseline": {
+          "SAFE": {
+            "ground_truth": 16,
+            "predictions": 8,
+            "tp": 8,
+            "fn": 8,
+            "fp": 0,
+            "precision": 1.0,
+            "recall": 0.5
+          },
+          "INJURED": {
+            "ground_truth": 3,
+            "predictions": 0,
+            "tp": 0,
+            "fn": 3,
+            "fp": 0,
+            "precision": null,
+            "recall": 0.0
+          },
+          "HOSTAGE": {
+            "ground_truth": 10,
+            "predictions": 0,
+            "tp": 0,
+            "fn": 10,
+            "fp": 0,
+            "precision": null,
+            "recall": 0.0
+          },
+          "THREAT": {
+            "ground_truth": 18,
+            "predictions": 17,
+            "tp": 13,
+            "fn": 5,
+            "fp": 4,
+            "precision": 0.7647058823529411,
+            "recall": 0.7222222222222222
+          },
+          "ALL": {
+            "ground_truth": 47,
+            "predictions": 25,
+            "tp": 21,
+            "fn": 26,
+            "fp": 4,
+            "precision": 0.84,
+            "recall": 0.44680851063829785
+          }
+        },
+        "v2": {
+          "SAFE": {
+            "ground_truth": 16,
+            "predictions": 11,
+            "tp": 11,
+            "fn": 5,
+            "fp": 0,
+            "precision": 1.0,
+            "recall": 0.6875
+          },
+          "INJURED": {
+            "ground_truth": 3,
+            "predictions": 1,
+            "tp": 0,
+            "fn": 3,
+            "fp": 1,
+            "precision": 0.0,
+            "recall": 0.0
+          },
+          "HOSTAGE": {
+            "ground_truth": 10,
+            "predictions": 4,
+            "tp": 4,
+            "fn": 6,
+            "fp": 0,
+            "precision": 1.0,
+            "recall": 0.4
+          },
+          "THREAT": {
+            "ground_truth": 18,
+            "predictions": 10,
+            "tp": 10,
+            "fn": 8,
+            "fp": 0,
+            "precision": 1.0,
+            "recall": 0.5555555555555556
+          },
+          "ALL": {
+            "ground_truth": 47,
+            "predictions": 26,
+            "tp": 25,
+            "fn": 22,
+            "fp": 1,
+            "precision": 0.9615384615384616,
+            "recall": 0.5319148936170213
+          }
+        }
+      }
+    }
+  }
+}

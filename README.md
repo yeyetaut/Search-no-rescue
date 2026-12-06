@@ -9,4 +9,4 @@ avoids obstacles, reads the exit star colour and drives out through that exit.
 
 Tests (no ROS needed): `cd sar_mission && python3 -m pytest test`
 
-- [`detection_training/`](detection_training/): offline poster annotation, YOLO training and baseline inference. Includes current detection limitations; not yet integrated into ROS.
+- [`detection_training/`](detection_training/): offline poster annotation, YOLO training and baseline inference. Includes the [v2 checkpoint and model card](detection_training/models/poster_v2/MODEL_CARD.md), results and inference instructions. This checkpoint still needs live-car validation.

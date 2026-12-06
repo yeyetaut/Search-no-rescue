@@ -4,27 +4,39 @@ Offline YOLO tooling for SAFE / INJURED / HOSTAGE / THREAT posters. The first
 YOLOv8n baseline was trained on 2 December 2026. This directory does not change
 the ROS mission package or deploy anything to the car.
 
-## Status and limitations
+## Version 2 checkpoint and results
 
-The baseline used 33 training images and 20 validation images. At confidence
-0.25 and matching IoU 0.50, the separate inference review found:
+This branch publishes **v2**, trained on 4 December 2026. Version numbers identify
+specific runs; this is not a claim that v2 supersedes work on other branches.
+The checkpoint, class mapping and checksum are in [`models/poster_v2/`](models/poster_v2/).
 
-| Class ID | Class | Correct / labelled validation instances |
-|---|---|---|
-| 0 | SAFE | 12 / 13 |
-| 1 | INJURED | 0 / 3 |
-| 2 | HOSTAGE | 0 / 10 |
-| 3 | THREAT | 13 / 18 |
+All 208 included images were reviewed: 104 train and 104 validation. Training
+used original sessions1/2 plus71 session4 images; validation used20 original
+session3 images plus84 left-view ZED captures with rearranged posters. ZED
+captures remain out of training. Training stopped after48 epochs and selected
+the best checkpoint at epoch33.
 
-INJURED and HOSTAGE are unreliable. Training contains only three INJURED and
-five HOSTAGE instances. Some annotations omit background posters and are being
-corrected. These are preliminary fixed-threshold counts, not the training
-log's mAP. See [baseline review](docs/baseline_review.md).
+Both models were evaluated on the **same corrected 104-image validation set**,
+at confidence0.25 with correct class and bounding-box IoU>=0.50:
 
-The three capture sessions repeat the same course. Session3 is validation,
-not an independent final test. Jetson performance and compatibility are not
-yet verified. Use these weights for integration experiments, not as evidence
-that detection is challenge-ready.
+| Class ID | Class | Baseline correct / labelled | V2 correct / labelled |
+|---|---|---:|---:|
+| 0 | SAFE | 36 / 45 | 34 / 45 |
+| 1 | INJURED | 0 / 24 | 20 / 24 |
+| 2 | HOSTAGE | 3 / 33 | 19 / 33 |
+| 3 | THREAT | 23 / 36 | 24 / 36 |
+| | Total | 62 / 138 | 97 / 138 |
+
+These are poster appearances, not unique physical targets. On the newer ZED
+subset alone, correct detections improved from37/91 to67/91. Some photographic
+THREAT posters still become INJURED, HOSTAGE recall remains limited, and SAFE
+recall regressed slightly. Validation informed checkpoint selection; this is
+not an independent final test. Jetson compatibility and live-car speed remain
+unverified **for this checkpoint**.
+
+See the [v2 model card](models/poster_v2/MODEL_CARD.md),
+[full comparison](docs/v2_comparison.md), and
+[historical first-baseline review](docs/baseline_review.md).
 
 ## Install on a development Mac or Linux computer
 
@@ -43,16 +55,17 @@ reference; it is not a Linux or Jetson installation specification. Do not copy
 someone else's virtual environment or install this environment over the car's
 working ROS/ZED environment.
 
-## Try the trained weights
+## Try the included v2 weights
 
-Obtain `best.pt` from the team's separately shared `poster_baseline_share`
-bundle. Copy it to `weights/best.pt`. The bundle's model card records its hash,
-class order, training settings and limitations. Weights, photos and generated
-results are intentionally excluded from Git.
+After installing the development environment, run from `detection_training`:
 
 ```bash
-python predict.py --weights weights/best.pt --source /path/to/photo.jpg --device auto
+python predict.py --weights models/poster_v2/best.pt --source /path/to/photo.jpg --device auto --conf 0.25 --imgsz 960
 ```
+
+The 6.5 MB checkpoint is included in Git for this handoff. Its SHA-256 is in
+`models/poster_v2/SHA256SUMS`. Other generated weights, photos and datasets remain
+excluded. The model card records the class order, settings and limitations.
 
 The source may also be an image directory or video file. Output images and YOLO
 text predictions are saved under `runs/predictions*`; the printed path is the
@@ -68,7 +81,7 @@ Example layout (raw data is shared separately):
 Search-no-rescue/
   detection_training/
     annotations.json
-    weights/best.pt
+    models/poster_v2/best.pt
   poster_dataset/
     session1/stop_001_1.jpg
     session2/...
@@ -147,13 +160,29 @@ and 0.50 with class-aware, one-to-one matching at IoU 0.50. Choose a new output
 directory each time. Its inference settings and metric calculation differ
 from Ultralytics validation; do not equate its counts with mAP.
 
+## Compare a new run fairly
+
+Run `review_predictions.py` for both checkpoints using the same exported dataset,
+then compare the resulting directories:
+
+```bash
+python compare_models.py --baseline runs/baseline_on_v2_review --candidate runs/poster_v2/review --dataset dataset/v2 --output runs/poster_v2/comparison
+```
+
+The comparison checks identical image coverage and ground-truth labels before
+reporting counts at confidence0.25 and0.50. It separates results by the annotation
+snapshot's `dataset_source` field, when present. Raw images/annotations and full
+prediction reviews are shared separately, so reproducing the comparison requires
+those inputs; the saved summary is included in this repository.
+
 ## Next team work
 
-Correct labels, add diverse INJURED/HOSTAGE views, retrain, and evaluate on a
-fresh held-out capture run including empty scenes. Confirm Jetson/JetPack/ROS
-versions before selecting the deployment runtime. A future ROS adapter still
-needs timestamped boxes/classes/confidences, aligned depth and pose, repeated
-target merging, and an agreed interface to mission control.
+Test recorded footage and live camera inference, focusing on remaining
+THREAT/INJURED confusion and distant/occluded SAFE targets. Obtain a fresh held-out
+recording, including empty scenes. Confirm the Jetson environment and benchmark
+this checkpoint before connecting detections to mission decisions. Coordinate
+with the ROS integration work on the main branch; this offline directory does
+not deploy the checkpoint, project boxes into the map, or merge repeated targets.
 
 ## Files
 
@@ -165,7 +194,9 @@ target merging, and an agreed interface to mission control.
 | `train.py` | Fine-tune a model |
 | `predict.py` | Run image/video inference with shared weights |
 | `review_predictions.py` | Inspect a model against frozen validation labels |
-| `test_dataset.py`, `test_workflow.py` | Export guards, initialization and matching checks |
+| `compare_models.py` | Compare two reviews on identical labels, including per-session results |
+| `test_*.py` | Export guards, initialization, matching and comparison checks |
 
-Generated data, annotations, environments, weights and caches are ignored by
-Git. The repository contains code and a written baseline summary only.
+Generated data, annotations, environments, arbitrary weights and caches are
+ignored by Git. The explicit exception is the versioned v2 checkpoint under
+`models/poster_v2/`, accompanied by its checksum and evaluation summary.

@@ -19,3 +19,7 @@ annotations*.tmp
 image_manifest.csv
 audit.json
 dataset_overview.jpg
+
+# Deliberately shared, versioned checkpoint (other training weights stay ignored).
+!models/poster_v2/best.pt
+runs_*.log

@@ -95,7 +95,7 @@ def main():
             for bi,b in enumerate(items):
                 x1,y1,x2,y2=b['xyxy'];color=colors[b['cls']]
                 draw.rectangle((x1,y1,x2,y2),outline=color,width=3)
-                label=f'{bi+1} {classes[b["cls"]]}'+(f' {b["confidence"]:.2f}' if 'confidence' in b else '')
+                label=f'{bi+1} {classes[b["cls"]]}'+(f' {b["confidence"]:.2f}' if panel == 1 and 'confidence' in b else '')
                 text_y=max(0,y1-24)
                 width=draw.textlength(label,font=font)+8
                 draw.rectangle((x1,text_y,min(im.width,x1+width),text_y+24),fill=color)
