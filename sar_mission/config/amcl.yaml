@@ -23,17 +23,19 @@ amcl:
     set_initial_pose: false      # the mission node publishes /initialpose from the start zone
 
     robot_model_type: differential   # car-like: no sideways motion
-    # odometry noise (ZED visual-inertial odometry; it drifts and jumps near plain walls and glass)
-    alpha1: 0.3                  # rotation noise from rotation
-    alpha2: 0.2                  # rotation noise from translation
-    alpha3: 0.3                  # translation noise from translation
-    alpha4: 0.2                  # translation noise from rotation
+    # odometry noise. The ZED's visual-inertial heading is good over a turn (gyro), its position drifts more.
+    # 7 Dec car test: with rotation noise 0.3 the estimate 'snapped' towards the near right wall when the car
+    # turned to face the far left wall (few, coarse scan points there): trust the odometry heading more.
+    alpha1: 0.05                 # rotation noise from rotation
+    alpha2: 0.05                 # rotation noise from translation
+    alpha3: 0.2                  # translation noise from translation
+    alpha4: 0.05                 # translation noise from rotation
     alpha5: 0.2                  # (omni only)
     update_min_d: 0.05           # m driven before a filter update
-    update_min_a: 0.05           # rad turned before a filter update
+    update_min_a: 0.1            # rad turned before a filter update
     resample_interval: 1
 
-    min_particles: 300
+    min_particles: 500
     max_particles: 2000
     pf_err: 0.05
     pf_z: 0.99
@@ -43,10 +45,10 @@ amcl:
     laser_model_type: likelihood_field
     laser_min_range: 0.1
     laser_max_range: 6.0
-    max_beams: 80
-    sigma_hit: 0.15              # m; floor-colour ranges are coarse past ~3 m
-    z_hit: 0.6
-    z_rand: 0.4                  # standees and people aren't on the map: tolerate unexplained readings
+    max_beams: 40                # fewer beams = less over-confident in one noisy frame
+    sigma_hit: 0.25              # m; floor-colour and depth ranges are coarse past ~2.5 m
+    z_hit: 0.5
+    z_rand: 0.5                  # standees, people, bad far points: tolerate unexplained readings
     z_max: 0.05
     z_short: 0.05
     laser_likelihood_max_dist: 1.0
