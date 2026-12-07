@@ -15,7 +15,7 @@ sar_mission:
     map_wait_timeout: 0.0        # don't wait for a map before driving
     # Stay away from the plain end walls: with the camera close to one the ZED's tracking drifted
     # (3 Dec run 5: position went 2.4 m through the front wall, heading off by ~40 deg). Side walls are fine.
-    ring: [2.0, 3.0]             # loop corners 2 m from the end walls (mission.yaml: 1.5 m)
+    ring: [1.69, 2.86]           # loop corners 2 m from the end walls (mission.yaml: 1.5 m)
     lanes: [-1.75, 1.75]         # 3.5 m apart > 2 x turn_radius: U-turns without reversing
     lane_half_length: 2.5        # lane ends 2.5 m from the end walls
     virtual_end_wall_inset: 0.5  # turn away from the end walls ~0.5 m earlier (off on the final exit drive)

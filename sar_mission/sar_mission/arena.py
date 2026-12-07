@@ -21,18 +21,31 @@ Pose = Tuple[float, float, float]
 COURT_WIDTH, COURT_LENGTH, ZONE_SIZE = 7.0, 10.0, 1.5
 
 
+ZoneSize = Union[float, Sequence[float]]
+
+
+def zone_wh(zone_size: ZoneSize) -> Point:
+    """(across, along) size of a corner zone: one number = square, or [across, along]."""
+    if isinstance(zone_size, (int, float)):
+        return float(zone_size), float(zone_size)
+    zx, zy = zone_size
+    return float(zx), float(zy)
+
+
 def zone_centers(width: float = COURT_WIDTH, length: float = COURT_LENGTH,
-                 zone_size: float = ZONE_SIZE) -> Dict[str, Point]:
-    hx, hy = width / 2 - zone_size / 2, length / 2 - zone_size / 2
+                 zone_size: ZoneSize = ZONE_SIZE) -> Dict[str, Point]:
+    zx, zy = zone_wh(zone_size)
+    hx, hy = width / 2 - zx / 2, length / 2 - zy / 2
     return {'red': (-hx, hy), 'blue': (hx, hy), 'green': (-hx, -hy), 'yellow': (hx, -hy)}
 
 
 DEFAULT_ZONE_CENTERS: Dict[str, Point] = zone_centers()
 
 
-def default_ring(width: float = COURT_WIDTH, length: float = COURT_LENGTH, zone_size: float = ZONE_SIZE) -> Point:
+def default_ring(width: float = COURT_WIDTH, length: float = COURT_LENGTH, zone_size: ZoneSize = ZONE_SIZE) -> Point:
     """Half-sizes of the corridor loop: its corners sit at the inner corners of the zones."""
-    return width / 2 - zone_size, length / 2 - zone_size
+    zx, zy = zone_wh(zone_size)
+    return width / 2 - zx, length / 2 - zy
 
 
 def _ring(ring: Union[float, Sequence[float]]) -> Point:
@@ -47,10 +60,11 @@ def in_court(ax, ay, width: float = COURT_WIDTH, length: float = COURT_LENGTH, m
 
 
 def in_target_area(ax, ay, width: float = COURT_WIDTH, length: float = COURT_LENGTH,
-                   zone_size: float = ZONE_SIZE, zone_clearance: float = 1.0, wall_margin: float = 0.0):
+                   zone_size: ZoneSize = ZONE_SIZE, zone_clearance: float = 1.0, wall_margin: float = 0.0):
     """True where a target may stand: inside the court and at least zone_clearance from every zone."""
-    dx = np.maximum(0.0, (width / 2 - zone_size) - np.abs(ax))    # distance to the nearest zone square
-    dy = np.maximum(0.0, (length / 2 - zone_size) - np.abs(ay))
+    zx, zy = zone_wh(zone_size)
+    dx = np.maximum(0.0, (width / 2 - zx) - np.abs(ax))           # distance to the nearest zone rectangle
+    dy = np.maximum(0.0, (length / 2 - zy) - np.abs(ay))
     return in_court(ax, ay, width, length, wall_margin) & (np.hypot(dx, dy) >= zone_clearance)
 
 

@@ -1,0 +1,61 @@
+# map_server + AMCL (nav2, Foxy parameter names) for png_map.launch.py.
+#
+# Frames: the ZED publishes odom -> zed_camera_link (run it with publish_map_tf:=false); AMCL publishes
+# map -> odom. The scan (/sar/scan) comes from the mission node (config/png_map.yaml).
+map_server:
+  ros__parameters:
+    use_sim_time: false
+    yaml_filename: ''            # set by the launch file (map:=...)
+    topic_name: map
+    frame_id: map
+
+amcl:
+  ros__parameters:
+    use_sim_time: false
+    global_frame_id: map
+    odom_frame_id: odom
+    base_frame_id: zed_camera_link
+    scan_topic: /sar/scan
+    map_topic: map
+    first_map_only: true
+    tf_broadcast: true
+    transform_tolerance: 0.5
+    set_initial_pose: false      # the mission node publishes /initialpose from the start zone
+
+    robot_model_type: differential   # car-like: no sideways motion
+    # odometry noise (ZED visual-inertial odometry; it drifts and jumps near plain walls and glass)
+    alpha1: 0.3                  # rotation noise from rotation
+    alpha2: 0.2                  # rotation noise from translation
+    alpha3: 0.3                  # translation noise from translation
+    alpha4: 0.2                  # translation noise from rotation
+    alpha5: 0.2                  # (omni only)
+    update_min_d: 0.05           # m driven before a filter update
+    update_min_a: 0.05           # rad turned before a filter update
+    resample_interval: 1
+
+    min_particles: 300
+    max_particles: 2000
+    pf_err: 0.05
+    pf_z: 0.99
+    recovery_alpha_slow: 0.0     # no random re-seeding: we always know the start pose
+    recovery_alpha_fast: 0.0
+
+    laser_model_type: likelihood_field
+    laser_min_range: 0.1
+    laser_max_range: 6.0
+    max_beams: 80
+    sigma_hit: 0.15              # m; floor-colour ranges are coarse past ~3 m
+    z_hit: 0.6
+    z_rand: 0.4                  # standees and people aren't on the map: tolerate unexplained readings
+    z_max: 0.05
+    z_short: 0.05
+    laser_likelihood_max_dist: 1.0
+    do_beamskip: false
+
+    save_pose_rate: 0.5
+
+lifecycle_manager_localization:
+  ros__parameters:
+    use_sim_time: false
+    autostart: true
+    node_names: ['map_server', 'amcl']

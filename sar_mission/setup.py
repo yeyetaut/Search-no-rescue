@@ -15,6 +15,7 @@ setup(
         ('share/' + package_name + '/rviz', glob('rviz/*.rviz')),
         ('share/' + package_name + '/scripts', glob('scripts/*.sh')),
         ('share/' + package_name + '/targets', glob('targets/*.jpg')),  # reference posters
+        ('share/' + package_name + '/court_map', glob('court_map/*')),   # drawn court map (png_map.launch.py)
     ],
     install_requires=['setuptools'],
     zip_safe=True,
@@ -31,5 +32,6 @@ setup(
         'map_watch = sar_mission.map_watch:main',
         'camera_check = sar_mission.camera_check:main',
         'map_check = sar_mission.map_check:main',
+        'png_to_map = sar_mission.png_map:main',
     ]},
 )
