@@ -1,0 +1,22 @@
+# Example patrol: a fixed list of waypoints instead of the planned coverage search.
+#   ros2 launch sar_mission png_map.launch.py start_zone:=green params_file:=<path>/patrol_example.yaml
+# (installed copy: $(ros2 pkg prefix sar_mission)/share/sar_mission/config/patrol_example.yaml)
+#
+# Waypoints are [x1, y1, x2, y2, ...] in metres, in the arena frame = the drawn map's frame: origin at the
+# court centre, +x towards the blue/yellow side, +y towards the front wall (green/blue zones). The car drives
+# them in order (A* around the drawn obstacles between them), then goes to the exit zone.
+#
+# Pick points in rviz (png_map.launch.py rviz:=true): "Publish Point" tool, click on the map, and the
+# mission node logs "Clicked map (x, y) = arena (x, y)". Keep each point and each straight leg >= ~0.5 m
+# from the black obstacles (the car is ~0.3 m wide). The route is drawn in rviz, numbered, before the car moves.
+# Write every number with a decimal point (2.0, not 2): ROS rejects a list that mixes integers and decimals.
+#
+# This loop (checked on court_map/court.pgm): 14 points, ~26 m, every point and straight leg >= 0.45 m from
+# obstacles. Front corridor, right side, back through the middle, left side, along the back wall.
+sar_mission:
+  ros__parameters:
+    custom_route: [-1.5, 4.0,   1.5, 4.0,   2.4, 2.6,   2.5, 1.5,   0.0, 1.75,  -1.0, 1.5,
+                   -1.0, 0.0,  -2.2, -0.8,  1.5, -1.0, -0.6, -1.6, -0.6, -3.0, -2.2, -3.6,
+                    0.0, -4.1,  2.3, -3.4]
+    waypoint_radius: 0.4         # m: counts as reached this close (default 0.8 is for the coarse search route)
+    waypoint_timeout: 30.0       # s: skip a waypoint the car can't reach

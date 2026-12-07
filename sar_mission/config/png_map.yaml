@@ -1,0 +1,20 @@
+# PNG map + AMCL localisation: no RTAB-Map. Loaded by png_map.launch.py on top of mission.yaml.
+#
+# The map (court_map/court.yaml, made from the team's drawing by png_to_map) is drawn in the arena frame,
+# so AMCL's map frame is the arena frame. AMCL corrects the ZED odometry's drift by matching the scan below
+# to the walls and obstacles on the map; the mission node reads TF map -> zed_camera_link as before.
+sar_mission:
+  ros__parameters:
+    pose_source: tf
+    odom_frame: map              # TF map (AMCL) -> odom (ZED) -> zed_camera_link
+    map_mode: prebuilt           # /map from map_server: the court walls + the fixed obstacles
+    map_is_arena: true           # map frame = arena frame: never re-anchored on the start pose
+    publish_initial_pose: true   # /initialpose = the start zone + start_yaw_deg, until AMCL agrees
+    # The scan for AMCL (/sar/scan, frame zed_left_camera_frame): depth + floor end + floor colour. Plain
+    # walls give the ZED no depth and the glass gives wrong depth, so the floor-colour edge (where the court
+    # floor ends) is what shows AMCL most walls. Out to 3.5 m here: ~0.3 m per mask row at that range,
+    # coarse but fine for AMCL (sigma_hit 0.15 m); avoidance still uses floor_colour_max_range (2.5 m).
+    publish_scan: true
+    scan_topic: /sar/scan
+    scan_colour_max_range: 3.5
+    scan_range_max: 6.0

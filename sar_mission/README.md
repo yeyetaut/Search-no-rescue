@@ -214,6 +214,63 @@ Walls (all modes, `mission.yaml`):
 | 5 | Reversing worked, no wall contact. The ZED position went 2.4 m *through* the plain front wall while the car manoeuvred close to it, heading off ~40 deg, then it got lost and stuck. RTAB-Map rejected its own (correct) loop closures because they disagreed with the ZED odometry |
 | 6 | Route kept 2 m from the end walls: no drift at the front wall. **Hit the glass back wall** near the end of the run, driving forwards (see Known issues) |
 
+## Drawn map + AMCL (no RTAB-Map, no pre-mapping drive)
+RTAB-Map maps drifted (the ZED odometry jumps near plain walls and the glass) and loop closures failed, so the
+court is drawn instead: `court_map/court_drawing.png` (zones and court lines: `court_colours.png`), 1 px = 1 mm, white = free floor, black = walls and the
+fixed obstacles, top = front wall (+y), bottom = glass back wall (-y). `png_to_map` turns it into a map_server
+map in the arena frame (origin at the court centre), 2.5 cm per cell (280 x 413 px):
+```bash
+ros2 run sar_mission png_to_map court_map/court_drawing.png --court-size 6.38 9.72 --out court_map/court
+```
+It checks the drawing's proportions against `--court-size`. Re-run it (and rebuild) whenever the drawing changes.
+
+AMCL (nav2) tracks the car on that map: ZED odometry (`odom -> zed_camera_link`) for the motion, and the mission
+node's `/sar/scan` (depth + where the court floor ends, which also catches plain walls and glass) to correct it
+against the walls and obstacles. It publishes `map -> odom`; the mission node reads `map -> zed_camera_link` as
+with RTAB-Map. The node sends AMCL the start pose (`start_zone` + `start_yaw_deg`), so place the car in that zone
+facing that way.
+Settings: `config/png_map.yaml` (scan), `config/amcl.yaml` (AMCL). Needs `ros-foxy-nav2-amcl`,
+`ros-foxy-nav2-map-server`, `ros-foxy-nav2-lifecycle-manager` (there already with nav2_bringup:
+`ros2 pkg list | grep nav2_amcl`). Headings are in the arena frame: 0 deg = +x (towards blue/yellow),
+90 = +y (front wall), -90 = facing the back wall.
+
+### Testing it, in this order
+Every step: three terminals on the car.
+```bash
+ros2 launch zed_wrapper zed_camera.launch.py camera_model:=zed2 publish_map_tf:=false   # AMCL owns map -> odom
+ros2 launch car_control car_control.launch.py                                          # controller / manual mode
+ros2 launch sar_mission png_map.launch.py drive:=false rviz:=true start_zone:=green start_yaw_deg:=-90.0
+```
+`drive:=false`: the mission node does everything (floor calibration, scan, poster detection, route) but never
+leaves WAIT, so it never drives. Record each test for tuning AMCL afterwards without the car:
+`ros2 bag record /tf /tf_static /sar/scan /zed/zed_node/odom /amcl_pose /particlecloud /map`.
+
+1. **Start (car still in the green zone, facing the back wall).** The log says `Initial pose -> AMCL`, then
+   `AMCL has the start pose`. `ros2 topic hz /sar/scan` ~ the depth rate. In rviz: the magenta scan lies on the
+   black walls/boxes of the map, the blue particle cloud is a tight blob on the car. If the scan sits rotated or
+   too short/long: check `start_yaw_deg`, and the camera height/tilt (`camera_check`).
+2. **Known points, car pushed by hand.** The court lines are measured on the drawing (arena frame):
+   the T (short line x half-court line) **(0.00, -0.60)**, the service boxes' front inner corners **(-1.60, -0.60)**
+   and **(1.60, -0.60)**. Put the camera centre over each (plumb line or a ruler), keep still 2 s, read
+   `ros2 run tf2_ros tf2_echo map zed_camera_link`. Pass: within 0.15 m. Click the same spot with rviz's
+   **Publish Point** to compare by eye. `tf2_echo odom zed_camera_link` is the raw ZED odometry, for comparison.
+3. **Drive it by hand**, slowly, 2-3 laps round the obstacles. Include what broke RTAB-Map: driving along a plain
+   wall at ~0.5 m, turning near it, passing the glass. Watch rviz: the car stays inside the court, the scan stays on
+   the walls, the cloud stays tight (it spreads where AMCL is unsure; note where). Finish on a known point (step 2)
+   and back in the start zone: pass within 0.2 m and 5 deg. Lost? **2D Pose Estimate** in rviz re-seeds AMCL.
+4. **Patrol on the map, still not driving**: add `params_file:=$(ros2 pkg prefix sar_mission)/share/sar_mission/config/patrol_example.yaml`.
+   rviz shows the route as an orange line with numbered waypoints. Edit the points (see below), rebuild, repeat.
+5. **Patrol, driving**: the same without `drive:=false`, wheels on the floor, slow `speed`, controller in hand.
+   The log says `Reached waypoint N`; the car then drives to the exit zone.
+
+### Setting the patrol waypoints
+`custom_route: [x1, y1, x2, y2, ...]` in a params file (`config/patrol_example.yaml` is a 14-point, 26 m loop
+checked against the map) replaces the coverage search: the car drives the points in order, with A* around the drawn
+obstacles between them, then goes to the exit. To pick points, use rviz's **Publish Point** on the map: the node logs
+`Clicked map (x, y) = arena (x, y)` (the same numbers, as the map frame is the arena frame). Keep points and straight
+legs >= 0.5 m from obstacles, write every number with a decimal point, and set `waypoint_radius` (0.4 m in the
+example) for how close counts as reached. `test/test_png_map.py` checks the example's clearance against the map.
+
 ## Known issues
 
 Status after the 3 Dec follow-up: items marked **(code, untested)** are in the code and pass the unit tests,
