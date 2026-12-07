@@ -56,7 +56,8 @@ from sar_mission.avoidance import (blocked_turn_side, obstacle_ranges, JoltMeter
                                    SteeringFilter, arc_pose, choose_command,
                                    reverse_turn_done, reverse_turn_side)
 from sar_mission.coverage import (CoverageGrid, CoverageParams, distance_field, exit_time_needed,
-                                  expected_new_targets, field_distance, plan_coverage, time_points_lost)
+                                  expected_new_targets, extra_search_budget, extra_search_cost, field_distance,
+                                  plan_coverage)
 from sar_mission.depth_scan import (FloorCalibrator, FloorEndCheck, FloorPlane, FloorRefitter, blind_fraction,
                                     depth_to_scan, fit_floor_plane, floor_from_gravity, load_floor, planes_agree,
                                     refine_floor_plane, save_floor,
@@ -188,6 +189,7 @@ class MissionNode(Node):
         self.time_available = float(P('time_available', 600.0))
         self.tmax = float(P('tmax', 600.0))
         short = self.tmax - self.time_available
+        self.time_shift = max(0.0, short)     # s of the session used before this launch (session clock - launch clock)
         if short > 0:
             for name in ('search_time_limit', 'exit_decision_time', 'exit_deadline', 'mission_time_limit'):
                 setattr(self, name, max(30.0, getattr(self, name) - short))
@@ -660,26 +662,32 @@ class MissionNode(Node):
         cuts the stretch short."""
         if not self.extra_search or self.pose is None or self.planner is None:
             return False
+        if self.route_mode != 'coverage':
+            return False        # a fixed lanes / custom route was asked for: when it's done, exit as before
         with self.registry_lock:
             found = len(self.registry.distinct())
         missing = self.num_targets - found
         if missing <= 0:
             return False
-        slack = self.exit_deadline - t - (self.exit_need or 0.0)     # s of search left before it must leave
-        budget = min(self.extra_search_chunk, slack)
+        # s of search left: before the exit budget forces the exit, and before search_time_limit starts it
+        budget = extra_search_budget(t, self.extra_search_chunk, self.exit_deadline, self.exit_need or 0.0,
+                                     self.search_time_limit)
         if budget < 20.0:
-            self.get_logger().info(f'Extra search: {missing} targets missing but only {slack:.0f} s to spare: exiting')
+            self.get_logger().info(f'Extra search: {missing} targets missing but only {budget:.0f} s to spare: exiting')
             return False
-        v = self.speed_ref()
-        arrive_now = t + self.exit_distance() / max(v, 0.05)          # expected exit time if it leaves now
-        slow = self.nominal_speed / max(v, 0.05)                      # plans assume nominal_speed; real is slower
+        v = max(self.speed_ref(), 0.05)
+        exit_now_s = self.exit_distance() / v * self.exit_safety       # exit drive if it leaves now
+        slow = self.nominal_speed / v                                  # plans assume nominal_speed; real is slower
         verdict = {}
 
         def worth_it(plan) -> bool:
             extra_s = plan.est_time_s * max(1.0, slow)
+            wps = plan.waypoints()
+            exit_after_s = self.exit_distance(wps[-1]) / v * self.exit_safety if wps else exit_now_s
             n = expected_new_targets(missing, plan.start_fraction, plan.covered_fraction, self.target_detect_prob)
             gain = n * self.points_per_target
-            cost = time_points_lost(arrive_now, extra_s, self.time_points_full_until, self.tmax, self.time_points)
+            cost = extra_search_cost(t, extra_s, exit_now_s, exit_after_s, self.time_points_full_until, self.tmax,
+                                     self.time_points, self.time_shift)
             ok = gain - cost >= self.extra_search_min_net
             verdict.update(ok=ok)
             self.get_logger().info(
@@ -1149,15 +1157,17 @@ class MissionNode(Node):
             return min(self.nominal_speed, max(0.05, self.dist_travelled / t))
         return self.nominal_speed
 
-    def exit_distance(self) -> float:
-        """Driving distance to the exit; if its colour is unknown yet, to the farthest possible one."""
+    def exit_distance(self, from_xy=None) -> float:
+        """Driving distance to the exit from the car (or from `from_xy`, map frame); if the exit colour is unknown
+        yet, to the farthest possible one."""
         zones = [self.exit_color] if self.exit_color else [z for z in ZONES if z != self.start_zone]
-        here_arena = self.arena_pose()[:2]
+        xy = tuple(from_xy) if from_xy is not None else tuple(self.pose[:2])
+        here_arena = self.arena.odom_to_arena(*xy)[:2] if from_xy is not None else self.arena_pose()[:2]
         dists = []
         for z in zones:
             d = None
             if z in self.zone_dist and self.cov_grid is not None:
-                d = field_distance(self.cov_grid, self.zone_dist[z], self.pose[:2])
+                d = field_distance(self.cov_grid, self.zone_dist[z], xy)
             dists.append(d if d is not None else 1.4 * math.dist(here_arena, self.zones[z]))
         return max(dists)
 

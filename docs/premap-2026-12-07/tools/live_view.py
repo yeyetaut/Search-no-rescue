@@ -79,6 +79,7 @@ class LiveView(Node):
         self.odom = None
         self.tf_sub = None
         self.tf_open = 0.0
+        self.tf_got = False              # map -> odom received in this window: close it at the next tick
         qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.VOLATILE)
         self.create_subscription(OccupancyGrid, '/rtabmap/map', self.on_map, QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL))
         self.create_subscription(Odometry, '/zed/zed_node/odom', self.on_odom, qos_profile_sensor_data)
@@ -95,7 +96,8 @@ class LiveView(Node):
         if self.tf_sub is None and now - self.tf_open > 2.0:
             self.tf_sub = self.create_subscription(TFMessage, '/tf', self.on_tf, 50)
             self.tf_open = now
-        elif self.tf_sub is not None and now - self.tf_open > 0.5:
+            self.tf_got = False
+        elif self.tf_sub is not None and (self.tf_got or now - self.tf_open > 0.5):
             self.destroy_subscription(self.tf_sub)
             self.tf_sub = None
 
@@ -105,7 +107,7 @@ class LiveView(Node):
                 tr = t.transform
                 self.corr = (tr.translation.x, tr.translation.y, yaw_of(tr.rotation))
                 self.corr_t = time.monotonic()
-                self.tf_open -= 1.0       # got it: close the window at the next tick
+                self.tf_got = True        # got it: close the window at the next tick
 
     def on_map(self, m):
         self.grid = m

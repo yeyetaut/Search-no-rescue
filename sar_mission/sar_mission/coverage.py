@@ -221,6 +221,28 @@ def time_points_lost(arrive_now: float, extra_s: float, full_until: float = 300.
     return rate * (late(arrive_now + max(0.0, extra_s)) - late(arrive_now))
 
 
+
+def extra_search_budget(t: float, chunk: float, exit_deadline: float, exit_need: float,
+                        search_time_limit: float) -> float:
+    """Seconds an extra-search stretch may take: one chunk, no later than the exit budget allows, and no later
+    than search_time_limit (the control loop starts the exit there, so coverage past it would never be driven)."""
+    return min(chunk, exit_deadline - t - exit_need, search_time_limit - t)
+
+
+def extra_search_cost(t: float, extra_s: float, exit_now_s: float, exit_after_s: float,
+                      full_until: float = 300.0, tmax: float = 600.0, points: float = 20.0,
+                      time_shift: float = 0.0) -> float:
+    """Exit-time points an extra-search stretch costs.
+
+    t: launch clock now. extra_s: the stretch's driving time. exit_now_s / exit_after_s: exit drive time from here /
+    from the stretch's last waypoint. The arrival moves from t + exit_now_s by extra_s plus however much longer the
+    exit drive gets (a stretch to the far side makes it longer; never counted as shorter than 0 extra).
+    time_shift: s of the session already used before this launch (tmax - time_available after a restart). The
+    points clock is the session clock, so its 5-min and 10-min marks come that much earlier on the launch clock."""
+    delay = max(0.0, extra_s + exit_after_s - exit_now_s)
+    return time_points_lost(t + exit_now_s, delay, full_until - time_shift, tmax - time_shift, points)
+
+
 # ---------------------------------------------------------------- visibility
 def _view_offsets(range_cells: float, min_cells: float):
     R = int(math.ceil(range_cells))

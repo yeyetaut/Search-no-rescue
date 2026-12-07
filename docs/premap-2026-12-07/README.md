@@ -75,11 +75,52 @@ With 1 cm, single steps came out 8–11 cm off after optimisation: the ZED under
 | `arena_premap_20261207_1226_lc.db`, `_lc1.db` | the 1 cm trials |
 | `logs_20261207/` | zed, agent, car, map (RTAB-Map + map_watch), live_view, detectMoreLoopClosures logs |
 
+## Fixed in code (not yet run on the car)
+- **`odom_cov` node** (`sar_mission/odom_cov.py`): republishes `/zed/zed_node/odom` as `/zed/odom_cov` with 3 cm / 2° per
+  node. `live_slam.launch.py` starts it and feeds RTAB-Map from it. The README's hand-run RTAB-Map commands, mapping
+  and **localisation**, now start it too. The mission node and map_watch still read the raw ZED odometry.
+  On the car, check the node's first log line ("covariance std was [...0.0002...], now [0.03, ...]"), and that
+  RTAB-Map no longer logs "Loop closure ... rejected" for small errors.
+- **`map_check`** counts only links between nodes ≥ 30 apart as loop closures.
+
+### Why closures were accepted before and not now
+The 26 Nov map (`maps/arena_map.db` on the laptop) has the same over-confident odometry (0.37 mm per link) and still
+34 accepted loop closures. The tiny covariance only blocks a correction when the real error is above ~1 mm per link
+(3 × 0.37 mm). On 26 Nov it evidently wasn't. On 7 Dec a 20 m lap on the shiny court built up ~1 m, so it was.
+Both maps store the ZED's message value on every link, which confirms that RTAB-Map takes the link covariance from the
+odometry message, so `odom_cov` changes what it uses.
+
+**Localisation needs this most:** each relocalisation (~1 Hz) is checked against the odometry since the last one.
+Several cm per link of real error would get most corrections rejected, leaving the mission on raw ZED odometry.
+That is the 4 Dec situation, where waypoints ended up at the far wall.
+
+**Trade-off:** a looser covariance also weakens the check against *false* matches, and the court's corners look
+alike. In localisation that's still safe: the chain between corrections is short, so a wrong-corner match needs
+metres per link. In mapping, a false match between nodes minutes apart spreads over hundreds of links and could
+pass. Check each new map's drawing for warping, and raise `Vis/MinInliers` (default 20) if it appears.
+
+## Heading drift at the end of the run
+After the 190°/s and 168°/s spins near the start (12:34:50), the right-hand wall is drawn again at about 30° near the
+start box, so the ZED heading slipped. Everything mapped after that is rotated, and the loop-closed `_lc3.db` most
+likely still holds some of it. **`tools/cut_map.sh`** (run on the car) rebuilds the map from the nodes before the first
+fast spin, applies the same covariance fix and loop-closure search, and draws `render_cut.png`. It leaves
+`arena_premap_BEST.db` alone. It is untested end to end, because the car wasn't available.
+
 ## Still to do
-1. **Realistic odometry covariance during runs**, so localisation and live SLAM accept loop closures. Either set the ZED's
-   pose covariance, or override it before RTAB-Map in `live_slam.launch.py`. Until then, the localisation run will
-   reject relocalisations the same way.
-2. **Localisation test** with `arena_premap_BEST.db`: car on the yellow box, RTAB-Map in localisation mode, and check
-   that it localises and that the pose matches where the car really is.
-3. Check what lies outside the court. The live map grew to about 15 × 12 m against the 7 × 10 m court, so the camera also
-   mapped floor beyond it (behind the start box, for one). Make sure the mission's virtual walls keep the planner inside.
+All of these are in the ordered checklist [next-car-session](../next-car-session/README.md).
+
+1. Run `tools/cut_map.sh` on the car and compare `render_cut.png` with `render_lc3.png`. Point `arena_premap_BEST.db`
+   at the better one.
+2. **Localisation test** with that map: car on the yellow box, `odom_cov` running, RTAB-Map in localisation mode.
+   Check that it localises and that the pose matches where the car really is.
+3. **Start pose:** on 7 Dec the car started at the yellow box (bottom-right corner zone) facing straight along the
+   right-hand wall. That is `start_zone:=yellow start_yaw_deg:=90.0`, not the default 999 (facing the centre = 123° from
+   yellow), which would rotate the virtual walls and routes by 33°.
+4. **Measure with a tape:** the yellow box's distance to the near and right-hand walls (the map shows the right wall
+   ~0.5 m away, not 0.75 m), and the court's real size. Then check the map's scale, and that `virtual_walls` match
+   the real walls. The map also has the car ~1 m *behind* the box near the end. That is probably drift: it was
+   already 0.76 m behind at 12:33, after 21 m with no accepted loop closure.
+5. **`initial_pose` for localisation** (README step 3) is the start pose *in the map frame*. `"0 0 0 0 0 0"` is only
+   right when starting where the map started: the yellow box, facing along the right-hand wall. The start zone is
+   drawn on the day. From another corner, give that corner's pose in the map frame, which needs the measured court.
+6. Next mapping: **turn slowly**, especially near the start.

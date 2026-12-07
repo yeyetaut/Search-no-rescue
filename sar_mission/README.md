@@ -94,9 +94,10 @@ Start with the car in the start zone, where it will start the real run, facing t
 ros2 launch zed_wrapper zed_camera.launch.py camera_model:=zed2
 remote_control
 ros2 launch car_control car_control.launch.py
+ros2 run sar_mission odom_cov                     # ZED odom with a realistic covariance -> /zed/odom_cov
 ros2 launch zed_wrapper rtabmap.launch.py \
   rgb_topic:=/zed/zed_node/rgb/image_rect_color depth_topic:=/zed/zed_node/depth/depth_registered \
-  camera_info_topic:=/zed/zed_node/rgb/camera_info odom_topic:=/zed/zed_node/odom \
+  camera_info_topic:=/zed/zed_node/rgb/camera_info odom_topic:=/zed/odom_cov \
   visual_odometry:=false frame_id:=zed_camera_link approx_sync:=true wait_imu_to_init:=true \
   rgbd_sync:=true approx_rgbd_sync:=true imu_topic:=/zed/zed_node/imu/data qos:=0 rviz:=true rtabmapviz:=false
 ```
@@ -127,8 +128,10 @@ has moved. Details: [docs/depth-fixes-2026-12-04](../docs/depth-fixes-2026-12-04
 ros2 launch zed_wrapper zed_camera.launch.py camera_model:=zed2
 remote_control                                    # then press reset on the Arduino
 ros2 launch car_control car_control.launch.py     # motor power ON
+ros2 run sar_mission odom_cov                     # needed: with the raw ZED odom RTAB-Map can reject relocalisations (7 Dec)
 ros2 launch zed_wrapper rtabmap.launch.py localization:=true database_path:=$HOME/arena_map.db \
   initial_pose:="0 0 0 0 0 0" <same remaining arguments as step 1>
+# initial_pose = the car's start pose in the MAP frame: "0 0 0 ..." only if it starts where the map started
 ros2 launch sar_mission mission.launch.py start_zone:=green start_yaw_deg:=999.0 \
   answer_start_x:=0.0 answer_start_y:=0.0 answer_start_yaw_deg:=0.0
 ```

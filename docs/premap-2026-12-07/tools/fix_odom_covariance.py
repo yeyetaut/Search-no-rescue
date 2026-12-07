@@ -10,7 +10,8 @@ accepted the stiff odometry links would barely bend. Run this on a COPY, then:
     rtabmap-detectMoreLoopClosures --uinfo -r 2.5 -a 45 -i 3 <copy_of_map.db>
 
 With 3 cm / 2 deg per step this added 253 loop closures (98 rejected); with 1 cm it rejected 383.
-Only Link rows of type 0 (neighbour = odometry) are changed; information matrix = diag(1/std^2).
+Only odometry links are changed: Link type 0 (neighbour) and 6 (neighbour merged, written when nodes are merged
+while the car stands still). Information matrix = diag(1/std^2).
 """
 import sqlite3
 import sys
@@ -26,11 +27,11 @@ def main():
     ang = float(sys.argv[3]) if len(sys.argv) > 3 else 0.035
     info = np.diag([1 / lin ** 2] * 3 + [1 / ang ** 2] * 3).astype(np.float64).tobytes()
     c = sqlite3.connect(db)
-    old = c.execute('select information_matrix from Link where type=0 limit 1').fetchone()
+    old = c.execute('select information_matrix from Link where type in (0, 6) limit 1').fetchone()
     if old:
         d = np.diag(np.frombuffer(old[0], np.float64).reshape(6, 6))
         print('before: std', np.round(np.sqrt(1 / d), 5))
-    n = c.execute('update Link set information_matrix=? where type=0', (info,)).rowcount
+    n = c.execute('update Link set information_matrix=? where type in (0, 6)', (info,)).rowcount
     c.commit()
     print(f'{n} odometry links set to std {lin} m / {ang} rad')
 

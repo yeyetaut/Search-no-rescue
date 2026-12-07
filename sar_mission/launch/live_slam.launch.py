@@ -65,6 +65,12 @@ def launch_setup(context):
     zed_rtabmap = os.path.join(get_package_share_directory('zed_wrapper'), 'launch', 'rtabmap.launch.py')
     share = get_package_share_directory('sar_mission')
     return [
+        Node(                                           # /zed/zed_node/odom -> /zed/odom_cov (3 cm / 2 deg per node)
+            package='sar_mission',
+            executable='odom_cov',
+            name='odom_cov',
+            output='screen',
+        ),
         IncludeLaunchDescription(
             PythonLaunchDescriptionSource(zed_rtabmap),
             launch_arguments={
@@ -74,7 +80,9 @@ def launch_setup(context):
                 'rgb_topic': '/zed/zed_node/rgb/image_rect_color',
                 'depth_topic': '/zed/zed_node/depth/depth_registered',
                 'camera_info_topic': '/zed/zed_node/rgb/camera_info',
-                'odom_topic': '/zed/zed_node/odom',
+                # the ZED odometry with a realistic covariance (odom_cov above). The ZED's own ~0.2 mm made RTAB-Map
+                # reject every loop closure on 7 Dec (docs/premap-2026-12-07)
+                'odom_topic': '/zed/odom_cov',
                 'visual_odometry': 'false',              # ZED visual-inertial odometry is better than RTAB-Map's
                 'frame_id': 'zed_camera_link',
                 'approx_sync': 'true',

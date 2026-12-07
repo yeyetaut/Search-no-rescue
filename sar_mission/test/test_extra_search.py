@@ -2,7 +2,8 @@
 
 import pytest
 
-from sar_mission.coverage import CoverageParams, expected_new_targets, plan_coverage, time_points_lost
+from sar_mission.coverage import (CoverageParams, expected_new_targets, extra_search_budget, extra_search_cost,
+                                  plan_coverage, time_points_lost)
 from test_coverage import make_map, square
 
 
@@ -43,3 +44,27 @@ def test_gap_fill_reports_what_was_already_seen():
     seen = [(x, -2.5, 0.0) for x in (-3.0, -2.0, -1.0, 0.0, 1.0, 2.0)]
     plan = plan_coverage(pl, (2.5, -2.5), 0.0, region, drive, p, seen=seen, use_lanes=False)
     assert 0.0 < plan.start_fraction < plan.covered_fraction <= 1.0
+
+
+# ---- code review 7 Dec: the decision's budget and cost
+
+
+def test_budget_stops_at_search_time_limit():
+    """t=430, exit needs 40 s, deadline 540: 70 s by the exit budget, but the loop exits at 480 -> 50 s."""
+    assert extra_search_budget(430.0, 120.0, 540.0, 40.0, 480.0) == pytest.approx(50.0)
+    assert extra_search_budget(100.0, 120.0, 540.0, 40.0, 480.0) == pytest.approx(120.0)     # a full chunk
+
+
+def test_cost_counts_the_longer_exit_drive_after_the_stretch():
+    """Route done near the exit at t=330: a 100 s stretch that ends 35 s further from the exit costs 135 s."""
+    near = extra_search_cost(330.0, 100.0, exit_now_s=10.0, exit_after_s=10.0)
+    far = extra_search_cost(330.0, 100.0, exit_now_s=10.0, exit_after_s=45.0)
+    assert near == pytest.approx(100 / 30) and far == pytest.approx(135 / 30)
+    # ending closer to the exit never counts as a gain beyond the stretch itself
+    assert extra_search_cost(100.0, 50.0, exit_now_s=60.0, exit_after_s=0.0) == pytest.approx(0.0)
+
+
+def test_cost_uses_the_session_clock_after_a_restart():
+    """Restart with 400 s left (200 s already used): launch t=150 is session 350 s, past the 5-min mark."""
+    assert extra_search_cost(150.0, 100.0, 20.0, 20.0) == pytest.approx(0.0)              # wrongly 'free'
+    assert extra_search_cost(150.0, 100.0, 20.0, 20.0, time_shift=200.0) == pytest.approx(100 / 30)

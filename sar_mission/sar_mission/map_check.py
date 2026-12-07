@@ -13,6 +13,8 @@ from typing import Dict, List
 import numpy as np
 
 LOOP_TYPES = (1, 2, 3, 4)     # RTAB-Map Link.type: global, local space, local time, user loop closure
+MIN_LOOP_GAP = 30            # nodes apart. 7 Dec: 139 'loop closures' were all links to the node before, made while
+                             # the car stood still; real revisits (the ones that correct drift) join distant nodes
 
 
 def summarise(path: str) -> Dict:
@@ -22,7 +24,8 @@ def summarise(path: str) -> Dict:
     for _, _, pose in rows:
         m = np.frombuffer(pose, np.float32).reshape(3, 4)
         pts.append((float(m[0, 3]), float(m[1, 3])))
-    loops = c.execute(f'select count(*) from Link where type in {LOOP_TYPES}').fetchone()[0]
+    links = c.execute(f'select from_id, to_id from Link where type in {LOOP_TYPES}').fetchall()
+    loops = len({(min(a, b), max(a, b)) for a, b in links if abs(a - b) >= MIN_LOOP_GAP})   # once per pair
     c.close()
     steps = [math.dist(a, b) for a, b in zip(pts, pts[1:])]
     speeds = [d / max(t1 - t0, 0.05) for d, t0, t1 in zip(steps, stamps, stamps[1:])]
@@ -46,7 +49,8 @@ def verdict(s: Dict, max_speed: float = 1.0, court=(7.0, 10.0)) -> List[str]:
                         f'tracking was lost somewhere. Check the map in rtabmap-databaseViewer before using it')
     if s['loop_closures'] == 0:
         problems.append('no loop closures: nothing corrected the drift. Drive back past the start, facing the '
-                        'same way as at the start')
+                        'same way as at the start. If RTAB-Map logged "Loop closure ... rejected", check that it '
+                        'read /zed/odom_cov (odom_cov node), not the raw ZED odometry')
     big, small = max(s['size_m']), min(s['size_m'])
     if big > max(court) + 1.5 or small > min(court) + 1.5:
         problems.append(f'covers {s["size_m"][0]:.1f} x {s["size_m"][1]:.1f} m, bigger than the '
@@ -62,7 +66,7 @@ def main(argv=None):
     s = summarise(args[0])
     print(f'{args[0]}: {s["nodes"]} nodes over {s["seconds"]:.0f} s, {s["path_m"]:.1f} m driven, '
           f'area {s["size_m"][0]:.1f} x {s["size_m"][1]:.1f} m, fastest {s["max_speed"]:.2f} m/s, '
-          f'{s["loop_closures"]} loop closures')
+          f'{s["loop_closures"]} loop closures (revisits >= {MIN_LOOP_GAP} nodes apart)')
     problems = verdict(s)
     for p in problems:
         print('PROBLEM: ' + p)
