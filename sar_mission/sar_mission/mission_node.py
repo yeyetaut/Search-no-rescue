@@ -58,10 +58,10 @@ from sar_mission.depth_scan import (FloorCalibrator, FloorEndCheck, FloorPlane, 
                                     refine_floor_plane, save_floor,
                                     scan_columns)
 from sar_mission.floor_colour import colour_floor_ranges, floor_mask, nose_on_floor
-from sar_mission.exit_star import ExitLatch, detect_star_on_poster, detect_stars
+from sar_mission.exit_star import ExitLatch, detect_star_in_box, detect_star_on_poster, detect_stars
 from sar_mission.planner import GridPlanner, lookahead_point
 from sar_mission.semantic_map import save_semantic_map
-from sar_mission.detectors import make_detector
+from sar_mission.detectors import Detection, make_detector
 from sar_mission.target_matcher import depth_at, pixel_to_camera
 from sar_mission.targets import TargetRegistry
 
@@ -820,7 +820,11 @@ class MissionNode(Node):
         poster_stars = {}
         for m in matches:
             if m.label == 'SAFE':
-                ps = detect_star_on_poster(bgr, m.quad)
+                if isinstance(m, Detection):      # YOLO: upright box, star at its top-right
+                    q = m.quad
+                    ps = detect_star_in_box(bgr, (q[0][0], q[0][1], q[2][0], q[2][1]))
+                else:                             # matcher: exact poster outline
+                    ps = detect_star_on_poster(bgr, m.quad)
                 if ps is not None:
                     poster_stars[id(m)] = ps
         if self.exit_color is None:

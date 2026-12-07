@@ -178,6 +178,87 @@ def detect_star_on_poster(bgr: np.ndarray, quad: np.ndarray) -> Optional[StarDet
     )
 
 
+# Star read inside an upright YOLO box (detect_star_in_box). The star is printed at the TOP-RIGHT of the
+# portrait SAFE poster, next to the raised fist. Tuned on the 123 hand-checked SAFE boxes of the poster
+# dataset (sessions 1-4, sample, ZED): 106/120 right, 0 wrong colours, 4 stray stars on far/edge-on posters.
+# Bands: (hue ranges, minimum saturation, minimum value as a fraction of the poster paper's brightness).
+BOX_STAR_BANDS = {
+    'red':    (((0, 9), (168, 179)), 70, 0.50),   # dim red stars reach hue 168-179, same as the shirt
+    'yellow': (((21, 40),), 60, 0.50),
+    'green':  (((41, 92),), 40, 0.30),
+    'blue':   (((93, 135),), 45, 0.30),
+}
+BOX_ROI = (0.40, 0.0, 1.0, 0.50)   # x0, y0, x1, y1 as fractions of the box: right 60 %, top half
+BOX_ROI_WIDTH = 160                # ROI is rescaled to this width so the thresholds are size-independent
+
+
+def detect_star_in_box(bgr: np.ndarray, box) -> Optional[StarDetection]:
+    """Read the exit star inside an upright SAFE box (x1, y1, x2, y2), e.g. from YOLO.
+
+    detect_star_on_poster expects the matcher's exact poster outline and reads the bottom-right
+    corner of a landscape warp; on an upright YOLO box that lands on the floor or a cone. Here: the
+    largest compact blob of one star colour in the top-right of the box that does not touch the
+    ROI's top, right or bottom edge (cones, court lines, background) and sits on white paper.
+    Red blobs must also lie right of / above the survivor's maroon shirt and head.
+    """
+    x1, y1, x2, y2 = (float(v) for v in box)
+    w, h = x2 - x1, y2 - y1
+    fx0, fy0, fx1, fy1 = BOX_ROI
+    rx0, ry0 = max(int(x1 + fx0 * w), 0), max(int(y1 + fy0 * h), 0)
+    rx1, ry1 = min(int(x1 + fx1 * w), bgr.shape[1]), min(int(y1 + fy1 * h), bgr.shape[0])
+    if rx1 - rx0 < 8 or ry1 - ry0 < 8:
+        return None
+    scale = BOX_ROI_WIDTH / (rx1 - rx0)
+    roi = cv2.resize(bgr[ry0:ry1, rx0:rx1], None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+    hsv = cv2.cvtColor(cv2.GaussianBlur(roi, (3, 3), 0), cv2.COLOR_BGR2HSV)
+    hue, sat, val = hsv[..., 0], hsv[..., 1], hsv[..., 2]
+    rh, rw = hue.shape
+    area_roi = rh * rw
+    paper = sat < 50
+    if paper.sum() < 0.15 * area_roi:
+        return None                                   # no poster paper in view
+    paper_v = float(np.median(val[paper]))
+    white = (sat < 55) & (val >= 0.7 * paper_v)
+    kernel = np.ones((3, 3), np.uint8)
+
+    best = None
+    for colour, (bands, s_min, v_frac) in BOX_STAR_BANDS.items():
+        mask = np.zeros(hue.shape, bool)
+        for lo, hi in bands:
+            mask |= (hue >= lo) & (hue <= hi)
+        mask &= (sat >= s_min) & (val >= max(40, v_frac * paper_v))
+        mask = cv2.morphologyEx(mask.astype(np.uint8) * 255, cv2.MORPH_OPEN, kernel)
+        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+        for c in contours:
+            area = cv2.contourArea(c)
+            if area < max(120, 0.004 * area_roi) or area > 0.25 * area_roi:
+                continue
+            bx, by, bw, bh = cv2.boundingRect(c)
+            if by <= 1 or bx + bw >= rw - 1 or by + bh >= rh - 1:
+                continue                              # cut by the ROI edge: cone, line, background
+            solidity = area / max(cv2.contourArea(cv2.convexHull(c)), 1.0)
+            if not (0.5 <= bw / max(bh, 1) <= 1.8 and 0.5 <= solidity <= 0.97):
+                continue
+            cx, cy = (bx + bw / 2) / rw, (by + bh / 2) / rh
+            if colour == 'red' and (cx < 0.3 or cy > 0.55):
+                continue                              # the shirt / head, not a star
+            blob = np.zeros(hue.shape, np.uint8)
+            cv2.drawContours(blob, [c], -1, 255, -1)
+            r = max(3, int(0.25 * max(bw, bh)))
+            ring = (cv2.dilate(blob, np.ones((2 * r + 1, 2 * r + 1), np.uint8)) > 0) & (blob == 0)
+            if white[ring].mean() < 0.45:
+                continue                              # not printed on white paper
+            if best is None or area > best[1]:
+                best = (colour, area, solidity, (bx, by, bw, bh))
+    if best is None:
+        return None
+    colour, area, solidity, (bx, by, bw, bh) = best
+    ix, iy = int(rx0 + bx / scale), int(ry0 + by / scale)
+    iw, ih = max(1, int(bw / scale)), max(1, int(bh / scale))
+    return StarDetection(colour, (ix, iy, iw, ih), (ix + iw // 2, iy + ih // 2),
+                         round(area / scale ** 2, 1), round(solidity, 3), 5)
+
+
 @dataclass
 class ExitLatch:
     """Commit to an exit colour once `required` of the last `window` star sightings agree."""
