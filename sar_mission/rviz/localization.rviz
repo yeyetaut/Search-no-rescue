@@ -78,16 +78,6 @@ Visualization Manager:
       Radius: 0.02
       Reference Frame: odom
       Value: true
-    - Class: rviz_default_plugins/Image
-      Name: Camera
-      Enabled: true
-      Topic:
-        Value: /zed/zed_node/rgb/image_rect_color
-        Depth: 1
-        Durability Policy: Volatile
-        History Policy: Keep Last
-        Reliability Policy: Best Effort
-      Value: true
   Enabled: true
   Global Options:
     Background Color: 48; 48; 48
