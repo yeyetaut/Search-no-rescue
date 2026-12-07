@@ -1,0 +1,8 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Car map (live)</title>
+<style>body{margin:0;background:#222;color:#ddd;font:13px -apple-system,sans-serif;text-align:center}
+img{max-height:94vh;max-width:100vw;margin-top:4px}#k{padding:4px}</style></head>
+<body><div id="k">up = direction at start · green dot = start · blue = path · red arrow = car · black = obstacle · white = free · 1 m grid</div>
+<img id="m" src="live_map.png">
+<script>setInterval(()=>{document.getElementById('m').src='live_map.png?'+Date.now()},1500)</script>
+</body></html>
