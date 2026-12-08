@@ -243,6 +243,27 @@ def reset_decision(amcl_xy: Tuple[float, float], amcl_sd: float, fix_xy: Tuple[f
     return 'keep', f'AMCL agrees ({d:.2f} m)'
 
 
+def amcl_lifecycle_action(state: Optional[str], since: Optional[float], now: float, grace: float = 8.0,
+                          busy: bool = False) -> Optional[str]:
+    """What to do about AMCL's lifecycle state (from /amcl/get_state), so a respawned AMCL is switched back on.
+
+    Watching for the node to vanish missed the 8 Dec respawn test: AMCL was back 3.5 s after being killed, the
+    node list still showed it, and it then sat unconfigured (no pose at all) for 12 min. Asking the state works
+    however fast the respawn is.
+      state: 'active' | 'inactive' | 'unconfigured' | transitional label | None (no answer: dead or starting)
+      since: when AMCL was first seen in this non-active state (None while active)
+      grace: s to leave a non-active AMCL alone first, so the lifecycle manager's own start-up isn't fought
+    Returns 'revive' (configure + activate), 'activate', or None.
+    """
+    if busy or state in (None, 'active') or since is None or now - since < grace:
+        return None
+    if state == 'unconfigured':
+        return 'revive'
+    if state == 'inactive':
+        return 'activate'
+    return None                     # configuring / activating / finalized ...: nothing safe to do
+
+
 class FixAgreement:
     """Only act on a fix that repeats: the last `n` clean fixes from the same mat, within `window` s, all within
     max_spread m and max_yaw_spread rad of their mean. One odd frame (glare, a passing obstacle) can't reset AMCL."""

@@ -31,15 +31,16 @@ import rclpy
 from cv_bridge import CvBridge
 from geometry_msgs.msg import PoseWithCovarianceStamped
 from lifecycle_msgs.msg import Transition
-from lifecycle_msgs.srv import ChangeState
+from lifecycle_msgs.srv import ChangeState, GetState
 from nav_msgs.msg import Odometry
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from sensor_msgs.msg import CameraInfo, Image
 
 from sar_mission.depth_scan import FloorPlane, load_floor
-from sar_mission.zone_landmarks import (CentreEstimator, FixAgreement, car_pose_from_sighting, clean_sighting,
-                                        detect_zones, implied_zone_centre, load_zone_centres, reset_decision, wrap)
+from sar_mission.zone_landmarks import (CentreEstimator, FixAgreement, amcl_lifecycle_action, car_pose_from_sighting,
+                                        clean_sighting, detect_zones, implied_zone_centre, load_zone_centres,
+                                        reset_decision, wrap)
 
 
 def yaw_of(q) -> float:
@@ -76,11 +77,13 @@ class ZoneFix(Node):
         self.last_good = None                                 # (x, y, yaw, odom_yaw then) from a confident AMCL
         self.last_run, self.last_reset = 0.0, 0.0
         self.frames, self.seen = 0, {}
-        self.busy = False                                     # an AMCL restart is under way
+        self.busy, self.busy_t = False, 0.0                   # an AMCL restart is under way (since busy_t)
         self.pending = []                                     # /initialpose messages still to send
-        self.amcl_seen, self.amcl_down = False, False
+        self.revive_grace = P('revive_grace', 8.0)           # s AMCL may sit unconfigured/inactive before revive
+        self.amcl_lc_state, self.amcl_lc_since, self.state_call, self.state_call_t = None, None, None, 0.0
         self.pub = self.create_publisher(PoseWithCovarianceStamped, '/initialpose', 10)
         self.amcl_state = self.create_client(ChangeState, '/amcl/change_state')
+        self.amcl_get_state = self.create_client(GetState, '/amcl/get_state')
         self.create_subscription(CameraInfo, P('info_topic', '/zed/zed_node/rgb/camera_info'), self.on_info,
                                  qos_profile_sensor_data)
         self.create_subscription(Image, P('rgb_topic', '/zed/zed_node/rgb/image_rect_color'), self.on_rgb,
@@ -173,7 +176,7 @@ class ZoneFix(Node):
         if not self.amcl_state.service_is_ready():
             self.get_logger().error(f'AMCL {what}: /amcl/change_state not available')
             return
-        self.busy = True
+        self.busy, self.busy_t = True, time.monotonic()
         self.amcl = None
         self._next_transition(list(ids), pose, what)
 
@@ -199,23 +202,55 @@ class ZoneFix(Node):
         self._next_transition(ids[1:], pose, what)     # deactivate/cleanup may fail harmlessly (already there)
 
     def watch_amcl(self):
-        names = self.get_node_names()
-        if 'amcl' in names:
-            if self.amcl_down and self.revive and not self.busy:
-                self.amcl_down = False
-                pose = None
-                if self.last_good is not None:
-                    pose = (self.last_good[0], self.last_good[1], self.last_good[2], math.radians(15))
-                    if self.odom_yaw is not None:      # it may have turned since
-                        pose = (pose[0], pose[1], wrap(pose[2] + self.odom_yaw - self.last_good[3]), pose[3])
-                self.get_logger().warn('AMCL is back (respawned): configuring + activating it')
-                self.run_transitions(REVIVE, pose, 'revive')
-            self.amcl_seen = True
-        elif self.amcl_seen and not self.amcl_down:
-            self.amcl_down = True
-            self.amcl = None
-            self.get_logger().error('AMCL has died (no amcl node)' + ('; will bring it back if it respawns'
-                                                                      if self.revive else ''))
+        """Ask AMCL its lifecycle state; switch it back on when it sits unconfigured / inactive (respawned)."""
+        now = time.monotonic()
+        if self.busy and now - self.busy_t > 15.0:         # a transition's reply was lost: give up, re-check
+            self.busy = False
+            self.get_logger().warn('AMCL lifecycle transition got no reply in 15 s: checking its state again')
+        if self.state_call is not None:
+            if now - self.state_call_t < 3.0:
+                return                                     # previous query still out
+            self.state_call = None                         # reply lost (Foxy: a request sent while the service is
+            self._on_amcl_state(None)                      # still being discovered can lose its reply): ask again
+        if not self.amcl_get_state.service_is_ready():
+            self._on_amcl_state(None)
+            return
+        fut = self.amcl_get_state.call_async(GetState.Request())
+        self.state_call, self.state_call_t = fut, now
+        fut.add_done_callback(self._state_done)
+
+    def _state_done(self, fut):
+        if fut is not self.state_call:
+            return                                         # a late reply to a query already given up on
+        self.state_call = None
+        try:
+            res = fut.result()
+        except Exception:  # noqa: BLE001 - AMCL died mid-call: same as no answer
+            res = None
+        self._on_amcl_state(res.current_state.label if res is not None else None)
+
+    def _on_amcl_state(self, state):
+        now = time.monotonic()
+        if state != self.amcl_lc_state:
+            if state != 'active':
+                self.amcl = None                           # its last pose is stale
+            if self.amcl_lc_state is not None or state != 'active':
+                (self.get_logger().info if state == 'active' else self.get_logger().warn)(
+                    f'AMCL lifecycle state: {self.amcl_lc_state or "?"} -> {state or "no answer (dead?)"}')
+            self.amcl_lc_state, self.amcl_lc_since = state, (None if state == 'active' else now)
+        action = amcl_lifecycle_action(state, self.amcl_lc_since, now, self.revive_grace, self.busy)
+        if action is None or not self.revive:
+            return
+        pose = None
+        if self.last_good is not None:
+            pose = (self.last_good[0], self.last_good[1], self.last_good[2], math.radians(15))
+            if self.odom_yaw is not None:      # it may have turned since
+                pose = (pose[0], pose[1], wrap(pose[2] + self.odom_yaw - self.last_good[3]), pose[3])
+        self.get_logger().warn(f'AMCL {state} for {now - self.amcl_lc_since:.0f} s (respawned?): '
+                               + ('configuring + activating it' if action == 'revive' else 'activating it')
+                               + ('' if pose else '; no confident pose to give it (the mission node sends the start pose)'))
+        self.amcl_lc_since = now                           # don't fire again while this runs
+        self.run_transitions(REVIVE if action == 'revive' else REVIVE[1:], pose, 'revive')
 
     # ---- output
     def queue_pose(self, x, y, yaw, yaw_sd, times):

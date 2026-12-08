@@ -190,3 +190,16 @@ def test_real_green_frame_8_dec():
 
 def test_zone_hsv_has_all_four_colours():
     assert set(ZONE_HSV) == {'green', 'blue', 'red', 'yellow'}
+
+
+def test_amcl_lifecycle_action_revives_a_respawned_amcl():
+    """8 Dec respawn test: AMCL came back unconfigured within 3.5 s and stayed that way for 12 min."""
+    from sar_mission.zone_landmarks import amcl_lifecycle_action as act
+    assert act('active', None, 100.0) is None
+    assert act('unconfigured', 100.0, 104.0, grace=8.0) is None         # the lifecycle manager's own start-up
+    assert act('unconfigured', 100.0, 108.0, grace=8.0) == 'revive'
+    assert act('inactive', 100.0, 120.0, grace=8.0) == 'activate'
+    assert act('unconfigured', 100.0, 200.0, busy=True) is None         # our own restart is under way
+    assert act(None, 100.0, 200.0) is None                              # dead / not answering: wait for respawn
+    assert act('finalized', 100.0, 200.0) is None
+    assert act('configuring', 100.0, 200.0) is None
