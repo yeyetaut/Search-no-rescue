@@ -132,11 +132,19 @@ class LiveView(Node):
         self.loc_n += 1
         self.loc_t = time.monotonic()
         self.loc_xy = (m.pose.pose.position.x, m.pose.pose.position.y)
+        if ARENA:                     # AMCL: draw its own pose. (map -> odom sampled every 2 s x the jumpy ZED odom
+            p = self.loc_xy           # put the arrow metres off between samples, 8 Dec.)
+            self.last_tf = (p[0], p[1], yaw_of(m.pose.pose.orientation), self.loc_t)
+            if self.path:
+                self.dist += math.dist(p, self.path[-1])
+            self.path.append(p)
 
     def on_map(self, m):
         self.grid = m
 
     def on_pose(self):
+        if ARENA:                                       # the pose comes from /amcl_pose (on_loc)
+            return
         if self.odom is None or self.corr_t is None:   # no map -> odom yet: the pose would be in the wrong frame
             return
         ox_, oy_, oyaw, t = self.odom
