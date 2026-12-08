@@ -130,10 +130,17 @@ def parse_class_map(pairs: Sequence[str]) -> Dict[str, str]:
 
 def make_detector(kind: str, *, targets_dir: str = '', min_score: float = 0.45, yolo_model: str = '',
                   yolo_conf: float = 0.5, yolo_imgsz: int = 1280, yolo_class_map: Sequence[str] = (),
-                  yolo_device: str = ''):
+                  yolo_device: str = '', yolo_class_names: Sequence[str] = ()):
     kind = kind.lower()
     if kind == 'matcher':
         return MatcherDetector(targets_dir, min_score=min_score)
+    if kind == 'yolo' and yolo_model.endswith(('.engine', '.trt')):
+        # TensorRT engine: our own runner (yolo_trt.py), no torch / ultralytics needed. The engine has no class
+        # names, so they come from yolo_class_names (default: the training order SAFE, INJURED, HOSTAGE, THREAT).
+        from sar_mission.yolo_trt import CLASS_NAMES, YoloTrtDetector
+        names = [n for n in yolo_class_names if n] or list(CLASS_NAMES)
+        return YoloTrtDetector(yolo_model, conf=yolo_conf, class_names=names,
+                               class_map=parse_class_map(yolo_class_map))
     if kind == 'yolo':
         return YoloDetector(yolo_model, conf=yolo_conf, imgsz=yolo_imgsz,
                             class_map=parse_class_map(yolo_class_map), device=yolo_device or None)

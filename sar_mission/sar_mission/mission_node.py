@@ -311,7 +311,7 @@ class MissionNode(Node):
             P('detector', 'matcher'), targets_dir=targets_dir, min_score=P('min_match_score', 0.45),
             yolo_model=os.path.expanduser(P('yolo_model', '')), yolo_conf=P('yolo_conf', 0.5),
             yolo_imgsz=P('yolo_imgsz', 960), yolo_class_map=P('yolo_class_map', ['']),
-            yolo_device=P('yolo_device', ''))
+            yolo_device=P('yolo_device', ''), yolo_class_names=P('yolo_class_names', ['']))
         self.get_logger().info(f'Poster detector: {self.detector.describe()}')
         self.registry = TargetRegistry(P('target_merge_radius', 0.6), P('target_min_observations', 3),
                                        P('target_duplicate_radius', 0.4))
