@@ -26,6 +26,7 @@ setup(
     tests_require=['pytest'],
     entry_points={'console_scripts': [
         'mission = sar_mission.mission_node:main',
+        'zone_fix = sar_mission.zone_fix:main',
         'check_perception = sar_mission.check_perception:main',
         'drive_test = sar_mission.drive_test:main',
         'range_test = sar_mission.range_test:main',
