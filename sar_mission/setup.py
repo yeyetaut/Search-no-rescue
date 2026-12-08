@@ -33,6 +33,8 @@ setup(
         'map_check = sar_mission.map_check:main',
         'odom_cov = sar_mission.odom_cov:main',
         'tape_test = sar_mission.tape_test:main',
+        'ekf_odom = sar_mission.ekf_odom:main',
+        'ref_point = sar_mission.ref_point:main',
         'obstacle_test = sar_mission.obstacle_test:main',
         'jolt_watch = sar_mission.jolt_watch:main',
         'yolo_export = sar_mission.yolo_export:main',

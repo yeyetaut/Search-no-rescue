@@ -119,8 +119,13 @@ def main():
     now = lambda: node.get_clock().now().nanoseconds * 1e-9  # noqa: E731
 
     def say(lines, warn=True):
+        # two separate call sites: on Foxy one logging line can't switch severity ("Logger severity cannot be
+        # changed between calls"), which crashed map_watch at the first loop-closure message (8 Dec)
         for s in lines:
-            (log.warn if warn else log.info)(s)
+            if warn:
+                log.warn(s)
+            else:
+                log.info(s)
 
     def on_odom(m):
         p, q = m.pose.pose.position, m.pose.pose.orientation

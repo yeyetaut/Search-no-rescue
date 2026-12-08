@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 import yaml
 
-from sar_mission.tape_test import ROI_TOP, band_valid_fraction, path_stats, summarise
+from sar_mission.tape_test import ROI_TOP, along_start, band_valid_fraction, path_stats, summarise
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -43,3 +43,9 @@ def test_roi_config_masks_tracking_only_and_keeps_the_mapping_settings():
     assert r['apply_to_depth'] is False and r['apply_to_positional_tracking'] is True and r['automatic_roi'] is False
     poly = yaml.safe_load(r['manual_polygon'])
     assert max(y for _, y in poly) == pytest.approx(ROI_TOP)        # the band tape_test checks is the masked one
+
+
+def test_along_start_ignores_sideways_drift():
+    """Started facing +y (parallel to the wall), drove 1.6 m up the court but drifted 0.4 m sideways."""
+    along, side = along_start([(0.0, 0.0, math.pi / 2), (-0.4, 1.6, math.pi / 2 + 0.2)])
+    assert along == pytest.approx(1.6) and side == pytest.approx(0.4)

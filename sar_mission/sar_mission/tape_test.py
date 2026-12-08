@@ -27,7 +27,8 @@ from typing import Dict, List, Sequence, Tuple
 import numpy as np
 
 CSV = os.path.expanduser('~/sar_reports/tape_test.csv')
-FIELDS = ['time', 'label', 'tape_m', 'zed_path_m', 'zed_straight_m', 'ratio', 'heading_change_deg']
+FIELDS = ['time', 'label', 'tape_m', 'zed_path_m', 'zed_straight_m', 'zed_along_m', 'zed_side_m', 'ratio',
+          'heading_change_deg']
 ROI_TOP = 0.7                 # the band below this (fraction of the image height) is masked in zed_mapping_roi.yaml
 
 
@@ -39,6 +40,16 @@ def path_stats(poses: Sequence[Tuple[float, float, float]]) -> Tuple[float, floa
     straight = math.dist(poses[0][:2], poses[-1][:2])
     dyaw = math.degrees(math.atan2(math.sin(poses[-1][2] - poses[0][2]), math.cos(poses[-1][2] - poses[0][2])))
     return path, straight, dyaw
+
+
+def along_start(poses: Sequence[Tuple[float, float, float]]) -> Tuple[float, float]:
+    """Displacement split into along the starting heading and sideways (m). The car starts parallel to the court
+    lines, so 'along' is what the lines (or a tape) measure even if the car wanders or turns on the way."""
+    if len(poses) < 2:
+        return 0.0, 0.0
+    dx, dy = poses[-1][0] - poses[0][0], poses[-1][1] - poses[0][1]
+    c, s = math.cos(poses[0][2]), math.sin(poses[0][2])
+    return c * dx + s * dy, -s * dx + c * dy
 
 
 def band_valid_fraction(depth: np.ndarray, top: float = ROI_TOP) -> float:
@@ -61,8 +72,8 @@ def print_summary(path: str = CSV):
     with open(path) as f:
         rows = list(csv.DictReader(f))
     for label, (n, mean, spread) in sorted(summarise(rows).items()):
-        print(f'{label:10s} {n} runs: ZED / tape = {mean:.3f} (spread {spread:.3f}) -> '
-              f'{(1 - mean) * 100:+.1f} % {"short" if mean < 1 else "long"}')
+        print(f'{label:10s} {n} runs: ZED / tape = {mean:.3f} (spread {spread:.3f}) -> the ZED reads '
+              f'{abs(1 - mean) * 100:.1f} % {"short" if mean < 1 else "long"}')
     print('Same ratio every run = a scale error (the EKF can learn it). Spread > ~0.05 = it depends on where '
           'the car is (reflections): the map has to fix it.')
 
@@ -117,9 +128,11 @@ def tape_run(tape: float, label: str):
     if len(poses) < 10:
         sys.exit('hardly any odometry: is the ZED running?')
     path, straight, dyaw = path_stats(poses)
-    ratio = straight / tape
-    print(f'ZED: path {path:.3f} m, start to end {straight:.3f} m, heading change {dyaw:+.1f} deg. '
-          f'Tape {tape:.3f} m -> ZED / tape = {ratio:.3f} ({(1 - ratio) * 100:+.1f} % short)')
+    along, side = along_start(poses)
+    ratio = along / tape
+    print(f'ZED: {along:.3f} m along the start heading ({side:+.3f} m sideways, path {path:.3f} m, heading change '
+          f'{dyaw:+.1f} deg). Tape {tape:.3f} m -> ZED / tape = {ratio:.3f}: the ZED reads '
+          f'{abs(ratio - 1) * 100:.1f} % {"short" if ratio < 1 else "long"}')
     os.makedirs(os.path.dirname(CSV), exist_ok=True)
     new = not os.path.exists(CSV)
     with open(CSV, 'a', newline='') as f:
@@ -127,7 +140,8 @@ def tape_run(tape: float, label: str):
         if new:
             w.writeheader()
         w.writerow({'time': time.strftime('%H:%M:%S'), 'label': label, 'tape_m': f'{tape:.3f}',
-                    'zed_path_m': f'{path:.3f}', 'zed_straight_m': f'{straight:.3f}', 'ratio': f'{ratio:.4f}',
+                    'zed_path_m': f'{path:.3f}', 'zed_straight_m': f'{straight:.3f}', 'zed_along_m': f'{along:.3f}',
+                    'zed_side_m': f'{side:.3f}', 'ratio': f'{ratio:.4f}',
                     'heading_change_deg': f'{dyaw:.1f}'})
     n.destroy_node()
     rclpy.shutdown()

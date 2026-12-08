@@ -6,6 +6,8 @@ Up = the direction the car faced at the start (+x), left = +y. Grey = unknown, w
 Blue = path driven, red arrow = car now, green = start. Grid lines every 1 m. Never publishes anything.
 The latest map_watch status line and advice (STOP / TURN SLOWER / TRACKING JUMP) are read from the mapping launch's
 log file and drawn above the map.
+Localisation (8 Dec): the corner zones are drawn where the 8 Dec map recorded them (LIVE_ZONES=0 hides them), and the
+top bar counts RTAB-Map's fixes on /rtabmap/localization_pose.
 
 Run on the car, with the same environment as the rest of the stack:
   source /opt/ros/foxy/setup.bash; source ~/ros2_ws/install/setup.bash; source ~/tour/env.sh
@@ -24,12 +26,26 @@ import rclpy
 from nav_msgs.msg import OccupancyGrid
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy, qos_profile_sensor_data
+from geometry_msgs.msg import PoseWithCovarianceStamped
 from nav_msgs.msg import Odometry
 from tf2_msgs.msg import TFMessage
 
 OUT = os.path.expanduser('~/maps/live_map.png')
 PX = 800          # longest side of the picture
 PAD = 0.6         # m around the map / path
+# corner zones in the map frame of the 8 Dec map (origin = yellow centre facing up the right wall), as the map recorded
+# where the car stood in each; red was never visited, so it is the nominal spot. BGR colours.
+ZONES = {'yellow': ((0.0, 0.0), (0, 200, 230)), 'blue': ((8.39, 0.13), (220, 80, 0)),
+         'green': ((8.13, 6.55), (0, 160, 0)), 'red': ((0.0, 5.62), (0, 0, 220))}
+SHOW_ZONES = os.environ.get('LIVE_ZONES', '1') != '0'
+# LIVE_ARENA=1 (AMCL on the scan map, png_map.launch.py): /map from map_server, map frame = arena frame (court centre,
+# +y towards the front wall); the zones are where the car stands in each corner, and the picture is turned so the
+# front wall is at the top
+ARENA = os.environ.get('LIVE_ARENA', '0') == '1'
+MAP_TOPIC = os.environ.get('LIVE_MAP_TOPIC', '/map' if ARENA else '/rtabmap/map')
+if ARENA:
+    ZONES = {'yellow': ((2.81, -4.33), (0, 200, 230)), 'blue': ((2.81, 4.33), (220, 80, 0)),
+             'green': ((-2.81, 4.33), (0, 160, 0)), 'red': ((-2.81, -4.33), (0, 0, 220))}
 
 
 LOG = os.path.expanduser(sys.argv[1] if len(sys.argv) > 1 else '~/maps/logs/map.log')
@@ -81,8 +97,11 @@ class LiveView(Node):
         self.tf_open = 0.0
         self.tf_got = False              # map -> odom received in this window: close it at the next tick
         qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.VOLATILE)
-        self.create_subscription(OccupancyGrid, '/rtabmap/map', self.on_map, QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL))
-        self.create_subscription(Odometry, '/zed/zed_node/odom', self.on_odom, qos_profile_sensor_data)
+        self.create_subscription(OccupancyGrid, MAP_TOPIC, self.on_map, QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL))
+        self.create_subscription(Odometry, os.environ.get('LIVE_ODOM', '/zed/zed_node/odom'), self.on_odom, qos_profile_sensor_data)
+        self.loc_n, self.loc_t, self.loc_xy = 0, None, None
+        self.create_subscription(PoseWithCovarianceStamped, '/amcl_pose' if ARENA else '/rtabmap/localization_pose',
+                                 self.on_loc, 10)
         self.create_timer(0.2, self.on_pose)
         self.create_timer(0.1, self.tf_window)
         self.create_timer(2.0, self.render)
@@ -109,11 +128,16 @@ class LiveView(Node):
                 self.corr_t = time.monotonic()
                 self.tf_got = True        # got it: close the window at the next tick
 
+    def on_loc(self, m):
+        self.loc_n += 1
+        self.loc_t = time.monotonic()
+        self.loc_xy = (m.pose.pose.position.x, m.pose.pose.position.y)
+
     def on_map(self, m):
         self.grid = m
 
     def on_pose(self):
-        if self.odom is None:
+        if self.odom is None or self.corr_t is None:   # no map -> odom yet: the pose would be in the wrong frame
             return
         ox_, oy_, oyaw, t = self.odom
         cx, cy, cyaw = self.corr
@@ -128,8 +152,8 @@ class LiveView(Node):
 
     def render(self):
         g = self.grid
-        xs = [0.0] + [p[0] for p in self.path]
-        ys = [0.0] + [p[1] for p in self.path]
+        xs = [0.0] + [p[0] for p in self.path] + ([z[0][0] for z in ZONES.values()] if SHOW_ZONES else [])
+        ys = [0.0] + [p[1] for p in self.path] + ([z[0][1] for z in ZONES.values()] if SHOW_ZONES else [])
         if g is not None:
             res, ox, oy = g.info.resolution, g.info.origin.position.x, g.info.origin.position.y
             xs += [ox, ox + g.info.width * res]
@@ -166,6 +190,14 @@ class LiveView(Node):
         if len(self.path) > 1:
             cv2.polylines(img, [np.array([px(*p) for p in self.path], np.int32)], False, (220, 120, 0), 2)
         cv2.circle(img, px(0, 0), 7, (0, 170, 0), -1)
+        if SHOW_ZONES:
+            for name, ((zx, zy), col) in ZONES.items():
+                cv2.circle(img, px(zx, zy), int(0.4 * s), col, 2)
+                if not ARENA:                         # (text would come out sideways after the turn)
+                    cv2.putText(img, name, (px(zx, zy)[0] - 20, px(zx, zy)[1] - int(0.4 * s) - 4),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.5, col, 1, cv2.LINE_AA)
+        if self.loc_xy:
+            cv2.drawMarker(img, px(*self.loc_xy), (180, 0, 180), cv2.MARKER_CROSS, 18, 2)
         status = 'waiting for RTAB-Map map' if g is None else f'map {g.info.width * g.info.resolution:.1f} x {g.info.height * g.info.resolution:.1f} m'
         if self.last_tf:
             x, y, yaw, t = self.last_tf
@@ -179,7 +211,14 @@ class LiveView(Node):
                 status += ' | no map correction yet'
         else:
             status += ' | no pose yet'
+        if self.loc_n:
+            status += f' | LOCALISED {self.loc_n}x, last {time.monotonic() - self.loc_t:.0f}s ago'
+        else:
+            status += ' | NOT LOCALISED YET'
         status += time.strftime(' | %H:%M:%S')
+        if ARENA:
+            img = cv2.rotate(img, cv2.ROTATE_90_CLOCKWISE)     # up = +y (front wall), right = +x
+            W = img.shape[1]
         bar = np.full((28, W, 3), 255, np.uint8)
         cv2.putText(bar, status, (6, 19), cv2.FONT_HERSHEY_SIMPLEX, 0.45 if W > 600 else 0.35, (0, 0, 0), 1, cv2.LINE_AA)
         watch, advice = watch_lines()

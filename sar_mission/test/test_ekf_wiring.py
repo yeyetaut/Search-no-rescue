@@ -42,6 +42,8 @@ def _stub_ros():
         m._sar_stub = True
         for a in attrs:
             setattr(m, a, type(a, (Anything,), {}))
+        # any other name the node imports later (e.g. PoseWithCovarianceStamped) is a stand-in class too
+        m.__getattr__ = lambda name: type(name, (Anything,), {})
         sys.modules[mod] = m
 
 

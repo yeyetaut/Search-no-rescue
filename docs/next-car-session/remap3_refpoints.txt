@@ -1,0 +1,9 @@
+13:54:46
+656] [map_watch]: driven 10.3 m, 0.0 m since the last stop, map nodes 69, loop closures 0, tracking jumps 0, depth 10 Hz
+09] [ekf_odom]: EKF differs from the raw pose by 0.56 m, 8.1 deg; std 4.53 m, 31.7 deg; ZED steps ok 1430, rejected 12, resyncs 0; map fixes ok 0, rejected 0, forced 0; gyro bias +0.01 deg/s
+^ blue (camera ~1.0 m from front wall); yellow start 13:53:10 at map origin
+14:06:14
+op closure: node 338 matched node 20
+op closure: node 346 matched node 29
+op closure: node 397 matched node 61
+^ lap 2 blue

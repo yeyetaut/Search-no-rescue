@@ -49,7 +49,8 @@ def test_the_7_dec_rejection_would_pass_with_the_new_covariance():
 
 def test_live_slam_feeds_rtabmap_the_corrected_odometry():
     src = open(os.path.join(HERE, 'launch', 'live_slam.launch.py')).read()
-    assert "'odom_topic': '/zed/odom_cov'" in src
+    assert "'odom_topic': '/ekf/odom' if ekf else '/zed/odom_cov'" in src      # odom_source:=zed (default)
+    assert "DeclareLaunchArgument('odom_source', default_value='zed'" in src
     assert "executable='odom_cov'" in src
     assert "'odom_cov = sar_mission.odom_cov:main'" in open(os.path.join(HERE, 'setup.py')).read()
     readme = open(os.path.join(HERE, 'README.md')).read()
