@@ -7,8 +7,9 @@ import numpy as np
 import pytest
 
 from sar_mission.depth_scan import FloorPlane
-from sar_mission.zone_landmarks import (ZONE_HSV, car_pose_from_sighting, detect_zones, heading_from_edges,
-                                        horizon_row, implied_zone_centre, pixels_to_ground, should_reset,
+from sar_mission.zone_landmarks import (ZONE_HSV, CentreEstimator, FixAgreement, car_pose_from_sighting,
+                                        clean_sighting, detect_zones, heading_from_edges, horizon_row,
+                                        implied_zone_centre, load_zone_centres, pixels_to_ground, reset_decision,
                                         ZoneSighting)
 
 cv2 = pytest.importorskip('cv2')
@@ -117,15 +118,62 @@ def test_car_pose_from_sighting_inverts_implied_centre():
     assert not fe2 and abs(yaw2 - math.radians(10)) < 1e-9
 
 
-def test_should_reset_gate():
-    s = ZoneSighting('blue', 1.5, 0.2, 0.6, 900, True, None, 0.9)
-    assert should_reset((0, 0), 1.5, (0.1, 0), s)[0]                  # AMCL lost
-    assert should_reset((0, 0), 0.2, (0.8, 0), s)[0]                  # AMCL confident but wrong
-    assert not should_reset((0, 0), 0.2, (0.2, 0), s)[0]              # agree
-    cut = ZoneSighting('blue', 1.5, 0.2, 0.6, 900, False, None, 0.9)
-    assert not should_reset((0, 0), 1.5, (3, 0), cut)[0]              # never from a cut-off mat
-    far = ZoneSighting('blue', 3.5, 0.0, 0.6, 900, True, None, 0.9)
-    assert not should_reset((0, 0), 1.5, (3, 0), far)[0]              # nor from a far one
+def sighting(rng=1.5, complete=True, fill=0.9, area=0.6, colour='blue'):
+    return ZoneSighting(colour, rng, 0.0, area, 900, complete, None, fill)
+
+
+def test_clean_sighting_rejects_what_misled_amcl_on_8_dec():
+    assert clean_sighting(sighting())[0]
+    assert not clean_sighting(sighting(complete=False))[0]                  # cut off by the image edge
+    assert not clean_sighting(sighting(rng=2.7))[0]                         # far: heading error x range
+    assert not clean_sighting(sighting(fill=0.6))[0]                        # mat merged with red tape
+    assert not clean_sighting(sighting(area=1.78))[0]                       # ... too big for a mat
+    assert not clean_sighting(sighting(area=0.2))[0]                        # a scrap of colour
+
+
+def test_reset_decision():
+    assert reset_decision((0, 0), 0.2, (0.2, 0), sighting())[0] == 'keep'   # confident and agrees
+    assert reset_decision((0, 0), 0.2, (0.8, 0), sighting())[0] == 'reset'  # confident but wrong
+    assert reset_decision((0, 0), 0.9, (0.1, 0), sighting())[0] == 'reset'  # unsure
+    assert reset_decision((0, 0), 2.5, (0.1, 0), sighting())[0] == 'restart'  # lost: restart, don't reset in place
+    for bad in (sighting(complete=False), sighting(rng=2.7), sighting(fill=0.6), sighting(area=1.78)):
+        assert reset_decision((0, 0), 2.5, (3, 0), bad)[0] == 'keep'        # never from an unclean sighting
+
+
+def test_fix_agreement_needs_n_consistent_fixes():
+    a = FixAgreement(n=3, window=2.5, max_spread=0.2)
+    assert a.add(0.0, 'red', 1.0, 2.0, 0.0) is None
+    assert a.add(0.5, 'red', 1.05, 2.0, 0.02) is None
+    got = a.add(1.0, 'red', 1.0, 2.05, -0.02)
+    assert got is not None and abs(got[0] - 1.0167) < 1e-3 and abs(got[2]) < 0.01
+    a.clear()
+    a.add(0.0, 'red', 1.0, 2.0, 0.0); a.add(0.5, 'red', 1.8, 2.0, 0.0)     # one odd frame: no agreement
+    assert a.add(1.0, 'red', 1.0, 2.0, 0.0) is None
+    a.clear()
+    a.add(0.0, 'red', 1.0, 2.0, 0.0); a.add(0.5, 'red', 1.0, 2.0, 0.0)
+    assert a.add(4.0, 'red', 1.0, 2.0, 0.0) is None                         # too old: starts again
+    a.clear()
+    a.add(0.0, 'red', 1.0, 2.0, 0.0); a.add(0.5, 'blue', 1.0, 2.0, 0.0)     # other mat: starts again
+    assert a.add(1.0, 'blue', 1.0, 2.0, 0.0) is None
+    a.clear()
+    a.add(0.0, 'red', 1.0, 2.0, math.radians(178)); a.add(0.5, 'red', 1.0, 2.0, math.radians(-178))
+    got = a.add(1.0, 'red', 1.0, 2.0, math.pi)                              # headings across +-180 agree
+    assert got is not None and abs(abs(got[2]) - math.pi) < 0.05
+
+
+def test_centre_estimator_and_file(tmp_path):
+    e = CentreEstimator(max_sd=0.2, min_n=3)
+    assert not e.add('red', (-2.5, -4.6), 0.5)                              # AMCL unsure: not used
+    for p in ((-2.5, -4.6), (-2.52, -4.58), (-2.48, -4.62), (-9.0, 9.0)):   # one outlier: the median ignores it
+        assert e.add('red', p, 0.1)
+    est = e.estimates()['red']
+    assert est['ready'] and est['n'] == 4 and abs(est['x'] + 2.51) < 0.02 and abs(est['y'] + 4.59) < 0.02
+    path = tmp_path / 'centres.json'
+    path.write_text(json.dumps({'red': est, 'blue': [2.7, 4.2], 'junk': 'x'}))
+    z = load_zone_centres(str(path))
+    assert z['red'] == (est['x'], est['y']) and z['blue'] == (2.7, 4.2)
+    assert z['green'] == (-2.81, 4.33)                                      # not in the file: default
+    assert load_zone_centres(str(tmp_path / 'missing.json'))['red'] == (-2.81, -4.33)
 
 
 def test_real_green_frame_8_dec():

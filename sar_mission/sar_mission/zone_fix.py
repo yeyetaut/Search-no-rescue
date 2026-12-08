@@ -1,36 +1,54 @@
 """zone_fix: the coloured zone mats as landmarks for AMCL (8 Dec 2026). See zone_landmarks.py for the method.
 
-Every `period` s it looks for whole zone mats in the ZED colour image. For each one seen within `max_range` it
-works out where the car must be (mat centre - what the camera sees, heading from the mat edges near AMCL's
-heading) and compares that with /amcl_pose:
-  mode 'log'   (default): only logs. Use it to check detections and to measure the real mat positions: each line
-                gives the "implied zone centre" from AMCL's pose (good while AMCL is confident).
-  mode 'reset': also publishes /initialpose (AMCL's reset) when AMCL is unsure (sd > max_sd) or disagrees with
-                the fix by more than max_disagree, at most every reset_interval s.
+Every `period` s it looks for zone mats in the ZED colour image. From a clean sighting (whole mat, within
+`max_range`, rectangular, mat-sized) it works out where the car must be, and once `agree_n` fixes in a row agree
+it compares that with /amcl_pose (zone_landmarks.reset_decision):
+  mode 'log'   (default): only logs.
+  mode 'reset': AMCL unsure or > max_disagree off -> /initialpose with the fix.
+                AMCL lost (sd > max_lost_sd)     -> restart AMCL's filter (lifecycle deactivate, cleanup,
+                configure, activate), then /initialpose. (An in-place reset from a lost state was followed by AMCL
+                crashing on 8 Dec.)
+Heading prior for the fix: AMCL's heading while it is confident; otherwise the last confident AMCL heading plus
+how far the odometry has turned since (the mats only give heading modulo 90 deg).
+
+Also, in any mode:
+  - measures the real mat centres: while AMCL is confident, the median of where its pose puts each clean mat.
+    Logged every 10 s and written to `centres_out`. Copy that file to `zone_centres_file` to use the values.
+  - brings AMCL back if it dies and the launch respawns it (revive_amcl): configure + activate, then its last
+    confident pose. (png_map.launch.py starts AMCL with respawn.)
 Never publishes /cmd_vel.
 
-  ros2 run sar_mission zone_fix --ros-args -p mode:=log
-Parameters: zone_centres (flat [x, y] per colour in `colours` order, arena frame), floor_file, camera_height.
+  ros2 run sar_mission zone_fix --ros-args -p mode:=log      (or png_map.launch.py zone_fix:=log|reset)
 """
 
+import json
 import math
+import os
 import time
 
 import numpy as np
 import rclpy
 from cv_bridge import CvBridge
 from geometry_msgs.msg import PoseWithCovarianceStamped
+from lifecycle_msgs.msg import Transition
+from lifecycle_msgs.srv import ChangeState
+from nav_msgs.msg import Odometry
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from sensor_msgs.msg import CameraInfo, Image
 
 from sar_mission.depth_scan import FloorPlane, load_floor
-from sar_mission.zone_landmarks import (DEFAULT_ZONE_CENTRES, car_pose_from_sighting, detect_zones,
-                                        implied_zone_centre, should_reset)
+from sar_mission.zone_landmarks import (CentreEstimator, FixAgreement, car_pose_from_sighting, clean_sighting,
+                                        detect_zones, implied_zone_centre, load_zone_centres, reset_decision, wrap)
 
 
 def yaw_of(q) -> float:
     return math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
+
+
+RESTART = [Transition.TRANSITION_DEACTIVATE, Transition.TRANSITION_CLEANUP, Transition.TRANSITION_CONFIGURE,
+           Transition.TRANSITION_ACTIVATE]
+REVIVE = [Transition.TRANSITION_CONFIGURE, Transition.TRANSITION_ACTIVATE]
 
 
 class ZoneFix(Node):
@@ -39,39 +57,68 @@ class ZoneFix(Node):
         P = lambda n, d: self.declare_parameter(n, d).value  # noqa: E731
         self.mode = P('mode', 'log')
         self.colours = list(P('colours', ['green', 'blue', 'red', 'yellow']))
-        flat = list(P('zone_centres', [c for col in self.colours for c in DEFAULT_ZONE_CENTRES[col]]))
-        self.zones = {col: (flat[2 * i], flat[2 * i + 1]) for i, col in enumerate(self.colours)}
+        self.zones = load_zone_centres(P('zone_centres_file', '~/sar_reports/zone_centres.json'))
+        self.centres_out = os.path.expanduser(P('centres_out', '~/sar_reports/zone_centres_measured.json'))
         self.period = P('period', 0.5)
-        self.max_range = P('max_range', 3.0)
-        self.max_sd = P('max_sd', 0.6)
-        self.max_disagree = P('max_disagree', 0.5)
-        self.reset_interval = P('reset_interval', 3.0)
+        self.gate = dict(max_sd=P('max_sd', 0.6), max_disagree=P('max_disagree', 0.5), max_range=P('max_range', 2.0),
+                         min_fill=P('min_fill', 0.75), area_range=(P('min_area', 0.3), P('max_area', 1.0)),
+                         max_lost_sd=P('max_lost_sd', 1.5))
+        self.agree = FixAgreement(n=P('agree_n', 3), window=P('agree_window', 2.5), max_spread=P('agree_spread', 0.2))
+        self.reset_interval = P('reset_interval', 5.0)
         self.fix_sd = P('fix_sd', 0.15)                       # m, the reset's position spread
+        self.good_sd = P('good_sd', 0.3)                      # AMCL this sure = a pose to fall back on
+        self.revive = P('revive_amcl', True)
         cam_h = P('camera_height', 0.15)
         self.floor = load_floor(P('floor_file', '~/sar_reports/floor_calib.json'), cam_h) or FloorPlane.level(cam_h)
+        self.centres = CentreEstimator()
         self.bridge = CvBridge()
-        self.K, self.amcl, self.last_run, self.last_reset = None, None, 0.0, 0.0
+        self.K, self.amcl, self.odom_yaw = None, None, None
+        self.last_good = None                                 # (x, y, yaw, odom_yaw then) from a confident AMCL
+        self.last_run, self.last_reset = 0.0, 0.0
         self.frames, self.seen = 0, {}
-        self.create_timer(10.0, self.status)
+        self.busy = False                                     # an AMCL restart is under way
+        self.pending = []                                     # /initialpose messages still to send
+        self.amcl_seen, self.amcl_down = False, False
         self.pub = self.create_publisher(PoseWithCovarianceStamped, '/initialpose', 10)
+        self.amcl_state = self.create_client(ChangeState, '/amcl/change_state')
         self.create_subscription(CameraInfo, P('info_topic', '/zed/zed_node/rgb/camera_info'), self.on_info,
                                  qos_profile_sensor_data)
         self.create_subscription(Image, P('rgb_topic', '/zed/zed_node/rgb/image_rect_color'), self.on_rgb,
                                  qos_profile_sensor_data)
+        self.create_subscription(Odometry, P('odom_topic', '/zed/zed_node/odom'), self.on_odom, qos_profile_sensor_data)
         self.create_subscription(PoseWithCovarianceStamped, '/amcl_pose', self.on_amcl,
                                  QoSProfile(depth=5, durability=DurabilityPolicy.TRANSIENT_LOCAL,
                                             reliability=ReliabilityPolicy.RELIABLE))
-        self.get_logger().info(f'zone_fix mode {self.mode}; zones {self.zones}; floor {self.floor.height:.3f} m up, '
-                               f'pitch {self.floor.pitch_down_deg:+.1f} deg')
+        self.create_timer(10.0, self.status)
+        self.create_timer(2.0, self.watch_amcl)
+        self.create_timer(0.4, self.send_pending)
+        self.get_logger().info(f'zone_fix mode {self.mode}; zones {self.zones}; gate {self.gate}; floor '
+                               f'{self.floor.height:.3f} m up, pitch {self.floor.pitch_down_deg:+.1f} deg')
 
+    # ---- inputs
     def on_info(self, m):
         self.K = list(m.k)
+
+    def on_odom(self, m):
+        self.odom_yaw = yaw_of(m.pose.pose.orientation)
 
     def on_amcl(self, m):
         p, c = m.pose.pose, m.pose.covariance
         self.amcl = (p.position.x, p.position.y, yaw_of(p.orientation), math.sqrt(max(c[0], c[7], 0.0)),
                      math.sqrt(max(c[35], 0.0)))
+        if self.amcl[3] <= self.good_sd and self.amcl[4] <= math.radians(15) and self.odom_yaw is not None:
+            self.last_good = (self.amcl[0], self.amcl[1], self.amcl[2], self.odom_yaw)
 
+    def prior_yaw(self):
+        """AMCL's heading if it is sure of it, else the last sure heading + the odometry's turn since."""
+        ax, ay, ayaw, asd, ayaw_sd = self.amcl
+        if asd <= self.gate['max_sd'] and ayaw_sd <= math.radians(20):
+            return ayaw, 'AMCL'
+        if self.last_good is not None and self.odom_yaw is not None:
+            return wrap(self.last_good[2] + self.odom_yaw - self.last_good[3]), 'last good AMCL + odom'
+        return ayaw, 'AMCL (unsure)'
+
+    # ---- per frame
     def on_rgb(self, m):
         now = time.monotonic()
         if self.K is None or now - self.last_run < self.period:
@@ -79,13 +126,8 @@ class ZoneFix(Node):
         self.last_run = now
         bgr = self.bridge.imgmsg_to_cv2(m, desired_encoding='bgr8')
         self.frames += 1
-        for s in detect_zones(bgr, self.K, self.floor, colours=self.colours, max_range=self.max_range + 0.5):
+        for s in detect_zones(bgr, self.K, self.floor, colours=self.colours, max_range=self.gate['max_range'] + 1.0):
             self.on_sighting(s, now)
-
-    def status(self):
-        self.get_logger().info(f'{self.frames} frames checked in 10 s (camera_info {"ok" if self.K else "MISSING"}, '
-                               f'AMCL {"ok" if self.amcl else "none"}); mats seen: {self.seen or "none"}')
-        self.frames, self.seen = 0, {}
 
     def on_sighting(self, s, now):   # (not "handle": that is rclpy Node's own attribute)
         self.seen[s.colour] = self.seen.get(s.colour, 0) + 1
@@ -95,19 +137,95 @@ class ZoneFix(Node):
         if self.amcl is None:
             log.info(seen + ' | no AMCL pose yet')
             return
-        ax, ay, ayaw, asd, ayaw_sd = self.amcl
-        x, y, yaw, from_edges = car_pose_from_sighting(s, self.zones[s.colour], ayaw)
+        ax, ay, ayaw, asd, _ = self.amcl
+        prior, prior_src = self.prior_yaw()
+        x, y, yaw, from_edges = car_pose_from_sighting(s, self.zones[s.colour], prior)
+        action, why = reset_decision((ax, ay), asd, (x, y), s, **self.gate)
+        clean, _ = clean_sighting(s, self.gate['max_range'], self.gate['min_fill'], self.gate['area_range'])
         zx, zy = implied_zone_centre(s, (ax, ay), ayaw)
-        go, why = should_reset((ax, ay), asd, (x, y), s, self.max_sd, self.max_disagree, self.max_range)
-        log.info(f'{seen} | fix ({x:+.2f}, {y:+.2f}) yaw {math.degrees(yaw):+.0f}{" (edges)" if from_edges else ""} | '
-                 f'AMCL ({ax:+.2f}, {ay:+.2f}) yaw {math.degrees(ayaw):+.0f} sd {asd:.2f} | implied {s.colour} centre '
-                 f'({zx:+.2f}, {zy:+.2f}) | {"RESET: " if go else ""}{why}')
-        if go and self.mode == 'reset' and now - self.last_reset >= self.reset_interval:
-            self.last_reset = now
-            self.publish_reset(x, y, yaw, math.radians(8) if from_edges else max(ayaw_sd, math.radians(10)))
-            log.warn(f'AMCL reset from the {s.colour} mat: ({x:+.2f}, {y:+.2f}) yaw {math.degrees(yaw):+.0f}')
+        if clean and self.centres.add(s.colour, (zx, zy), asd):
+            seen += f' | {s.colour} centre by AMCL ({zx:+.2f}, {zy:+.2f})'
+        agreed = self.agree.add(now, s.colour, x, y, yaw) if clean else None
+        if not clean:
+            self.agree.clear()
+        log.info(f'{seen} | fix ({x:+.2f}, {y:+.2f}) yaw {math.degrees(yaw):+.0f}{" (edges)" if from_edges else ""}'
+                 f' [prior: {prior_src}] | AMCL ({ax:+.2f}, {ay:+.2f}) yaw {math.degrees(ayaw):+.0f} sd {asd:.2f} | '
+                 f'{action.upper() if action != "keep" else "keep"}: {why}'
+                 f'{"" if action == "keep" or agreed else " (waiting for agreeing frames)"}')
+        if action == 'keep' or agreed is None or self.mode != 'reset' or self.busy:
+            return
+        if now - self.last_reset < self.reset_interval:
+            return
+        self.last_reset = now
+        self.agree.clear()
+        fx, fy, fyaw = agreed
+        yaw_sd = math.radians(8) if from_edges else math.radians(15)
+        if action == 'restart':
+            log.warn(f'AMCL lost: restarting it, then setting it to the {s.colour} mat fix '
+                     f'({fx:+.2f}, {fy:+.2f}) yaw {math.degrees(fyaw):+.0f}')
+            self.run_transitions(RESTART, (fx, fy, fyaw, yaw_sd), 'restart')
+        else:
+            log.warn(f'AMCL reset from the {s.colour} mat: ({fx:+.2f}, {fy:+.2f}) yaw {math.degrees(fyaw):+.0f}')
+            self.queue_pose(fx, fy, fyaw, yaw_sd, 1)
 
-    def publish_reset(self, x, y, yaw, yaw_sd):
+    # ---- AMCL lifecycle: restart its filter, or bring a respawned AMCL back
+    def run_transitions(self, ids, pose, what):
+        if not self.amcl_state.service_is_ready():
+            self.get_logger().error(f'AMCL {what}: /amcl/change_state not available')
+            return
+        self.busy = True
+        self.amcl = None
+        self._next_transition(list(ids), pose, what)
+
+    def _next_transition(self, ids, pose, what):
+        if not ids:
+            self.busy = False
+            self.get_logger().warn(f'AMCL {what} done' + (f'; pose ({pose[0]:+.2f}, {pose[1]:+.2f}) '
+                                                          f'yaw {math.degrees(pose[2]):+.0f}' if pose else ''))
+            if pose:
+                self.queue_pose(*pose, 3)
+            return
+        req = ChangeState.Request()
+        req.transition.id = ids[0]
+        fut = self.amcl_state.call_async(req)
+        fut.add_done_callback(lambda f: self._transition_done(f, ids, pose, what))
+
+    def _transition_done(self, fut, ids, pose, what):
+        ok = fut.result() is not None and fut.result().success
+        if not ok and ids[0] in (Transition.TRANSITION_CONFIGURE, Transition.TRANSITION_ACTIVATE):
+            self.busy = False
+            self.get_logger().error(f'AMCL {what}: transition {ids[0]} failed; AMCL may be inactive')
+            return
+        self._next_transition(ids[1:], pose, what)     # deactivate/cleanup may fail harmlessly (already there)
+
+    def watch_amcl(self):
+        names = self.get_node_names()
+        if 'amcl' in names:
+            if self.amcl_down and self.revive and not self.busy:
+                self.amcl_down = False
+                pose = None
+                if self.last_good is not None:
+                    pose = (self.last_good[0], self.last_good[1], self.last_good[2], math.radians(15))
+                    if self.odom_yaw is not None:      # it may have turned since
+                        pose = (pose[0], pose[1], wrap(pose[2] + self.odom_yaw - self.last_good[3]), pose[3])
+                self.get_logger().warn('AMCL is back (respawned): configuring + activating it')
+                self.run_transitions(REVIVE, pose, 'revive')
+            self.amcl_seen = True
+        elif self.amcl_seen and not self.amcl_down:
+            self.amcl_down = True
+            self.amcl = None
+            self.get_logger().error('AMCL has died (no amcl node)' + ('; will bring it back if it respawns'
+                                                                      if self.revive else ''))
+
+    # ---- output
+    def queue_pose(self, x, y, yaw, yaw_sd, times):
+        self.pending = [(x, y, yaw, yaw_sd)] * times
+        self.send_pending()
+
+    def send_pending(self):
+        if not self.pending:
+            return
+        x, y, yaw, yaw_sd = self.pending.pop(0)
         m = PoseWithCovarianceStamped()
         m.header.frame_id = 'map'
         m.header.stamp = self.get_clock().now().to_msg()
@@ -118,6 +236,20 @@ class ZoneFix(Node):
         cov[35] = yaw_sd ** 2
         m.pose.covariance = cov.tolist()
         self.pub.publish(m)
+
+    def status(self):
+        est = self.centres.estimates()
+        self.get_logger().info(f'{self.frames} frames checked in 10 s (camera_info {"ok" if self.K else "MISSING"}, '
+                               f'AMCL {"ok" if self.amcl else "none"}); mats seen: {self.seen or "none"}'
+                               + (f'; mat centres measured: {est}' if est else ''))
+        self.frames, self.seen = 0, {}
+        if est:
+            try:
+                os.makedirs(os.path.dirname(self.centres_out), exist_ok=True)
+                with open(self.centres_out, 'w') as f:
+                    json.dump(est, f, indent=1)
+            except OSError as e:
+                self.get_logger().warn(f'could not write {self.centres_out}: {e}')
 
 
 def main():

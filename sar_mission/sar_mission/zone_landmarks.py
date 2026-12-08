@@ -201,20 +201,115 @@ def implied_zone_centre(s: ZoneSighting, car_xy: Tuple[float, float], car_yaw: f
     return car_xy[0] + c * s.fwd - sn * s.left, car_xy[1] + sn * s.fwd + c * s.left
 
 
-def should_reset(amcl_xy: Tuple[float, float], amcl_sd: float, fix_xy: Tuple[float, float], sighting: ZoneSighting,
-                 max_sd: float = 0.6, max_disagree: float = 0.5, max_range: float = 3.0) -> Tuple[bool, str]:
-    """Reset AMCL to the zone fix? Only from a whole mat within max_range, and only when AMCL is unsure (sd over
-    max_sd) or the two disagree by more than max_disagree. Otherwise AMCL is fine and is left alone."""
-    if not sighting.complete:
+def clean_sighting(s: ZoneSighting, max_range: float = 2.0, min_fill: float = 0.75,
+                   area_range: Tuple[float, float] = (0.3, 1.0)) -> Tuple[bool, str]:
+    """Is this sighting good enough to locate the car from? A whole mat (not cut by the image edge) within
+    max_range, close to a rectangle (fill >= min_fill) and of about a mat's size on the floor (area_range m^2)."""
+    if not s.complete:
         return False, 'mat cut off by the image edge'
-    if sighting.range > max_range:
-        return False, f'mat {sighting.range:.1f} m away (> {max_range:.1f})'
+    if s.range > max_range:
+        return False, f'mat {s.range:.1f} m away (> {max_range:.1f})'
+    if s.fill < min_fill:
+        return False, f'not a clean rectangle (fill {s.fill:.2f} < {min_fill:.2f})'
+    if not (area_range[0] <= s.area_m2 <= area_range[1]):
+        return False, f"{s.area_m2:.2f} m2 is not a mat's size ({area_range[0]:.1f}-{area_range[1]:.1f})"
+    return True, 'clean'
+
+
+def reset_decision(amcl_xy: Tuple[float, float], amcl_sd: float, fix_xy: Tuple[float, float], sighting: ZoneSighting,
+                   max_sd: float = 0.6, max_disagree: float = 0.5, max_range: float = 2.0, min_fill: float = 0.75,
+                   area_range: Tuple[float, float] = (0.3, 1.0), max_lost_sd: float = 1.5) -> Tuple[str, str]:
+    """What to do with AMCL given one mat sighting -> ('keep' | 'reset' | 'restart', why).
+
+    The fix is only used from a clean sighting: a whole mat (not cut by the image edge) within max_range, close
+    to a rectangle (fill >= min_fill) and of about a mat's size on the floor (area_range m^2). On 8 Dec three resets
+    from red "mats" 1.6-2.7 m away with fill 0.57-0.65 and areas 0.29-1.78 m^2 (the mat merged with the red tape)
+    pulled AMCL ~0.8 m off the wall it was correctly following.
+      - keep:    the sighting is not clean, or AMCL agrees (within max_disagree) and is confident (sd <= max_sd)
+      - reset:   AMCL is unsure or disagrees: set its pose to the fix (/initialpose)
+      - restart: AMCL is lost (sd > max_lost_sd): restart its filter first. An in-place /initialpose from a lost
+                 state was followed by AMCL crashing (pf_update_resample assertion, nav2 Foxy) on 8 Dec.
+    """
+    ok, why = clean_sighting(sighting, max_range, min_fill, area_range)
+    if not ok:
+        return 'keep', why
     d = math.hypot(fix_xy[0] - amcl_xy[0], fix_xy[1] - amcl_xy[1])
+    if amcl_sd > max_lost_sd:
+        return 'restart', f'AMCL lost (sd {amcl_sd:.2f} m)'
     if amcl_sd > max_sd:
-        return True, f'AMCL unsure (sd {amcl_sd:.2f} m)'
+        return 'reset', f'AMCL unsure (sd {amcl_sd:.2f} m)'
     if d > max_disagree:
-        return True, f'AMCL {d:.2f} m from the zone fix'
-    return False, f'AMCL agrees ({d:.2f} m)'
+        return 'reset', f'AMCL {d:.2f} m from the zone fix'
+    return 'keep', f'AMCL agrees ({d:.2f} m)'
+
+
+class FixAgreement:
+    """Only act on a fix that repeats: the last `n` clean fixes from the same mat, within `window` s, all within
+    max_spread m and max_yaw_spread rad of their mean. One odd frame (glare, a passing obstacle) can't reset AMCL."""
+
+    def __init__(self, n: int = 3, window: float = 2.5, max_spread: float = 0.2,
+                 max_yaw_spread: float = math.radians(10)):
+        self.n, self.window, self.max_spread, self.max_yaw_spread = n, window, max_spread, max_yaw_spread
+        self.fixes: List[Tuple[float, str, float, float, float]] = []
+
+    def clear(self):
+        self.fixes = []
+
+    def add(self, t: float, colour: str, x: float, y: float, yaw: float) -> Optional[Tuple[float, float, float]]:
+        """Add a clean fix; returns the averaged (x, y, yaw) once n agree, else None."""
+        self.fixes = [f for f in self.fixes if t - f[0] <= self.window and f[1] == colour] + [(t, colour, x, y, yaw)]
+        if len(self.fixes) < self.n:
+            return None
+        last = self.fixes[-self.n:]
+        mx, my = float(np.mean([f[2] for f in last])), float(np.mean([f[3] for f in last]))
+        myaw = math.atan2(sum(math.sin(f[4]) for f in last), sum(math.cos(f[4]) for f in last))
+        if any(math.hypot(f[2] - mx, f[3] - my) > self.max_spread or abs(wrap(f[4] - myaw)) > self.max_yaw_spread
+               for f in last):
+            return None
+        return mx, my, myaw
+
+
+class CentreEstimator:
+    """Measures the real mat centres from the run: while AMCL is confident (sd <= max_sd) and a clean whole mat is
+    in view, where AMCL's pose puts the mat centre. Median per colour; `ready` once min_n samples."""
+
+    def __init__(self, max_sd: float = 0.2, min_n: int = 20):
+        self.max_sd, self.min_n = max_sd, min_n
+        self.samples: Dict[str, List[Tuple[float, float]]] = {}
+
+    def add(self, colour: str, centre_xy: Tuple[float, float], amcl_sd: float) -> bool:
+        if amcl_sd > self.max_sd:
+            return False
+        self.samples.setdefault(colour, []).append((float(centre_xy[0]), float(centre_xy[1])))
+        return True
+
+    def estimates(self) -> Dict[str, dict]:
+        out = {}
+        for colour, pts in self.samples.items():
+            a = np.array(pts)
+            med = np.median(a, axis=0)
+            spread = float(np.median(np.hypot(a[:, 0] - med[0], a[:, 1] - med[1])))
+            out[colour] = {'x': round(float(med[0]), 3), 'y': round(float(med[1]), 3), 'n': len(pts),
+                           'spread_m': round(spread, 3), 'ready': len(pts) >= self.min_n}
+        return out
+
+
+def load_zone_centres(path: str, defaults: Dict[str, Tuple[float, float]] = None) -> Dict[str, Tuple[float, float]]:
+    """Zone centres from a json file ({colour: {x, y, ...}} as CentreEstimator.estimates writes, or {colour: [x, y]}),
+    over the defaults. A missing or unreadable file gives the defaults."""
+    import os
+    out = dict(DEFAULT_ZONE_CENTRES if defaults is None else defaults)
+    try:
+        with open(os.path.expanduser(path)) as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return out
+    for colour, v in data.items():
+        try:
+            out[colour] = (float(v['x']), float(v['y'])) if isinstance(v, dict) else (float(v[0]), float(v[1]))
+        except (KeyError, TypeError, ValueError, IndexError):
+            continue
+    return out
 
 
 def main():

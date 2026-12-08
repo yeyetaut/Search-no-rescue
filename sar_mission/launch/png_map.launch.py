@@ -13,6 +13,7 @@ Start the camera and the car first. The ZED must not publish map -> odom itself 
 
 Localisation test, driving by hand with the controller (the mission node never leaves WAIT):
   ros2 launch sar_mission png_map.launch.py drive:=false rviz:=true start_zone:=green start_yaw_deg:=-90.0
+zone_fix:=log|reset adds the zone-mat landmarks (zone_fix.py); map:=~/maps/court_ply.yaml is the arena scan map.
 """
 
 import os
@@ -61,7 +62,11 @@ def launch_setup(context):
         Node(package='nav2_map_server', executable='map_server', name='map_server', output='screen',
              parameters=[amcl_yaml, params_file('map_server', {'yaml_filename': os.path.expanduser(get('map'))},
                                                 'map')]),
-        Node(package='nav2_amcl', executable='amcl', name='amcl', output='screen', parameters=[amcl_yaml]),
+        # respawn: nav2 Foxy's AMCL can die on a pf_update_resample assertion (8 Dec, after a reset from a lost
+        # state). The new process comes up unconfigured: zone_fix (if running) configures + activates it and gives it
+        # its last confident pose.
+        Node(package='nav2_amcl', executable='amcl', name='amcl', output='screen', parameters=[amcl_yaml],
+             respawn=True, respawn_delay=2.0),
         Node(package='nav2_lifecycle_manager', executable='lifecycle_manager',
              name='lifecycle_manager_localization', output='screen', parameters=[amcl_yaml]),
         Node(package='sar_mission', executable='mission', name='sar_mission', output='screen',
@@ -69,6 +74,10 @@ def launch_setup(context):
                          os.path.join(share, 'config', 'png_map.yaml'),
                          *([os.path.expanduser(get('params_file'))] if get('params_file') else []),
                          params_file('sar_mission', run, 'run')]),
+        Node(package='sar_mission', executable='zone_fix', name='zone_fix', output='screen',
+             parameters=[{'mode': get('zone_fix'),
+                          **({'camera_height': float(get('camera_height'))} if get('camera_height') else {})}],
+             condition=IfCondition(str(get('zone_fix') in ('log', 'reset')))),
         Node(package='rviz2', executable='rviz2', name='rviz2',
              arguments=['-d', os.path.join(share, 'rviz', 'localization.rviz')],
              condition=IfCondition(get('rviz'))),
@@ -82,6 +91,8 @@ def generate_launch_description():
          DeclareLaunchArgument('drive', default_value='true',
                                description='false: localise only, the mission node never drives (hand driving)'),
          DeclareLaunchArgument('rviz', default_value='false'),
+         DeclareLaunchArgument('zone_fix', default_value='off',
+                               description='zone mats as landmarks: off | log | reset (zone_fix.py)'),
          DeclareLaunchArgument('camera_height', default_value='',
                                description="ZED lens height (m); '' = camera_height in mission.yaml"),
          DeclareLaunchArgument('params_file', default_value='',
