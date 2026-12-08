@@ -7,9 +7,10 @@ import numpy as np
 import pytest
 
 from sar_mission.depth_scan import FloorPlane
-from sar_mission.zone_landmarks import (ZONE_HSV, CentreEstimator, FixAgreement, car_pose_from_sighting,
-                                        clean_sighting, detect_zones, heading_from_edges, horizon_row,
-                                        implied_zone_centre, load_zone_centres, pixels_to_ground, reset_decision,
+from sar_mission.zone_landmarks import (ZONE_HSV, CentreEstimator, FixAgreement, OnMat, analyse_frame,
+                                        car_pose_from_sighting, car_pose_on_mat, clean_sighting, detect_zones,
+                                        ground_to_pixels, heading_from_edges, horizon_row, implied_zone_centre,
+                                        load_zone_centres, on_mat_decision, pixels_to_ground, reset_decision,
                                         ZoneSighting)
 
 cv2 = pytest.importorskip('cv2')
@@ -67,10 +68,73 @@ def test_detect_synthetic_mat_centre_and_edges(centre, yaw_deg):
     s = s[0]
     assert s.complete
     assert abs(s.fwd - centre[0]) < 0.08 and abs(s.left - centre[1]) < 0.05
-    assert 0.45 < s.area_m2 < 0.70        # reads low at range (outline half a pixel inside the mat): gate only
+    assert 0.55 < s.area_m2 < 0.85        # 0.64 m2; ~10 % high at 2 m (one image row is ~10 cm of floor there)
     assert s.edge_angle is not None
     d = (s.edge_angle - math.radians(yaw_deg)) % (math.pi / 2)
     assert min(d, math.pi / 2 - d) < math.radians(4)
+
+
+RED_BGR = (40, 40, 200)
+
+
+def paint_floor(img, floor, where, colour):
+    """Paint floor cells where(fwd, left) -> bool in a rendered frame."""
+    us, vs = np.meshgrid(np.arange(W) + 0.5, np.arange(H) + 0.5)
+    f, l = pixels_to_ground(us, vs, K, floor)
+    on = np.isfinite(f)
+    sel = np.zeros(on.shape, bool)
+    sel[on] = where(f[on], l[on])
+    img[sel] = colour
+    return img
+
+
+def test_ground_to_pixels_inverts_pixels_to_ground():
+    floor = tilted_floor()
+    u = np.array([100.0, 318.0, 600.0]); v = np.array([250.0, 300.0, 355.0])
+    f, l = pixels_to_ground(u, v, K, floor)
+    u2, v2, ok = ground_to_pixels(f, l, K, floor)
+    assert ok.all() and np.allclose(u2, u, atol=1e-6) and np.allclose(v2, v, atol=1e-6)
+
+
+def test_mat_with_tape_joined_on_is_still_a_clean_mat():
+    """8 Dec: the red mat's blob took in the red floor tape (fill 0.57-0.67, area up to 1.8 m^2). In the top-down
+    view the 5 cm tape is opened away and the mat comes out clean."""
+    floor = tilted_floor()
+    for centre in ((1.3, 0.2), (1.8, -0.4)):
+        img = render_mat(floor, centre, 0.8, 0.0, colour=RED_BGR)
+        cf, cl = centre
+        paint_floor(img, floor, lambda f, l: (np.abs(l - (cl + 0.4)) < 0.025) & (f > cf - 1.5) & (f < cf + 1.5), RED_BGR)
+        paint_floor(img, floor, lambda f, l: (np.abs(f - (cf - 0.4)) < 0.025) & (l > cl - 1.6) & (l < cl + 1.6), RED_BGR)
+        s = [z for z in detect_zones(img, K, floor) if z.colour == 'red']
+        assert len(s) == 1, centre
+        s = s[0]
+        assert s.complete and s.fill >= 0.8 and 0.5 < s.area_m2 < 0.85, (centre, s)
+        assert abs(s.fwd - cf) < 0.1 and abs(s.left - cl) < 0.06, (centre, s)
+        assert clean_sighting(s)[0]
+
+
+def test_standing_on_a_mat():
+    floor = tilted_floor()
+    img = render_mat(floor, (0.45, 0.05), 0.8)                  # the mat runs under the camera's near view
+    sightings, on = analyse_frame(img, K, floor)
+    assert on is not None and on.colour == 'green' and on.fraction > 0.9
+    assert 0.2 < on.strip_fwd < 0.6
+    assert all(not s.complete for s in sightings)                # its centre can't be seen: not a sighting fix
+    # just tape across the floor in front of the car: not a mat
+    img2 = render_mat(floor, (1.5, 0.0), 0.0)
+    paint_floor(img2, floor, lambda f, l: np.abs(f - 0.35) < 0.025, RED_BGR)
+    assert analyse_frame(img2, K, floor)[1] is None
+    # a mat further ahead: not standing on it
+    assert analyse_frame(render_mat(floor, (1.5, 0.0), 0.8), K, floor)[1] is None
+
+
+def test_on_mat_pose_and_decision():
+    on = OnMat('green', 0.95, 0.4)
+    x, y = car_pose_on_mat(on, (-2.81, 4.33), math.radians(90))     # facing +y: the camera is 0.4 m below the mat
+    assert abs(x + 2.81) < 1e-9 and abs(y - 3.93) < 1e-9
+    assert on_mat_decision((x, y), 0.3, (x + 0.5, y))[0] == 'keep'   # within half a mat or so: fine
+    assert on_mat_decision((x, y), 0.3, (x + 1.2, y))[0] == 'reset'
+    assert on_mat_decision((x, y), 2.0, (x, y))[0] == 'restart'
 
 
 def test_wood_floor_alone_is_not_a_zone():
@@ -184,7 +248,8 @@ def test_real_green_frame_8_dec():
     s = detect_zones(img, K8, floor)
     assert [z.colour for z in s] == ['green']                   # the red wall lines are not a red zone
     g = s[0]
-    assert g.complete and 1.5 < g.range < 2.3 and 0.3 < g.area_m2 < 1.0
+    assert g.complete and 1.5 < g.range < 2.3 and 0.4 < g.area_m2 < 0.9 and g.fill >= 0.75
+    assert clean_sighting(g)[0]                                 # usable for a fix now (it was 1.95 m away)
     assert g.fwd > 0 and g.left < 0                             # ahead, to the right
 
 
