@@ -1,0 +1,274 @@
+"""Skyline / wall-base fix: localise from what stands against the white walls (8 Dec 2026).
+
+The court's walls are plain white, so in the colour image anything that isn't wall stands out, whatever its colour.
+Per image column, one measurement:
+  - something stands up through the horizon (an obstacle taller than the camera: crate, barrier, cone, box): the
+    image row of its top edge. Uses each obstacle's real height, tilt, shape and how wide it looks from here.
+  - only wall at the horizon: the first non-wall row below it = where the wall meets the floor (or the top of a
+    low object in front of it). A distance to the wall without stereo depth, so it works on the blank walls where
+    the ZED's depth fails; the wall corners show up as kinks in it.
+The expected rows for any car pose come from the arena scan's height map (config/arena_heightmap.npz, built by
+tools/mapping/scan_heightmap.py): march along each column's ray to the wall, and project what is there. search()
+tries poses around a prior (coarse, then fine) and keeps the one whose expected rows best match the image.
+Nothing is identified ("which box"): the whole profile is matched at once.
+
+Pure numpy/OpenCV, no ROS. Frames as zone_landmarks: camera optical; car ground frame (x forward, y left);
+arena (origin court centre, +x right, +y towards the front wall).
+"""
+
+import math
+import os
+from dataclasses import dataclass
+from typing import Optional, Sequence, Tuple
+
+import numpy as np
+
+from sar_mission.depth_scan import FloorPlane
+from sar_mission.zone_landmarks import horizon_row, pixels_to_ground, wrap
+
+WALL_H = 5.0
+
+
+@dataclass
+class HeightMap:
+    H: np.ndarray               # (ny, nx) tallest scan point per cell (m); WALL_H = wall
+    res: float
+    x0: float                   # arena x of the grid's left edge
+    y0: float                   # arena y of the grid's bottom edge
+
+    def heights(self, x: np.ndarray, y: np.ndarray) -> np.ndarray:
+        ix = np.floor((x - self.x0) / self.res).astype(np.int64)
+        iy = np.floor((y - self.y0) / self.res).astype(np.int64)
+        ny, nx = self.H.shape
+        inside = (ix >= 0) & (ix < nx) & (iy >= 0) & (iy < ny)
+        out = np.full(np.shape(x), WALL_H, np.float32)
+        out[inside] = self.H[iy[inside], ix[inside]]
+        return out
+
+
+def load_heightmap(path: str = '') -> HeightMap:
+    if not path:
+        path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'config',
+                            'arena_heightmap.npz')
+        if not os.path.exists(path):                      # installed package: share/sar_mission/config
+            from ament_index_python.packages import get_package_share_directory
+            path = os.path.join(get_package_share_directory('sar_mission'), 'config', 'arena_heightmap.npz')
+    d = np.load(os.path.expanduser(path))
+    return HeightMap(d['H'].astype(np.float32), float(d['res']), float(d['x0']), float(d['y0']))
+
+
+@dataclass
+class SkylineObs:
+    u: np.ndarray               # image columns used
+    bearing: np.ndarray         # their direction in the car frame (rad, + = left)
+    up: np.ndarray              # bool: something stands through the horizon in this column
+    row: np.ndarray             # its top row (up) / the first non-wall row below the horizon (not up); nan = unknown
+
+    @property
+    def n_valid(self) -> int:
+        return int(np.isfinite(self.row).sum())
+
+
+def wall_mask(bgr: np.ndarray, horizon: float = None, grey_sat: int = 14, min_val: int = 130) -> np.ndarray:
+    """bool mask of wall pixels: near-grey and bright, or the wall's own tint, learnt from the band 15-90 rows above
+    the horizon (wall, in this court, except where obstacles stand; the scan's walls render bluish-white).
+    Wood floor, cardboard, cones and mats differ in saturation or hue."""
+    import cv2
+    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV).astype(np.int16)
+    h_img = bgr.shape[0]
+    hz = int(h_img * 0.55 if horizon is None else horizon)
+    top = hsv[max(0, hz - 90):max(1, hz - 15)].reshape(-1, 3)
+    top = top[top[:, 2] > min_val]
+    grey = (hsv[..., 1] < grey_sat) & (hsv[..., 2] > min_val)
+    m = grey
+    if len(top) > 100:
+        hm, sm, vm = np.median(top, axis=0)
+        if sm >= grey_sat:                                   # tinted walls: match the tint too
+            dh = np.abs(hsv[..., 0] - hm)
+            dh = np.minimum(dh, 180 - dh)
+            m = m | ((dh < 12) & (np.abs(hsv[..., 1] - sm) < 18) & (hsv[..., 2] > vm - 60))
+    m = m.astype(np.uint8)
+    m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+    return m.astype(bool)
+
+
+def _first_run(seq: np.ndarray, value: bool, run: int = 3) -> Optional[int]:
+    """Index of the first place where `run` consecutive entries equal `value`, or None."""
+    hit = seq == value
+    if len(hit) < run:
+        return None
+    c = np.convolve(hit.astype(np.int32), np.ones(run, np.int32), 'valid')
+    i = np.flatnonzero(c == run)
+    return int(i[0]) if len(i) else None
+
+
+def observe(bgr: np.ndarray, K: Sequence[float], floor: FloorPlane, n_cols: int = 48, edge: int = 6,
+            wall: np.ndarray = None) -> SkylineObs:
+    """Per column: does something stand through the horizon, and the row of its top / of the wall's base."""
+    h_img, w_img = bgr.shape[:2]
+    wall = wall_mask(bgr, horizon_row(K, floor)) if wall is None else wall
+    u = np.linspace(edge, w_img - 1 - edge, n_cols)
+    up = np.zeros(n_cols, bool)
+    row = np.full(n_cols, np.nan)
+    bearing = np.zeros(n_cols)
+    for j, uj in enumerate(u):
+        hz = horizon_row(K, floor, uj)
+        f, l = pixels_to_ground(np.array([uj]), np.array([min(h_img - 1.0, hz + 40)]), K, floor)
+        bearing[j] = math.atan2(float(l[0]), float(f[0]))
+        hzi = int(round(hz))
+        if not (3 <= hzi < h_img - 3):
+            continue
+        col = wall[:, int(round(uj))]
+        at_wall = col[hzi - 1:hzi + 2].sum() >= 2
+        if not at_wall:
+            up[j] = True
+            i = _first_run(col[hzi::-1], True)            # going up: where the wall starts again
+            if i is not None and hzi - i > 0:
+                row[j] = hzi - i + 0.5                   # the object's top edge (between the rows)
+        else:
+            i = _first_run(col[hzi:], False)             # going down: where the wall ends
+            if i is not None:
+                row[j] = hzi + i - 0.5
+    return SkylineObs(u, bearing, up, row)
+
+
+def ranges(r_min: float = 0.12, r_max: float = 11.5, step: float = 0.025, growth: float = 1.03) -> np.ndarray:
+    """Ray-march distances: `step` apart near the car, growing by `growth` per step (2.5 cm near, ~15 cm at 5 m):
+    an image row covers more ground the further it looks."""
+    out, r = [], r_min
+    while r < r_max:
+        out.append(r)
+        r = r + max(step, r * (growth - 1))
+    return np.array(out, np.float32)
+
+
+R_DEFAULT = ranges()
+
+
+def expected(hm: HeightMap, poses: np.ndarray, bearing: np.ndarray, K: Sequence[float], floor: FloorPlane,
+             R: np.ndarray = None) -> Tuple[np.ndarray, np.ndarray]:
+    """For poses (N, 3) and column bearings (n,): what observe() should see -> (up (N, n) bool, row (N, n))."""
+    poses = np.atleast_2d(np.asarray(poses, float))
+    R = R_DEFAULT if R is None else R                                 # (m,)
+    fx, cx, fy, cy = K[0], K[2], K[4], K[5]
+    f_ax, r_ax = floor.ground_axes()
+    n = floor.normal
+    bearing = np.asarray(bearing, np.float32)
+    fwd = np.cos(bearing)[:, None] * R[None, :]                       # (n, m) car frame
+    left = np.sin(bearing)[:, None] * R[None, :]
+    base = (fwd[..., None] * f_ax - left[..., None] * r_ax).astype(np.float32)   # (n, m, 3): floor pt, camera frame
+    n = n.astype(np.float32)
+
+    def rows(z):                                                      # image row of (fwd, left, z); z (N, n, m)
+        p1 = base[None, ..., 1] + (z - floor.height) * n[1]
+        p2 = base[None, ..., 2] + (z - floor.height) * n[2]
+        return fy * p1 / np.maximum(p2, 1e-6) + cy
+
+    poses = poses.astype(np.float32)
+    x, y, yaw = poses[:, 0, None, None], poses[:, 1, None, None], poses[:, 2, None, None]
+    ang = yaw + bearing[None, :, None]
+    Hc = hm.heights(x + np.cos(ang) * R, y + np.sin(ang) * R)         # (N, n, m)
+    is_wall = Hc >= WALL_H
+    first_wall = np.where(is_wall.any(-1), is_wall.argmax(-1), len(R) - 1)       # (N, n)
+    before = np.arange(len(R))[None, None, :] < first_wall[..., None]
+    obj = before & (Hc > 0)
+    v_top = rows(np.where(obj, Hc, 0.0))
+    tall = obj & (Hc > floor.height)
+    up = tall.any(-1)
+    row_up = np.where(tall, v_top, np.inf).min(-1)
+    low = obj & ~tall
+    v_wall_base = np.take_along_axis(rows(np.zeros_like(Hc)), first_wall[..., None], -1)[..., 0]
+    row_low = np.minimum(np.where(low, v_top, np.inf).min(-1), v_wall_base)
+    return up, np.where(up, row_up, row_low)
+
+
+def wall_sides(hm: HeightMap, pose: Tuple[float, float, float], bearing: np.ndarray, R: np.ndarray = None
+               ) -> np.ndarray:
+    """Which wall each column's ray ends on from `pose`: 0 right (+x), 1 front (+y), 2 left (-x), 3 back (-y)."""
+    R = R_DEFAULT if R is None else R
+    ang = pose[2] + bearing[:, None]
+    X, Y = pose[0] + np.cos(ang) * R, pose[1] + np.sin(ang) * R
+    is_wall = hm.heights(X, Y) >= WALL_H
+    k = np.where(is_wall.any(-1), is_wall.argmax(-1), len(R) - 1)
+    xe, ye = X[np.arange(len(k)), k], Y[np.arange(len(k)), k]
+    hx, hy = -hm.x0 - 0.3, -hm.y0 - 0.3                         # the court's half sizes (grid has 0.3 m margins)
+    d = np.stack([hx - xe, hy - ye, xe + hx, ye + hy], 1)      # distance to each wall line
+    return np.argmin(np.abs(d), 1)
+
+
+def score(obs: SkylineObs, up_exp: np.ndarray, row_exp: np.ndarray, cap: float = 10.0) -> np.ndarray:
+    """Mean per-column mismatch in pixels (each column capped at `cap`; a column where one side sees something
+    through the horizon and the other doesn't counts as `cap`) -> (N,). Lower is better."""
+    ok = np.isfinite(obs.row)
+    if not ok.any():
+        return np.full(len(row_exp), np.inf)
+    same = up_exp[:, ok] == obs.up[None, ok]
+    err = np.where(same, np.minimum(np.abs(row_exp[:, ok] - obs.row[None, ok]), cap), cap)
+    return err.mean(-1)
+
+
+def inlier_fraction(obs: SkylineObs, up_exp: np.ndarray, row_exp: np.ndarray, tol: float = 3.0) -> np.ndarray:
+    """Share of the usable columns whose observation matches the expected one within `tol` px (same type) -> (N,).
+    Higher is better. Separates right from wrong poses better than the mean (8 Dec drive renders: median 0.40 at
+    the true pose, 0.23 at 0.3 m / 5 deg off, 0.04-0.06 at 1 m off), so it is the 'am I lost' check."""
+    ok = np.isfinite(obs.row)
+    if not ok.any():
+        return np.zeros(len(row_exp))
+    same = up_exp[:, ok] == obs.up[None, ok]
+    return (same & (np.abs(row_exp[:, ok] - obs.row[None, ok]) < tol)).mean(-1)
+
+
+def _grid(c, span, step):
+    return np.arange(c - span, c + span + 1e-9, step)
+
+
+def search(hm: HeightMap, obs: SkylineObs, prior: Tuple[float, float, float], K: Sequence[float],
+           floor: FloorPlane, span: float = 0.5, yaw_span: float = math.radians(10),
+           coarse: Tuple[float, float] = (0.125, math.radians(10 / 3)),
+           fine: Tuple[float, float] = (0.03125, math.radians(0.8)), away: float = 0.3) -> Optional[dict]:
+    """Best pose within span m / yaw_span of the prior -> dict(x, y, yaw, score, runner_up, n_cols), or None.
+    runner_up: the best score of the coarse poses more than `away` m or 5 deg from the best (how distinct it is)."""
+    if obs.n_valid < 10:
+        return None
+    X, Y, A = np.meshgrid(_grid(prior[0], span, coarse[0]), _grid(prior[1], span, coarse[0]),
+                          _grid(prior[2], yaw_span, coarse[1]), indexing='ij')
+    P = np.stack([X.ravel(), Y.ravel(), A.ravel()], 1)
+    s = np.concatenate([score(obs, *expected(hm, P[i:i + 64], obs.bearing, K, floor)) for i in range(0, len(P), 64)])
+    b = P[int(np.argmin(s))]
+    far = (np.hypot(P[:, 0] - b[0], P[:, 1] - b[1]) > away) | (np.abs(wrap_arr(P[:, 2] - b[2])) > math.radians(5))
+    runner = float(s[far].min()) if far.any() else float('inf')
+    X, Y, A = np.meshgrid(_grid(b[0], coarse[0] / 2, fine[0]), _grid(b[1], coarse[0] / 2, fine[0]),
+                          _grid(b[2], coarse[1] / 2, fine[1]), indexing='ij')
+    P = np.stack([X.ravel(), Y.ravel(), A.ravel()], 1)
+    s = np.concatenate([score(obs, *expected(hm, P[i:i + 64], obs.bearing, K, floor)) for i in range(0, len(P), 64)])
+    k = int(np.argmin(s))
+    best = (float(P[k, 0]), float(P[k, 1]), float(P[k, 2]))
+    ok = np.isfinite(obs.row)
+    sides = wall_sides(hm, best, obs.bearing)[ok & ~obs.up]
+    return dict(x=best[0], y=best[1], yaw=wrap(best[2]), score=float(s[k]), runner_up=runner, n_cols=obs.n_valid,
+                n_up=int((ok & obs.up).sum()), n_walls=int(len(set(sides.tolist()))))
+
+
+def wrap_arr(a: np.ndarray) -> np.ndarray:
+    return np.arctan2(np.sin(a), np.cos(a))
+
+
+def skyline_ok(res: Optional[dict], max_score: float = 4.5, min_margin: float = 0.7, min_cols: int = 30,
+               min_up: int = 5) -> Tuple[bool, str]:
+    """Is a search result good enough to correct AMCL with: from enough columns, not just one blank wall, a close
+    match (mean <= max_score px), and clearly better than any pose 0.3 m / 5 deg away (by min_margin px).
+    Thresholds from the 8 Dec synthetic test (renders of the arena scan at 120 random poses, search from 0.35 m /
+    6 deg off): 36 of 120 views pass, error median 6 cm, p90 10 cm, none > 25 cm (with 5.0 / 0.5: 54 pass but 4
+    are 27-58 cm off). The margin is what separates right from wrong fixes; the match score alone does not."""
+    if res is None:
+        return False, 'too few usable columns'
+    if res['n_cols'] < min_cols:
+        return False, f"only {res['n_cols']} usable columns"
+    if res.get('n_up', min_up) < min_up and res.get('n_walls', 2) < 2:
+        return False, 'one blank wall only: the position along it is unknown'
+    if res['score'] > max_score:
+        return False, f"best match {res['score']:.1f} px off (> {max_score:.1f})"
+    if res['runner_up'] - res['score'] < min_margin:
+        return False, f"not distinct: {res['score']:.1f} px vs {res['runner_up']:.1f} px elsewhere"
+    return True, 'clean'
