@@ -537,6 +537,8 @@ class MissionNode(Node):
             self.create_subscription(String, '/sar/landmark_fix', self.on_landmark_fix, 20)
             self.create_subscription(String, '/sar/skyline_obs', self.on_skyline_obs, 5)
             self.fstate_pub = self.create_publisher(String, '/sar/fusion_state', 10)
+            # each fix's outcome + lost / recovered / AMCL reset events, for loc_viz's session record (loc_report.py)
+            self.lm_result_pub = self.create_publisher(String, '/sar/landmark_result', 50)
             self.fused_pose_pub = self.create_publisher(PoseWithCovarianceStamped, '/sar/fused_pose', 10)
         # control_thread: the 10 Hz control loop in its own thread instead of an executor timer, so it no longer
         # waits behind the depth callback (50-260 ms) and the rest; callbacks that touch what it uses are @locked
@@ -1398,6 +1400,8 @@ class MissionNode(Node):
             res = self.lm.fix(fix, self.fusion.ekf.t)
             after = self.lm.pose()
             sp, _ = self.lm.ekf.std()
+            self.lm_result(what='fix', t=self.fusion.ekf.t, t_img=fix.t, kind=fix.kind, note=note, poses=fix.poses,
+                           res=res, before=before, after=after, std=sp, state=self.lm.state())
             self.get_logger().info(
                 f'LANDMARK {fix.kind}{" " + note if note else ""} ({len(fix.poses)} candidate'
                 f'{"s" if len(fix.poses) > 1 else ""}, {self.fusion.ekf.t - fix.t:.1f} s old): {res}; EKF '
@@ -1420,15 +1424,27 @@ class MissionNode(Node):
             if scorer is None:
                 return
             res = self.lm.skyline_mismatch(scorer, self.fusion.ekf.t)
+            self.lm_result(what='skyline_check', t=self.fusion.ekf.t, t_img=t_img, res=res, cols=int(obs.n_valid),
+                           frac=self.lm.__dict__.pop('last_sky_frac', None),
+                           state=self.lm.state())
             if res != 'ok' or self.lm.lost:
                 self.get_logger().info(f'SKYLINE check: {res} [{self.lm.state()}, {len(self.lm.hyps)} hypotheses]')
             self.log_lm()
         except Exception as e:  # noqa: BLE001
             self.get_logger().error(f'skyline check failed: {e!r}', throttle_duration_sec=5.0)
 
+    def lm_result(self, **d):
+        pub = getattr(self, 'lm_result_pub', None)
+        if pub is not None:
+            def r(v):
+                return [r(x) for x in v] if isinstance(v, (list, tuple)) else (round(float(v), 4)
+                                                                           if isinstance(v, (float, np.floating)) else v)
+            pub.publish(String(data=json.dumps({k: r(v) for k, v in d.items()})))
+
     def log_lm(self):
         for line in self.lm.log[self.lm_logged:]:
             self.get_logger().warn(f'LOCALISATION {line}')
+            self.lm_result(what='event', t=self.fusion.ekf.t, text=line, state=self.lm.state())
         self.lm_logged = len(self.lm.log)
 
     def landmark_tick(self, corr, amcl_pose):
@@ -1441,6 +1457,8 @@ class MissionNode(Node):
                 before = lm.pose()
                 res = lm.fix(Fix(f.ekf.t, 'amcl', [tuple(amcl_pose)]), f.ekf.t)
                 p = lm.pose()
+                self.lm_result(what='fix', t=f.ekf.t, t_img=f.ekf.t, kind='amcl', note='', poses=[amcl_pose], res=res,
+                               before=before, after=p, std=lm.ekf.std()[0], state=lm.state())
                 self.get_logger().info(f'LANDMARK amcl ({amcl_pose[0]:+.2f}, {amcl_pose[1]:+.2f}) yaw '
                                        f'{math.degrees(amcl_pose[2]):+.0f}: {res}; EKF ({p[0]:+.2f}, {p[1]:+.2f}) yaw '
                                        f'{math.degrees(p[2]):+.0f}, moved {math.dist(before[:2], p[:2]):.2f} m, sd '
@@ -1456,6 +1474,7 @@ class MissionNode(Node):
                                        f'resetting AMCL to ({reset[0]:+.2f}, {reset[1]:+.2f}) yaw '
                                        f'{math.degrees(reset[2]):+.0f}')
                 self.publish_pose(self.initial_pose_pub, reset, 0.1, math.radians(5))
+                self.lm_result(what='amcl_reset', t=f.ekf.t, amcl=amcl_pose, to=reset)
         now = time.monotonic()
         if now - self.last_fstate >= 0.5:
             self.last_fstate = now

@@ -240,6 +240,7 @@ class LandmarkFusion:
         p = self.p
         if not self.lost:
             s = float(scorer(np.array([self.ekf.pose]))[0])
+            self.last_sky_frac = s                # for the session record (loc_report.py)
             if not np.isfinite(s):
                 return 'no verdict'               # the view is mostly hidden by things not in the map
             self.mismatch_run = self.mismatch_run + 1 if s < p.mismatch_frac else 0

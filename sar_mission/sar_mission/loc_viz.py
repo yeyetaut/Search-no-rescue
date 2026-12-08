@@ -264,6 +264,38 @@ def load_expected(path: str) -> List[dict]:
         return []
 
 
+class SessionRecorder:
+    """The localisation test on disk, for tools/mapping/loc_report.py (9 Dec): session.jsonl (one JSON object a line,
+    'type' + 'wall' time: fusion states, AMCL, fixes and their outcome, skyline observations and checks,
+    detections, the target list when it changes, saved frames) + frames/<stamp>.jpg every `every` s."""
+
+    def __init__(self, root: str, every: float = 3.0):
+        self.dir = os.path.join(os.path.expanduser(root), time.strftime('%Y%m%d_%H%M%S'))
+        os.makedirs(os.path.join(self.dir, 'frames'), exist_ok=True)
+        self.f = open(os.path.join(self.dir, 'session.jsonl'), 'a', buffering=1)
+        self.every, self.last_frame, self.last_targets = every, 0.0, None
+
+    def write(self, kind: str, d: dict):
+        self.f.write(json.dumps(dict(d, type=kind, wall=round(time.time(), 3))) + '\n')
+
+    def targets(self, targets: list):
+        if targets != self.last_targets:
+            self.last_targets = targets
+            self.write('targets', {'targets': targets})
+
+    def frame_due(self, now: float) -> bool:
+        return now - self.last_frame >= self.every
+
+    def save_frame(self, bgr, stamp: float, now: float, **info):
+        self.last_frame = now
+        name = f'{stamp:.3f}.jpg'
+        cv2.imwrite(os.path.join(self.dir, 'frames', name), bgr, [cv2.IMWRITE_JPEG_QUALITY, 95])
+        self.write('frame', dict(info, file=name, stamp=stamp))
+
+    def close(self):
+        self.f.close()
+
+
 def main():
     import rclpy
     from cv_bridge import CvBridge
@@ -306,7 +338,33 @@ def main():
                                      QoSProfile(depth=5, durability=DurabilityPolicy.TRANSIENT_LOCAL,
                                                 reliability=ReliabilityPolicy.RELIABLE))
             self.create_timer(P('period', 1.0), self.tick)
-            self.get_logger().info(f'loc_viz -> {self.out}; expected posters from {self.expected_file}')
+            # record: the session on disk (frames every record_every s) for tools/mapping/loc_report.py
+            self.rec = SessionRecorder(P('record_dir', '~/maps/loc_sessions'), P('record_every', 3.0)) \
+                if P('record', True) else None
+            if self.rec is not None:
+                self.create_subscription(String, '/sar/landmark_result', self.on_result, 50)
+                self.create_subscription(String, '/sar/skyline_obs', self.on_skyobs, 5)
+            self.get_logger().info(f'loc_viz -> {self.out}; expected posters from {self.expected_file}'
+                                   + (f'; recording to {self.rec.dir}' if self.rec else ''))
+
+        def record(self, kind, d):
+            if self.rec is not None:
+                try:
+                    self.rec.write(kind, d)
+                except (OSError, TypeError, ValueError) as e:
+                    self.get_logger().error(f'recording failed: {e!r}', throttle_duration_sec=10.0)
+
+        def on_result(self, m):
+            try:
+                self.record('result', json.loads(m.data))
+            except ValueError:
+                pass
+
+        def on_skyobs(self, m):
+            try:
+                self.record('skyobs', json.loads(m.data))
+            except ValueError:
+                pass
 
         @staticmethod
         def stamp(m) -> float:
@@ -328,6 +386,7 @@ def main():
                 return
             r, now = self.r, time.time()
             dets = d.get('dets', [])
+            self.record('det', d)
             r.counts['frames_with_posters'] += 1
             r.counts['detections'] += len(dets)
             img = self.frame_at(float(d['t']))
@@ -346,6 +405,7 @@ def main():
             except ValueError:
                 return
             self.r.ekf = d
+            self.record('state', dict(d, amcl=list(self.r.amcl) if self.r.amcl else None))
             x, y = d['pose'][:2]
             if self.last_trail is None or math.dist(self.last_trail, (x, y)) > 0.05:
                 self.r.trail.append((x, y))
@@ -356,6 +416,10 @@ def main():
                 f, _ = fix_from_json(m.data)
             except (ValueError, KeyError):
                 return
+            try:
+                self.record('fix', json.loads(m.data))
+            except ValueError:
+                pass
             for p in f.poses:
                 self.r.fixes.append((time.time(), f.kind, p[0], p[1], p[2], len(f.poses)))
 
@@ -363,7 +427,9 @@ def main():
             try:
                 self.r.targets = json.loads(m.data).get('targets', [])
             except ValueError:
-                pass
+                return
+            if self.rec is not None:
+                self.rec.targets(self.r.targets)
 
         def on_boards(self, m):
             try:
@@ -376,6 +442,8 @@ def main():
             yaw = math.atan2(2 * (p.orientation.w * p.orientation.z + p.orientation.x * p.orientation.y),
                              1 - 2 * (p.orientation.y ** 2 + p.orientation.z ** 2))
             self.r.amcl = (p.position.x, p.position.y, yaw, math.sqrt(max(c[0], c[7], 0.0)))
+            self.record('amcl', {'pose': [p.position.x, p.position.y, yaw], 'sd': self.r.amcl[3],
+                                 'yaw_sd': math.sqrt(max(c[35], 0.0)), 'stamp': self.stamp(m)})
 
         def tick(self):
             now = time.time()
@@ -386,6 +454,13 @@ def main():
                 self.r.frame = (self.bridge.imgmsg_to_cv2(self.frames[-1][1], desired_encoding='bgr8'), [], now)
             elif self.r.frame is not None and now - self.r.frame[2] > 3.0 and self.frames:
                 self.r.frame = (self.bridge.imgmsg_to_cv2(self.frames[-1][1], desired_encoding='bgr8'), [], now)
+            if self.rec is not None and self.rec.frame_due(now) and self.frames:
+                st, msg = self.frames[-1]
+                try:
+                    self.rec.save_frame(self.bridge.imgmsg_to_cv2(msg, desired_encoding='bgr8'), st, now,
+                                        ekf=self.r.ekf, amcl=list(self.r.amcl) if self.r.amcl else None)
+                except (OSError, ValueError) as e:
+                    self.get_logger().error(f'frame save failed: {e!r}', throttle_duration_sec=10.0)
             img = self.r.render(now)
             tmp = self.out + '.tmp.jpg'
             cv2.imwrite(tmp, img, [cv2.IMWRITE_JPEG_QUALITY, 70])
