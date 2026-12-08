@@ -7,6 +7,8 @@ sees one whole mat on the floor, that gives an absolute fix that doesn't depend 
   - heading, modulo 90 deg: the mat's edges run along the court walls. Combined with a prior heading (AMCL or
     odometry, good to well under 45 deg), that gives the absolute heading.
 The colours also tell the near-symmetric court's corners apart, which walls alone cannot.
+Detection works on a top-down view of the floor (BirdsEye), so floor tape can be removed by its real width.
+When the mat is right in front of the camera (the car is at the zone), analyse_frame reports OnMat instead.
 
 Why: on 8 Dec, AMCL on the scan map tracked green -> blue along the front wall within ~0.2 m, then lost itself at
 blue (the camera faced the plain white wall up close; the ZED's tracking slips there) and never recovered.
@@ -96,75 +98,131 @@ def horizon_row(K: Sequence[float], floor: FloorPlane, u: float = None) -> float
     return cy - fy * (n[0] * (u - cx) / fx + n[2]) / n[1]
 
 
-def _polygon_area(x: np.ndarray, y: np.ndarray) -> float:
-    return 0.5 * abs(float(np.dot(x, np.roll(y, 1)) - np.dot(y, np.roll(x, 1))))
+def ground_to_pixels(fwd: np.ndarray, left: np.ndarray, K: Sequence[float], floor: FloorPlane
+                     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Floor points (fwd, left) in the car ground frame -> image (u, v) and whether they are in front of the camera.
+    The inverse of pixels_to_ground."""
+    fx, cx, fy, cy = K[0], K[2], K[4], K[5]
+    f_ax, r_ax = floor.ground_axes()
+    p = (-floor.height * floor.normal) + np.asarray(fwd, float)[..., None] * f_ax \
+        - np.asarray(left, float)[..., None] * r_ax
+    z = p[..., 2]
+    ok = z > 1e-3
+    zs = np.where(ok, z, 1.0)
+    return fx * p[..., 0] / zs + cx, fy * p[..., 1] / zs + cy, ok
+
+
+class BirdsEye:
+    """A top-down grid of the floor in front of the car (fwd x left, `res` m cells) and the image pixel each cell
+    comes from. Mats and tape are their real size in it at any distance, so cleanup can work in metres.
+    Rows: fwd from f_min upwards; columns: left from +l_max (col 0) to -l_max."""
+
+    def __init__(self, K: Sequence[float], floor: FloorPlane, width: int, height: int, res: float = 0.02,
+                 f_min: float = 0.1, f_max: float = 3.6, l_max: float = 2.0):
+        import cv2
+        self.res = res
+        self.fwd = f_min + (np.arange(int(round((f_max - f_min) / res))) + 0.5) * res
+        self.left = l_max - (np.arange(int(round(2 * l_max / res))) + 0.5) * res
+        F, L = np.meshgrid(self.fwd, self.left, indexing='ij')
+        u, v, ok = ground_to_pixels(F, L, K, floor)
+        self.visible = ok & (u >= 0) & (u <= width - 1) & (v >= 0) & (v <= height - 1)
+        self.map_u = np.where(self.visible, u, -1).astype(np.float32)
+        self.map_v = np.where(self.visible, v, -1).astype(np.float32)
+        edge = ~self.visible
+        edge[0, :] = edge[-1, :] = edge[:, 0] = edge[:, -1] = True       # the grid's own border counts as unseen
+        self.unseen_near = cv2.dilate(edge.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+        self.F, self.L = F, L
+        # nearest floor the camera sees straight ahead (the image bottom)
+        ahead = self.visible & (np.abs(L) <= 0.1)
+        self.near_fwd = float(F[ahead].min()) if ahead.any() else float('nan')
+
+    def warp(self, img: np.ndarray) -> np.ndarray:
+        import cv2
+        return cv2.remap(img, self.map_u, self.map_v, cv2.INTER_NEAREST, borderMode=cv2.BORDER_CONSTANT,
+                         borderValue=0)
+
+
+_BEV_CACHE: Dict[tuple, BirdsEye] = {}
+
+
+def birds_eye(K: Sequence[float], floor: FloorPlane, width: int, height: int, **kw) -> BirdsEye:
+    key = (tuple(np.round(K, 3)), round(floor.height, 4), tuple(np.round(floor.normal, 4)), width, height,
+           tuple(sorted(kw.items())))
+    if key not in _BEV_CACHE:
+        if len(_BEV_CACHE) > 8:
+            _BEV_CACHE.clear()
+        _BEV_CACHE[key] = BirdsEye(K, floor, width, height, **kw)
+    return _BEV_CACHE[key]
+
+
+@dataclass
+class OnMat:
+    """The floor right in front of the camera (its nearest visible strip) is mat: the car is at or on that mat."""
+    colour: str
+    fraction: float             # of the near strip that is this colour
+    strip_fwd: float            # the near strip's middle, ahead of the camera (m)
+
+
+def analyse_frame(bgr: np.ndarray, K: Sequence[float], floor: FloorPlane, colours: Sequence[str] = None,
+                  ranges=None, max_range: float = 3.5, min_area: float = 0.15, max_area: float = 3.0,
+                  res: float = 0.02, line_m: float = 0.14, min_cells: int = 40, strip_len: float = 0.3,
+                  strip_half_width: float = 0.25, min_on_fraction: float = 0.7
+                  ) -> Tuple[List[ZoneSighting], Optional[OnMat]]:
+    """Zone mats in one frame -> (sightings, on_mat).
+
+    The colour mask is warped to a top-down floor grid (BirdsEye), where it is cleaned in metres: an opening of
+    `line_m` removes floor tape and lines up to ~line_m wide (8 Dec: the red mat's blob took in the red tape and
+    grew from 0.5 to 1.8 m^2 as the car came closer, fill 0.57-0.67) and leaves a mat. Walls and wall lines above
+    the camera height are above the horizon and never reach the grid.
+    sightings: one per colour (its largest blob), area min_area..max_area m^2 within max_range. `complete` = the
+      blob doesn't touch the edge of what the camera sees, so its centre is not cut off.
+    on_mat: the near strip straight ahead (strip_len m from the nearest visible floor, +-strip_half_width) is at
+      least min_on_fraction one zone colour (tape is too thin to fill it): the car is at that mat.
+    """
+    import cv2
+    H, W = bgr.shape[:2]
+    bev = birds_eye(K, floor, W, H, res=res, f_max=max_range + 0.1)
+    hsv = cv2.cvtColor(cv2.GaussianBlur(bgr, (5, 5), 0), cv2.COLOR_BGR2HSV)
+    k = max(3, int(round(line_m / res)) | 1)
+    open_k = cv2.getStructuringElement(cv2.MORPH_RECT, (k, k))
+    close_k = np.ones((3, 3), np.uint8)
+    strip = (bev.visible & (np.abs(bev.L) <= strip_half_width) & (bev.F >= bev.near_fwd)
+             & (bev.F <= bev.near_fwd + strip_len))
+    sightings, on_mat = [], None
+    for colour in (colours or list((ranges or ZONE_HSV))):
+        raw = bev.warp(zone_mask(hsv, colour, ranges))
+        raw = cv2.morphologyEx(raw, cv2.MORPH_CLOSE, close_k)              # specks of glare inside the mat
+        if strip.any():
+            frac = float((raw[strip] > 0).mean())
+            if frac >= min_on_fraction and (on_mat is None or frac > on_mat.fraction):
+                on_mat = OnMat(colour, frac, bev.near_fwd + strip_len / 2)
+        m = cv2.morphologyEx(raw, cv2.MORPH_OPEN, open_k)                   # drop tape / lines
+        n, lab, stats, _ = cv2.connectedComponentsWithStats(m, connectivity=4)
+        if n <= 1:
+            continue
+        i = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+        cells = lab == i
+        nc = int(stats[i, cv2.CC_STAT_AREA])
+        area = nc * res * res
+        if nc < min_cells or not (min_area <= area <= max_area):
+            continue
+        f, l = bev.F[cells], bev.L[cells]
+        cf, cl = float(f.mean()), float(l.mean())
+        if math.hypot(cf, cl) > max_range:
+            continue
+        complete = not bool((cells & bev.unseen_near).any())
+        (rcx, rcy), (rw, rh), ang = cv2.minAreaRect(np.stack([f, l], 1).astype(np.float32))
+        fill = float(min(1.0, area / max((rw + res) * (rh + res), 1e-9)))
+        edge = math.radians(ang) % (math.pi / 2) if complete and fill >= 0.75 else None
+        sightings.append(ZoneSighting(colour, cf, cl, float(area), nc, complete, edge, fill))
+    return sightings, on_mat
 
 
 def detect_zones(bgr: np.ndarray, K: Sequence[float], floor: FloorPlane, colours: Sequence[str] = None,
                  ranges=None, max_range: float = 3.5, min_area: float = 0.15, max_area: float = 3.0,
-                 min_px: int = 120, open_px: int = 5, border_px: int = 2) -> List[ZoneSighting]:
-    """Find whole-ish zone mats on the floor. One sighting per colour (its largest blob), or none.
-
-    Rejected: blobs above the horizon or past max_range (walls, red wall lines, posters), smaller than min_area m^2
-    on the floor (thin red floor lines, glare, far specks; `open_px` also erodes lines away), or bigger than
-    max_area (a colour range that has caught the whole wooden floor).
-    """
-    import cv2
-    H, W = bgr.shape[:2]
-    hsv = cv2.cvtColor(cv2.GaussianBlur(bgr, (5, 5), 0), cv2.COLOR_BGR2HSV)
-    hz = horizon_row(K, floor)
-    kernel = np.ones((open_px, open_px), np.uint8) if open_px > 1 else None
-    out = []
-    for colour in (colours or list((ranges or ZONE_HSV))):
-        m = zone_mask(hsv, colour, ranges)
-        m[:max(0, int(math.ceil(hz)) + 2)] = 0                     # nothing at or above the horizon is on the floor
-        if kernel is not None:
-            m = cv2.morphologyEx(m, cv2.MORPH_OPEN, kernel)
-        n, lab, stats, _ = cv2.connectedComponentsWithStats(m, connectivity=8)
-        if n <= 1:
-            continue
-        i = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
-        if stats[i, cv2.CC_STAT_AREA] < min_px:
-            continue
-        x, y, w, h = (int(stats[i, k]) for k in (cv2.CC_STAT_LEFT, cv2.CC_STAT_TOP, cv2.CC_STAT_WIDTH,
-                                                  cv2.CC_STAT_HEIGHT))
-        vs, us = np.nonzero(lab == i)
-        f, l = pixels_to_ground(us + 0.5, vs + 0.5, K, floor)
-        ok = np.isfinite(f) & (np.hypot(f, l) <= max_range)
-        if ok.sum() < min_px:
-            continue
-        f, l = f[ok], l[ok]
-        cnts, _ = cv2.findContours((lab == i).astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
-        c = max(cnts, key=len)[:, 0, :].astype(float)
-        cf, cl = pixels_to_ground(c[:, 0] + 0.5, c[:, 1] + 0.5, K, floor)
-        good = np.isfinite(cf)
-        if good.sum() < 4:
-            continue
-        cf, cl = cf[good], cl[good]
-        area = _polygon_area(cf, cl)
-        if not (min_area <= area <= max_area):
-            continue
-        complete = x > border_px and x + w < W - border_px and y + h < H - border_px
-        pts = np.stack([cf, cl], 1).astype(np.float32)
-        (rcx, rcy), (rw, rh), ang = cv2.minAreaRect(pts)
-        rect_area = max(rw * rh, 1e-9)
-        fill = float(min(1.0, area / rect_area))
-        edge = math.radians(ang) % (math.pi / 2) if complete and fill >= 0.75 else None
-        # centre: the floor-area centroid of the projected outline (pixel means would favour the near end)
-        out.append(ZoneSighting(colour, float(np.mean(cf) if not complete else _centroid(cf, cl)[0]),
-                                float(np.mean(cl) if not complete else _centroid(cf, cl)[1]),
-                                float(area), int(ok.sum()), bool(complete), edge, fill))
-    return out
-
-
-def _centroid(x: np.ndarray, y: np.ndarray) -> Tuple[float, float]:
-    """Area centroid of a closed polygon (falls back to the vertex mean for a degenerate one)."""
-    x1, y1 = np.roll(x, -1), np.roll(y, -1)
-    cr = x * y1 - x1 * y
-    a = cr.sum() / 2.0
-    if abs(a) < 1e-9:
-        return float(x.mean()), float(y.mean())
-    return float(((x + x1) * cr).sum() / (6 * a)), float(((y + y1) * cr).sum() / (6 * a))
+                 **kw) -> List[ZoneSighting]:
+    """Zone mats on the floor, one sighting per colour (see analyse_frame)."""
+    return analyse_frame(bgr, K, floor, colours, ranges, max_range, min_area, max_area, **kw)[0]
 
 
 def wrap(a: float) -> float:
@@ -240,6 +298,24 @@ def reset_decision(amcl_xy: Tuple[float, float], amcl_sd: float, fix_xy: Tuple[f
         return 'reset', f'AMCL unsure (sd {amcl_sd:.2f} m)'
     if d > max_disagree:
         return 'reset', f'AMCL {d:.2f} m from the zone fix'
+    return 'keep', f'AMCL agrees ({d:.2f} m)'
+
+
+def car_pose_on_mat(on: OnMat, zone_xy: Tuple[float, float], yaw: float) -> Tuple[float, float]:
+    """Camera position when the floor just ahead of it is mat: that strip is taken as the mat centre (the error is
+    at most about half the mat's size)."""
+    return zone_xy[0] - math.cos(yaw) * on.strip_fwd, zone_xy[1] - math.sin(yaw) * on.strip_fwd
+
+
+def on_mat_decision(amcl_xy: Tuple[float, float], amcl_sd: float, fix_xy: Tuple[float, float],
+                    max_disagree: float = 0.9, max_lost_sd: float = 1.5) -> Tuple[str, str]:
+    """keep / reset / restart from an 'at the mat' fix. It is only good to about half a mat (~0.4 m), so AMCL is
+    only corrected when it is lost or puts the car more than max_disagree from the mat."""
+    d = math.hypot(fix_xy[0] - amcl_xy[0], fix_xy[1] - amcl_xy[1])
+    if amcl_sd > max_lost_sd:
+        return 'restart', f'AMCL lost (sd {amcl_sd:.2f} m)'
+    if d > max_disagree:
+        return 'reset', f'AMCL {d:.2f} m from the mat the car is at'
     return 'keep', f'AMCL agrees ({d:.2f} m)'
 
 

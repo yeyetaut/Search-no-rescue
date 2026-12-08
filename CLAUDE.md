@@ -59,6 +59,8 @@ Every ssh round trip over the phone hotspot is slow (2–20 s), and the user is 
 | ZED2 | `~/maps/start_zed.sh` | `config/zed_mapping.yaml`; depth ~11 Hz, odom ~14 Hz |
 | mapping | `~/maps/start_map_remap3.sh <db> [fresh_db]` | `live_slam`, `odom_source:=ekf closure_max_error:=8` |
 | localisation | `~/maps/start_loc.sh <db copy> ["x y z r p yaw"]` | `live_slam localization:=true`, no mission node |
+| AMCL (scan map) | `~/maps/start_amcl_main.sh [x y yaw_deg off\|log\|reset]` | `png_map.launch.py` on `~/maps/court_ply.yaml`, mission node in WAIT (`drive:=false`), `zone_fix`; AMCL respawns, `zone_fix` revives it |
+| pose EKF (standalone) | `~/maps/start_ekf.sh` | `/ekf/odom` (ZED + gyro); the mission node runs the same filter itself (`pose_ekf: shadow`) with AMCL's corrections as gated fixes |
 | live map | `~/premap/live_view.py <launch log>` with `LIVE_ODOM=/ekf/odom` | writes `~/maps/live_map.png`; Mac: `tools/mapping/pull_map.sh <ip>` + `live_map.html` |
 | fix watcher | `~/premap/loc_watch.py` | prints `/rtabmap/localization_pose` (**not proof of a match**, see below) |
 
@@ -70,6 +72,11 @@ Every ssh round trip over the phone hotspot is slow (2–20 s), and the user is 
 - Camera: height 0.147 m, pitch ~7° up, roll ~1°. The ground segmentation marks far floor as obstacle (tilt).
 - Logs go in `~/maps/logs_<YYYYMMDD>/`.
 - Car-side helper tools live in `~/premap/`: copies of `tools/mapping/*`, `render_db.py`, `fix_odom_covariance.py`.
+
+- **Car code (8 Dec, 19:50):** `~/ros2_ws/src/sar_mission` = branch `feature/zone-mat-tape` (main + zone fixes), built.
+  The old overlay `~/amcl_ws` (Sakura's branch copy) is obsolete: don't source it. Backup of the previous code:
+  `~/sar_mission_backups/sar_mission_20261208_1948_before_main_9732`. The car rebooted at ~19:18 on 8 Dec: after a
+  reboot nothing runs (start the ZED etc. again).
 
 ## Maps and frames (as of 8 Dec 2026)
 - **Map files**

@@ -49,3 +49,10 @@ def test_prior_pins_position_only():
     c = prior_covariance(0.15)
     assert c[0] == c[7] == pytest.approx(0.0225)
     assert c[35] > 100 and c[14] > 100
+
+
+def test_compose_map_odom_with_odom_pose():
+    import math
+    from sar_mission.pose_ekf import compose
+    x, y, yaw = compose((1.0, 2.0, math.pi / 2), (0.5, 0.0, 0.1))   # 0.5 m ahead in odom, odom turned 90 deg in map
+    assert abs(x - 1.0) < 1e-9 and abs(y - 2.5) < 1e-9 and abs(yaw - (math.pi / 2 + 0.1)) < 1e-9

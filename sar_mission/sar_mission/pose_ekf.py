@@ -255,6 +255,12 @@ def correction(target: Pose, source: Pose) -> Pose:
     return target[0] - (c * source[0] - s * source[1]), target[1] - (s * source[0] + c * source[1]), th
 
 
+def compose(C: Pose, pose: Pose) -> Pose:
+    """C * pose in 2D: e.g. map -> odom (C) times odom -> camera (pose) = the camera in the map."""
+    c, s = math.cos(C[2]), math.sin(C[2])
+    return C[0] + c * pose[0] - s * pose[1], C[1] + s * pose[0] + c * pose[1], wrap(C[2] + pose[2])
+
+
 def apply_correction(C: Pose, R: np.ndarray, t: np.ndarray):
     """Apply C to a 3D transform (R, t) given in the map frame: rotate about z by C's angle, then shift."""
     c, s = math.cos(C[2]), math.sin(C[2])

@@ -66,7 +66,7 @@ from sar_mission.depth_scan import (FloorCalibrator, FloorEndCheck, FloorPlane, 
 from sar_mission.floor_colour import colour_floor_ranges, floor_mask, nose_on_floor
 from sar_mission.exit_star import ExitLatch, detect_star_in_box, detect_star_on_poster, detect_stars
 from sar_mission.planner import GridPlanner, lookahead_point
-from sar_mission.pose_ekf import EKFParams, PoseFusion, apply_correction, correction
+from sar_mission.pose_ekf import EKFParams, PoseFusion, apply_correction, compose, correction
 from sar_mission.semantic_map import save_semantic_map
 from sar_mission.detectors import Detection, make_detector
 from sar_mission.loop_timing import LoopTiming
@@ -292,6 +292,7 @@ class MissionNode(Node):
             self.get_logger().warn(f"pose_ekf '{self.pose_ekf}' unknown (off | shadow | drive): off")
             self.pose_ekf = 'off'
         self.raw_pose = None          # the pose without the EKF (TF or ZED odometry)
+        self.zed_pose = None          # the latest ZED odometry pose (odom -> camera), for map fixes
         self.pose_corr = None         # drive: raw pose -> EKF pose, applied to perception lookups too
         self.last_odom_rx = None      # monotonic time of the last ZED odometry message
         self.last_ekf_log = 0.0
@@ -529,6 +530,7 @@ class MissionNode(Node):
         self.last_odom_rx = time.monotonic()
         if self.fusion is not None:
             zed = (p.position.x, p.position.y, yaw_from_quat(p.orientation))
+            self.zed_pose = zed
             if self.pose_source == 'odom':
                 self.raw_pose = zed
             try:
@@ -1219,10 +1221,15 @@ class MissionNode(Node):
                     tf = None
                 if tf is not None:
                     tr = tf.transform.translation
-                    res = f.on_map_correction((tr.x, tr.y, yaw_from_quat(tf.transform.rotation)), self.raw_pose)
+                    corr = (tr.x, tr.y, yaw_from_quat(tf.transform.rotation))
+                    # the fix = this exact map -> odom x the latest ZED pose. (raw_pose comes from a lookup through the
+                    # whole chain, which interpolates AMCL's future-stamped map -> odom between its old and new
+                    # value: right after a jump it holds only part of it, and the EKF never saw the rest. 8 Dec.)
+                    fix = compose(corr, self.zed_pose) if self.zed_pose is not None else self.raw_pose
+                    res = f.on_map_correction(corr, fix)
                     if res in ('rejected', 'forced'):
-                        self.get_logger().warn(f'EKF: RTAB-Map fix {res} (pose {self.raw_pose[0]:.2f}, '
-                                               f'{self.raw_pose[1]:.2f}; filter {f.ekf.pose[0]:.2f}, {f.ekf.pose[1]:.2f})')
+                        self.get_logger().warn(f'EKF: map fix (AMCL / RTAB-Map) {res} (pose {fix[0]:.2f}, '
+                                               f'{fix[1]:.2f}; filter {f.ekf.pose[0]:.2f}, {f.ekf.pose[1]:.2f})')
             now = time.monotonic()
             if f.ekf.initialised and self.ekf_log_period > 0 and now - self.last_ekf_log >= self.ekf_log_period:
                 self.last_ekf_log = now
