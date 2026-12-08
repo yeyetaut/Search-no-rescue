@@ -15,6 +15,7 @@ setup(
         ('share/' + package_name + '/rviz', glob('rviz/*.rviz')),
         ('share/' + package_name + '/scripts', glob('scripts/*.sh')),
         ('share/' + package_name + '/targets', glob('targets/*.jpg')),  # reference posters
+        ('share/' + package_name + '/court_map', glob('court_map/*')),   # drawn court map (png_map.launch.py)
     ],
     install_requires=['setuptools'],
     zip_safe=True,
@@ -25,6 +26,7 @@ setup(
     tests_require=['pytest'],
     entry_points={'console_scripts': [
         'mission = sar_mission.mission_node:main',
+        'zone_fix = sar_mission.zone_fix:main',
         'check_perception = sar_mission.check_perception:main',
         'drive_test = sar_mission.drive_test:main',
         'range_test = sar_mission.range_test:main',
@@ -38,5 +40,6 @@ setup(
         'obstacle_test = sar_mission.obstacle_test:main',
         'jolt_watch = sar_mission.jolt_watch:main',
         'yolo_export = sar_mission.yolo_export:main',
+        'png_to_map = sar_mission.png_map:main',
     ]},
 )

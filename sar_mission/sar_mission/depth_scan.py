@@ -120,6 +120,23 @@ def scan_columns(width: int, col_step: int = COL_STEP) -> np.ndarray:
     return np.arange(0, width, col_step, dtype=np.float32)
 
 
+def uniform_scan(ranges, angles) -> Tuple[np.ndarray, float, float]:
+    """(ranges, angle_min, angle_increment): the scan on evenly spaced angles, ascending (right to left), as
+    sensor_msgs/LaserScan needs. The scan's beams are evenly spaced in image columns, not in angle; each new
+    beam takes the range of the nearest original beam."""
+    a = np.asarray(angles, dtype=np.float64)
+    r = np.asarray(ranges, dtype=np.float32)
+    order = np.argsort(a)
+    a, r = a[order], r[order]
+    n = len(a)
+    if n < 2:
+        return r, float(a[0]) if n else 0.0, 0.0
+    u = np.linspace(a[0], a[-1], n)
+    idx = np.clip(np.searchsorted(a, u), 1, n - 1)
+    idx = np.where(u - a[idx - 1] < a[idx] - u, idx - 1, idx)
+    return r[idx], float(a[0]), float((a[-1] - a[0]) / (n - 1))
+
+
 def _to_floor(x: np.ndarray, y: np.ndarray, z: np.ndarray, floor: 'FloorPlane') -> Tuple[np.ndarray, np.ndarray]:
     """(height above the floor, range along the floor) of optical-frame points."""
     n = floor.normal

@@ -35,13 +35,13 @@ import numpy as np
 import rclpy
 from ament_index_python.packages import get_package_share_directory
 from cv_bridge import CvBridge
-from geometry_msgs.msg import Point, PointStamped, Twist
+from geometry_msgs.msg import Point, PointStamped, PoseWithCovarianceStamped, Twist
 from nav_msgs.msg import OccupancyGrid, Odometry
 from rclpy.duration import Duration
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from rclpy.time import Time
-from sensor_msgs.msg import CameraInfo, Image, Imu
+from sensor_msgs.msg import CameraInfo, Image, Imu, LaserScan
 from rcl_interfaces.msg import SetParametersResult
 from std_msgs.msg import Float32MultiArray, String
 from tf2_ros import Buffer, TransformListener
@@ -50,7 +50,8 @@ from visualization_msgs.msg import Marker, MarkerArray
 from sar_mission.arena import (car_inside_zone, revisit_points,
                                ArenaFrame, court_occupancy, court_wall_ranges, default_ring, exit_route, in_court,
                                in_target_area, overlay_occupied,
-                               keep_route_off_wall, search_route, away_from_wall, to_local, wall_insets_for, wrap_angle, zone_centers)
+                               keep_route_off_wall, search_route, away_from_wall, to_local, wall_insets_for, wrap_angle, zone_centers,
+                               zone_wh)
 from sar_mission.avoidance import (blocked_turn_side, obstacle_ranges, JoltMeter, StallDetector, AvoidParams,
                                    HeadingPID,
                                    SteeringFilter, arc_pose, choose_command,
@@ -61,13 +62,13 @@ from sar_mission.coverage import (CoverageGrid, CoverageParams, distance_field, 
 from sar_mission.depth_scan import (FloorCalibrator, FloorEndCheck, FloorPlane, FloorRefitter, blind_fraction,
                                     depth_to_scan, fit_floor_plane, floor_from_gravity, load_floor, planes_agree,
                                     refine_floor_plane, save_floor,
-                                    scan_columns)
+                                    scan_columns, uniform_scan)
 from sar_mission.floor_colour import colour_floor_ranges, floor_mask, nose_on_floor
-from sar_mission.exit_star import ExitLatch, detect_star_on_poster, detect_stars
+from sar_mission.exit_star import ExitLatch, detect_star_in_box, detect_star_on_poster, detect_stars
 from sar_mission.planner import GridPlanner, lookahead_point
 from sar_mission.pose_ekf import EKFParams, PoseFusion, apply_correction, correction
 from sar_mission.semantic_map import save_semantic_map
-from sar_mission.detectors import make_detector
+from sar_mission.detectors import Detection, make_detector
 from sar_mission.loop_timing import LoopTiming
 from sar_mission.target_matcher import depth_at, pixel_to_camera
 from sar_mission.targets import TargetRegistry
@@ -125,7 +126,8 @@ class MissionNode(Node):
         self.zone_refresh_period = P('zone_refresh_period', 10.0)   # live map: rebuild exit distances
         # --- arena (v2: ~7 x 10 m court, 1.5 m corner zones; arena frame = court centre, x across, y along)
         self.court_w, self.court_l = (float(v) for v in P('court_size', [7.0, 10.0]))
-        self.zone_size = float(P('zone_size', 1.5))
+        zs = P('zone_size', [1.5, 1.5])                  # m: [across, along] (one number = square)
+        self.zone_size = zone_wh(zs if isinstance(zs, (int, float)) else list(zs))
         default_zones = zone_centers(self.court_w, self.court_l, self.zone_size)
         self.zones = {z: tuple(float(v) for v in P(f'zone_{z}', list(c))) for z, c in default_zones.items()}
         self.start_zone = P('start_zone', 'green')
@@ -146,6 +148,17 @@ class MissionNode(Node):
         self.arena_anchored = False
         self.anchor_pose = None
         self.anchor_to_start_pose = P('anchor_arena_to_start_pose', True)
+        # PNG map + AMCL (config/png_map.yaml): the map was drawn in the arena frame (png_map.py), so the arena
+        # frame is the map frame and is never re-anchored; AMCL is told the start pose instead
+        self.map_is_arena = P('map_is_arena', False)
+        if self.map_is_arena:
+            self.arena = ArenaFrame((0.0, 0.0), 0.0)
+            self.anchor_to_start_pose = False
+        self.publish_initial_pose = P('publish_initial_pose', False)   # /initialpose (AMCL) from the start zone
+        self.initial_pose_done = not self.publish_initial_pose
+        self.last_initial_pose = 0.0
+        # false: run perception and publish the scan, but never leave WAIT (localisation test, car driven by hand)
+        self.drive = P('drive', True)
         self.ring = tuple(P('ring', list(default_ring(self.court_w, self.court_l, self.zone_size))))
         custom = P('custom_route', [0.0])  # flat [x1, y1, x2, y2, ...] in arena frame; [0.0] = use default
         if len(custom) >= 2:
@@ -241,6 +254,13 @@ class MissionNode(Node):
         self.floor_colour_max_range = P('floor_colour_max_range', 2.5)
         self.floor_colour_min_rows = P('floor_colour_min_rows', 3)
         self.floor_colour_max_age = P('floor_colour_max_age', 0.3)   # s between the RGB and depth frames
+        # the scan as sensor_msgs/LaserScan for AMCL: depth + floor end + floor colour, before the virtual walls
+        # (those come from the pose). Floor-colour edges count out to scan_colour_max_range here (coarse but
+        # enough for AMCL; mid-court the side walls are 3.2 m away), avoidance keeps floor_colour_max_range
+        self.scan_publish = P('publish_scan', False)
+        self.scan_colour_max_range = P('scan_colour_max_range', 3.5)
+        self.scan_range_max = P('scan_range_max', 6.0)
+        self.scan_frame = P('scan_frame', '')     # '' = the depth image's frame without '_optical'
         # floor plane fitted from the first depth frames (car standing still) so a tilted ZED doesn't
         # see the far floor as an obstacle; false = assume a level camera at camera_height
         self.floor_calib = P('floor_calibration', True)
@@ -447,6 +467,10 @@ class MissionNode(Node):
         self.report_pub = self.create_publisher(String, '/sar/report', 10)
         self.marker_pub = self.create_publisher(MarkerArray, '/sar/markers', 10)
         self.steer_debug_pub = self.create_publisher(Float32MultiArray, '/sar/steer_debug', 10)
+        self.scan_pub = self.create_publisher(LaserScan, P('scan_topic', '/sar/scan'), 10) \
+            if self.scan_publish else None
+        self.initial_pose_pub = self.create_publisher(PoseWithCovarianceStamped, '/initialpose', 10) \
+            if self.publish_initial_pose else None
         self.create_timer(0.1, self.control_loop)
         self.create_timer(2.0, self.publish_report)
         self.timing = LoopTiming(control_period=0.1)
@@ -543,6 +567,39 @@ class MissionNode(Node):
             self.build_zone_distances()
         if self.route_mode == 'coverage' and not self.coverage_planned and self.arena_anchored:
             self.plan_coverage_route()
+
+    def start_pose_arena(self):
+        """(x, y, yaw) of the car at the start, arena frame (start_yaw unset = facing the court centre)."""
+        sx, sy = self.start_xy
+        yaw = self.start_yaw if self.start_yaw is not None else math.atan2(-sy, -sx)
+        return sx, sy, yaw
+
+    def send_initial_pose(self) -> bool:
+        """Tell AMCL the car is at its start pose (map frame = arena frame). True once AMCL's pose agrees."""
+        sx, sy, syaw = self.start_pose_arena()
+        if self.pose is not None and math.dist(self.pose[:2], (sx, sy)) < 0.5 \
+                and abs(wrap_angle(self.pose[2] - syaw)) < math.radians(20):
+            self.initial_pose_done = True
+            self.get_logger().info(f'AMCL has the start pose: ({self.pose[0]:.2f}, {self.pose[1]:.2f}, '
+                                   f'{math.degrees(self.pose[2]):.0f} deg)')
+            return True
+        now = time.monotonic()
+        if now - self.last_initial_pose >= 1.0:
+            self.last_initial_pose = now
+            m = PoseWithCovarianceStamped()
+            m.header.stamp = self.get_clock().now().to_msg()
+            m.header.frame_id = self.odom_frame
+            m.pose.pose.position.x, m.pose.pose.position.y = float(sx), float(sy)
+            m.pose.pose.orientation.z, m.pose.pose.orientation.w = math.sin(syaw / 2), math.cos(syaw / 2)
+            cov = [0.0] * 36
+            cov[0] = cov[7] = 0.15 ** 2             # m: the car stands roughly at the zone centre
+            cov[35] = math.radians(10) ** 2         # rad
+            m.pose.covariance = cov
+            self.initial_pose_pub.publish(m)
+            self.get_logger().info(f'Initial pose -> AMCL: {self.start_zone} zone ({sx:.2f}, {sy:.2f}, '
+                                   f'{math.degrees(syaw):.0f} deg); waiting for AMCL (needs /sar/scan and '
+                                   f'the ZED odom TF)', throttle_duration_sec=5.0)
+        return False
 
     def anchor_arena(self):
         """Fix the arena frame on the car's current pose: it stands in the start zone facing start_yaw."""
@@ -825,14 +882,18 @@ class MissionNode(Node):
                                        min_points=self.depth_min_points, floor=self.floor,
                                        min_range=self.depth_min_range, min_height_slope=self.obst_min_h_slope)
         extra = {}                    # depth-free checks: plain walls (floor end) and glass (floor colour)
+        far_colour = None             # floor-colour edges out to scan_colour_max_range, for the AMCL scan only
         if self.floor_end is not None and measured:
             # needs a measured plane: with the level guess on a tilted camera (4 Dec: ~6 deg up) the floor
             # 'ends' ~0.7 m ahead, because farther floor is more than floor_end_tol off the guessed plane
             extra['floor end'] = self.floor_end.ranges(depth, fx, fy, cx, cy, self.floor)
         if self.floor_colour:
-            cr = self.colour_ranges(msg, depth.shape, fx, fy, cx, cy)
+            far = max(self.floor_colour_max_range, self.scan_colour_max_range) if self.scan_pub \
+                else self.floor_colour_max_range
+            cr = self.colour_ranges(msg, depth.shape, fx, fy, cx, cy, far)
             if cr is not None:
-                extra['floor colour'] = cr
+                far_colour = cr
+                extra['floor colour'] = np.where(cr <= self.floor_colour_max_range, cr, np.inf).astype(np.float32)
         for name, r in extra.items():
             # untested on the car: log when one of them alone puts something close ahead (stop or phantom?)
             alone = (r < self.depth_check_log_range) & (r < ranges)
@@ -842,7 +903,11 @@ class MissionNode(Node):
                                        f'that depth doesn\'t see ({int(alone.sum())} beams)',
                                        throttle_duration_sec=1.0)
             ranges = np.minimum(ranges, r)
-        if blind_fraction(depth, self.depth_min_range) >= self.depth_blind_max:
+        blind = blind_fraction(depth, self.depth_min_range) >= self.depth_blind_max
+        if self.scan_pub is not None and not blind:
+            self.publish_laser_scan(ranges if far_colour is None else np.minimum(ranges, far_colour),
+                                    angles, msg.header)
+        if blind:
             self.get_logger().warn('Depth view blocked (too close to measure) - treating as obstacle',
                                    throttle_duration_sec=2.0)
             ranges = np.zeros_like(ranges)  # every beam blocked -> avoidance stops ('blocked')
@@ -853,7 +918,21 @@ class MissionNode(Node):
         filtered = np.median(np.stack(self.scans), axis=0) if len(self.scans) > 1 else ranges
         self.scan = (filtered, angles, time.monotonic())
 
-    def colour_ranges(self, depth_msg, depth_shape, fx, fy, cx, cy):
+    def publish_laser_scan(self, ranges, angles, header):
+        r, a_min, inc = uniform_scan(ranges, angles)
+        r = np.where(np.isfinite(r) & (r <= self.scan_range_max), r, np.inf)
+        m = LaserScan()
+        m.header.stamp = header.stamp
+        m.header.frame_id = self.scan_frame or header.frame_id.replace('_optical_frame', '_frame')
+        m.angle_min = a_min
+        m.angle_max = a_min + inc * (len(r) - 1)
+        m.angle_increment = inc
+        m.range_min = float(self.depth_min_range)
+        m.range_max = float(self.scan_range_max)
+        m.ranges = [float(v) for v in r]
+        self.scan_pub.publish(m)
+
+    def colour_ranges(self, depth_msg, depth_shape, fx, fy, cx, cy, max_range=None):
         """Floor-colour edge per scan beam (glass, plain walls), or None if no usable RGB frame."""
         rgb = self.latest_rgb
         if rgb is None:
@@ -873,7 +952,8 @@ class MissionNode(Node):
             return None
         return colour_floor_ranges(mask, mask.shape[0] / depth_shape[0], scan_columns(depth_shape[1]),
                                    fx, fy, cx, cy, self.floor,
-                                   self.floor_colour_max_range, min_rows=self.floor_colour_min_rows)
+                                   self.floor_colour_max_range if max_range is None else max_range,
+                                   min_rows=self.floor_colour_min_rows)
 
     def calibrate_floor(self, depth, fx, fy, cx, cy) -> bool:
         """Fit the floor plane on the first depth frames (car standing still). True once self.floor is set."""
@@ -1015,7 +1095,11 @@ class MissionNode(Node):
         poster_stars = {}
         for m in matches:
             if m.label == 'SAFE':
-                ps = detect_star_on_poster(bgr, m.quad)
+                if isinstance(m, Detection):      # YOLO: upright box, star at its top-right
+                    q = m.quad
+                    ps = detect_star_in_box(bgr, (q[0][0], q[0][1], q[2][0], q[2][1]))
+                else:                             # matcher: exact poster outline
+                    ps = detect_star_on_poster(bgr, m.quad)
                 if ps is not None:
                     poster_stars[id(m)] = ps
         if self.exit_color is None:
@@ -1180,6 +1264,8 @@ class MissionNode(Node):
             self.send(0.0, 0.0)
             return
         if self.state == 'WAIT':
+            if not self.initial_pose_done and not self.send_initial_pose():
+                return                    # AMCL doesn't have the start pose yet: don't anchor or plan on it
             if self.pose is not None and not self.arena_anchored:
                 self.anchor_arena()
             if self.arena_anchored and (self.planner is not None or self.live_map) \
@@ -1193,6 +1279,10 @@ class MissionNode(Node):
                     return
                 self.get_logger().warn(f'No map after {self.map_wait_timeout:.0f} s: starting on the lane route',
                                        throttle_duration_sec=60.0)
+            if not self.drive:
+                self.get_logger().info('drive: false - localisation test, not starting the run',
+                                       throttle_duration_sec=10.0)
+                return
             if self.pose is not None and self.scan is not None:
                 ax, ay, ayaw = self.anchor_pose
                 if self.anchor_to_start_pose and (math.dist(self.pose[:2], (ax, ay)) > 0.2 or
@@ -1679,6 +1769,8 @@ class MissionNode(Node):
     @guarded
     def publish_report(self):
         if self.t0 is None:
+            if self.arena_anchored:
+                self.publish_markers([])  # not started (or drive: false): show the route on the map anyway
             return
         js = self.report_json()
         self.report_pub.publish(String(data=js))
@@ -1755,6 +1847,27 @@ class MissionNode(Node):
             for x, y in self.coverage_pts:
                 m.points.append(Point(x=float(x), y=float(y), z=0.05))
             arr.markers.append(m)
+        if self.route:                    # the waypoints being driven (custom route: the patrol), numbered
+            pts = [self.arena.arena_to_odom(float(x), float(y)) for x, y in self.route]
+            line = Marker()
+            line.header.frame_id, line.header.stamp = self.odom_frame, stamp
+            line.ns, line.id, line.type, line.action = 'sar_route', 0, Marker.LINE_STRIP, Marker.ADD
+            line.pose.orientation.w = 1.0
+            line.scale.x = 0.03
+            line.color.r, line.color.g, line.color.b, line.color.a = 1.0, 0.6, 0.0, 0.9
+            line.points = [Point(x=float(x), y=float(y), z=0.04) for x, y in pts]
+            arr.markers.append(line)
+            for i, (x, y) in enumerate(pts):
+                t = Marker()
+                t.header.frame_id, t.header.stamp = self.odom_frame, stamp
+                t.ns, t.id, t.type, t.action = 'sar_route_ids', i, Marker.TEXT_VIEW_FACING, Marker.ADD
+                t.pose.position.x, t.pose.position.y, t.pose.position.z = float(x), float(y), 0.2
+                t.pose.orientation.w = 1.0
+                t.scale.z = 0.25
+                done = i < self.wp_index
+                t.color.r, t.color.g, t.color.b, t.color.a = (0.5, 0.5, 0.5, 0.8) if done else (1.0, 0.6, 0.0, 1.0)
+                t.text = str(i)
+                arr.markers.append(t)
         self.marker_pub.publish(arr)
 
 

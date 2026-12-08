@@ -86,3 +86,50 @@ def test_make_detector():
         make_detector('yolo')
     with pytest.raises(ValueError, match='unknown detector'):
         make_detector('lidar')
+
+
+# ---------------- exit star inside an upright YOLO SAFE box (detect_star_in_box)
+
+def _star(cx, cy, r_out, r_in):
+    pts = []
+    for i in range(10):
+        r = r_out if i % 2 == 0 else r_in
+        a = -np.pi / 2 + i * np.pi / 5
+        pts.append((cx + r * np.cos(a), cy + r * np.sin(a)))
+    return np.round(pts).astype(np.int32)
+
+
+def _safe_poster(star_bgr=None, cone=False):
+    """Grey court, white portrait poster at (500,150)-(700,450), maroon shirt, optional star top-right."""
+    import cv2
+    img = np.full((720, 1280, 3), (150, 160, 170), np.uint8)
+    img[150:450, 500:700] = (235, 235, 235)                      # poster paper
+    img[230:330, 560:620] = (40, 30, 110)                        # maroon shirt (BGR)
+    cv2.circle(img, (590, 210), 14, (120, 150, 200), -1)         # head
+    if star_bgr is not None:
+        cv2.fillPoly(img, [_star(655, 215, 28, 12)], star_bgr)
+    if cone:
+        img[100:170, 640:720] = (30, 90, 240)                    # orange cone across the top edge
+    return img
+
+
+@pytest.mark.parametrize('colour,bgr', [('red', (40, 40, 220)), ('yellow', (40, 220, 230)),
+                                        ('green', (60, 150, 40)), ('blue', (200, 110, 40))])
+def test_star_in_yolo_box_reads_top_right_colour(colour, bgr):
+    from sar_mission.exit_star import detect_star_in_box
+    d = detect_star_in_box(_safe_poster(bgr), (500, 150, 700, 450))
+    assert d is not None and d.colour == colour
+    x, y, w, h = d.bbox
+    assert 620 <= x + w / 2 <= 690 and 180 <= y + h / 2 <= 250    # found where the star is
+
+
+def test_star_in_yolo_box_ignores_shirt_and_cone():
+    """Plain SAFE poster: the maroon shirt and a cone cut by the box edge are not stars."""
+    from sar_mission.exit_star import detect_star_in_box
+    assert detect_star_in_box(_safe_poster(cone=True), (500, 150, 700, 450)) is None
+
+
+def test_old_corner_reader_misreads_yolo_box():
+    """Why the YOLO path needs detect_star_in_box: the matcher reader looks at the wrong corner."""
+    d = detect_star_on_poster(_safe_poster((200, 110, 40)), box_to_quad(500, 150, 700, 450))
+    assert d is None or d.colour != 'blue'

@@ -5,18 +5,21 @@ sar_mission:
     start_yaw_deg: 999.0         # car heading in the arena frame; 999 = facing the arena centre
     anchor_arena_to_start_pose: true  # arena frame = the car's pose just before it moves (any pre-map origin works)
 
-    # ---------------- arena (v2 sheet: ~7 x 10 m squash court, four 1.5 x 1.5 m corner zones)
-    # Frame: origin at the court centre, x across the court (7 m), y along it (10 m), metres.
-    # Zone centres = 0.75 m in from both walls. Check the real ones with the rviz "Publish Point" tool
-    # (the node prints arena coordinates of clicked points) and which colour is in which corner.
-    court_size: [7.0, 10.0]      # [width (x), length (y)] m
-    zone_size: 1.5
-    zone_red: [-2.75, 4.25]
-    zone_blue: [2.75, 4.25]
-    zone_green: [-2.75, -4.25]
-    zone_yellow: [2.75, -4.25]
-    ring: [2.0, 3.5]             # half-sizes of the loop through the zones' inner corners (exit approach,
-                                 #   and the loop repeated while the exit sign hasn't been seen)
+    # ---------------- arena: our squash court, 6.38 x 9.72 m measured, four corner zones
+    # Frame: origin at the court centre, x across the court (6.38 m), y along it (9.72 m), metres;
+    # +y = the front wall (short line 5.44 m from it), -y = the back wall with the service boxes (glass_wall: '-y').
+    # From the team's court drawing (court_map/, 1 px = 1 mm): green and blue at the front wall, red and yellow
+    # at the back, each 0.76 m across x 1.07 m along, in the corner. Check the real ones with the rviz
+    # "Publish Point" tool (the node prints arena coordinates of clicked points).
+    court_size: [6.38, 9.72]     # [width (x), length (y)] m
+    zone_size: [0.76, 1.07]      # [across (x), along (y)] m
+    zone_green: [-2.81, 4.325]
+    zone_blue: [2.81, 4.325]
+    zone_red: [-2.81, -4.325]
+    zone_yellow: [2.81, -4.325]
+    ring: [1.69, 3.36]           # half-sizes of the loop for the exit approach (and repeated while the exit
+                                 #   sign hasn't been seen): 1.5 m off every wall. Not the zones' inner corners
+                                 #   (the default): those are only 0.76 m off the side walls
 
     # ---------------- search route
     # coverage: planned on the pre-built map at start-up (lanes + gap filling) so the camera sees the
