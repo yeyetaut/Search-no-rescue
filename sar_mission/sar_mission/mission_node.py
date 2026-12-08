@@ -56,7 +56,8 @@ from sar_mission.avoidance import (blocked_turn_side, obstacle_ranges, JoltMeter
                                    SteeringFilter, arc_pose, choose_command,
                                    reverse_turn_done, reverse_turn_side)
 from sar_mission.coverage import (CoverageGrid, CoverageParams, distance_field, exit_time_needed,
-                                  field_distance, plan_coverage)
+                                  expected_new_targets, extra_search_budget, extra_search_cost, field_distance,
+                                  plan_coverage)
 from sar_mission.depth_scan import (FloorCalibrator, FloorEndCheck, FloorPlane, FloorRefitter, blind_fraction,
                                     depth_to_scan, fit_floor_plane, floor_from_gravity, load_floor, planes_agree,
                                     refine_floor_plane, save_floor,
@@ -64,6 +65,7 @@ from sar_mission.depth_scan import (FloorCalibrator, FloorEndCheck, FloorPlane, 
 from sar_mission.floor_colour import colour_floor_ranges, floor_mask, nose_on_floor
 from sar_mission.exit_star import ExitLatch, detect_star_on_poster, detect_stars
 from sar_mission.planner import GridPlanner, lookahead_point
+from sar_mission.pose_ekf import EKFParams, PoseFusion, apply_correction, correction
 from sar_mission.semantic_map import save_semantic_map
 from sar_mission.detectors import make_detector
 from sar_mission.loop_timing import LoopTiming
@@ -188,6 +190,7 @@ class MissionNode(Node):
         self.time_available = float(P('time_available', 600.0))
         self.tmax = float(P('tmax', 600.0))
         short = self.tmax - self.time_available
+        self.time_shift = max(0.0, short)     # s of the session used before this launch (session clock - launch clock)
         if short > 0:
             for name in ('search_time_limit', 'exit_decision_time', 'exit_deadline', 'mission_time_limit'):
                 setattr(self, name, max(30.0, getattr(self, name) - short))
@@ -198,6 +201,15 @@ class MissionNode(Node):
         self.exit_margin = P('exit_margin', 20.0)             # ... + this many seconds
         self.early_exit = P('early_exit_when_all_found', True)
         self.num_targets = P('num_targets', 12)
+        # search route done but targets still missing: search on only while the targets it's expected to find
+        # are worth more than the exit-time points it costs (v2: 6.67 per target, 1 point per 30 s after 5 min)
+        self.extra_search = P('extra_search', True)
+        self.extra_search_chunk = P('extra_search_chunk', 120.0)        # s planned per stretch, then decide again
+        self.target_detect_prob = P('target_detect_prob', 0.8)          # chance a target in view gets reported
+        self.points_per_target = P('points_per_target', 6.67)           # class + position
+        self.extra_search_min_net = P('extra_search_min_net', 0.5)      # points it must win by
+        self.time_points_full_until = P('time_points_full_until', 300.0)  # run clock (s): full exit points
+        self.time_points = P('time_points', 20.0)
         self.answer_fill = P('answer_fill_unconfirmed', True)   # free answer slots: add targets seen 1-2 times
         self.safe_revisit = P('exit_revisit_safe_posters', True)  # no exit sign yet: look at the SAFE posters again
         self.car_body_half_width = P('car_body_half_width', 0.13)  # m, half the real car width - MEASURE
@@ -242,6 +254,27 @@ class MissionNode(Node):
         self.pose_jump_stop = P('pose_jump_stop', 0.0)    # m in one 0.1 s tick = tracking lost: stop (0 = off)
         self.jump_ref = None
         self.odom_jump = None         # set by on_odom when the ZED odometry jumps
+        # pose EKF (pose_ekf.py): ZED odometry steps + ZED gyro + RTAB-Map's corrections.
+        #   off:    not run
+        #   shadow: runs and logs how far it is from the raw pose; the car still drives on the raw pose
+        #   drive:  the car drives on it (and targets are placed with it); a ZED tracking jump is rejected instead of
+        #           ending the run, and the car holds still while the ZED is rejected for > ekf_hold_after s
+        self.pose_ekf = str(P('pose_ekf', 'off'))
+        self.ekf_odom_frame = P('ekf_odom_frame', 'odom')        # the ZED's odometry frame: RTAB-Map's map -> odom
+        self.ekf_log_period = P('ekf_log_period', 5.0)
+        self.fusion = None
+        if self.pose_ekf in ('shadow', 'drive'):
+            self.fusion = PoseFusion(EKFParams(loc_pos_std=float(P('ekf_loc_pos_std', 0.10)),
+                                               loc_yaw_std=math.radians(float(P('ekf_loc_yaw_std_deg', 3.0))),
+                                               odom_v_rel=float(P('ekf_odom_v_rel', 0.15))),
+                                     hold_after=float(P('ekf_hold_after', 1.0)))
+        elif self.pose_ekf != 'off':
+            self.get_logger().warn(f"pose_ekf '{self.pose_ekf}' unknown (off | shadow | drive): off")
+            self.pose_ekf = 'off'
+        self.raw_pose = None          # the pose without the EKF (TF or ZED odometry)
+        self.pose_corr = None         # drive: raw pose -> EKF pose, applied to perception lookups too
+        self.last_odom_rx = None      # monotonic time of the last ZED odometry message
+        self.last_ekf_log = 0.0
         self.floor_imu = P('floor_imu', True)                      # fit failed: floor tilt from the ZED's IMU
         self.imu_acc = deque(maxlen=100)                           # recent accelerometer readings (imu frame)
         self.imu_frame = ''
@@ -398,7 +431,7 @@ class MissionNode(Node):
                                  self.on_info, qos)
         self.create_subscription(Image, P('depth_topic', '/zed/zed_node/depth/depth_registered'), self.on_depth, qos)
         self.create_subscription(Image, P('rgb_topic', '/zed/zed_node/rgb/image_rect_color'), self.on_rgb, qos)
-        if self.floor_imu or (self.impact_detect and self.impact_min_jolt > 0):
+        if self.floor_imu or (self.impact_detect and self.impact_min_jolt > 0) or self.fusion is not None:
             # the ZED IMU runs at a few hundred Hz and depth processing blocks this thread for tens of ms: a deep
             # queue keeps the samples (the sensor-data default of 5 dropped them and shrank crash spikes)
             imu_qos = QoSProfile(depth=200, reliability=ReliabilityPolicy.BEST_EFFORT)
@@ -463,10 +496,21 @@ class MissionNode(Node):
             self.get_logger().warn(f'No TF {self.odom_frame}->{self.base_frame}: {e}', throttle_duration_sec=3.0)
             return
         tr = tf.transform.translation
-        self.pose = (tr.x, tr.y, yaw_from_quat(tf.transform.rotation))
+        self.raw_pose = (tr.x, tr.y, yaw_from_quat(tf.transform.rotation))
+        if self.pose_ekf != 'drive':
+            self.pose = self.raw_pose
 
     def on_odom(self, msg: Odometry):
         p = msg.pose.pose
+        self.last_odom_rx = time.monotonic()
+        if self.fusion is not None:
+            zed = (p.position.x, p.position.y, yaw_from_quat(p.orientation))
+            if self.pose_source == 'odom':
+                self.raw_pose = zed
+            try:
+                self.fusion.on_odom(msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9, zed, self.raw_pose)
+            except Exception as e:  # noqa: BLE001 - the filter must never end the run
+                self.get_logger().error(f'pose EKF (odometry) failed: {e!r}', throttle_duration_sec=5.0)
         if self.pose_jump_stop > 0:
             # the raw ZED odometry (no loop-closure corrections) can't move more than a few cm per message
             now = time.monotonic()
@@ -477,7 +521,9 @@ class MissionNode(Node):
                     self.odom_jump = d
         if self.pose_source != 'odom':
             return
-        self.pose = (p.position.x, p.position.y, yaw_from_quat(p.orientation))
+        self.raw_pose = (p.position.x, p.position.y, yaw_from_quat(p.orientation))
+        if self.pose_ekf != 'drive':
+            self.pose = self.raw_pose
 
     @guarded
     def on_map(self, msg: OccupancyGrid):
@@ -577,10 +623,13 @@ class MissionNode(Node):
             return
         self.plan_coverage_route(seen=seen, use_lanes=False, budget=budget, start=start, keep=keep)
 
-    def plan_coverage_route(self, seen=(), use_lanes=True, budget=None, start=None, keep=None):
+    def plan_coverage_route(self, seen=(), use_lanes=True, budget=None, start=None, keep=None,
+                            overrides=None, accept=None) -> bool:
         """Plan the search route on the map: lanes + gap filling that let the camera see the search area.
         Mid-run re-plans (live map) pass the poses already looked from, no lanes, the time left, where to plan
-        from (((x, y), yaw), map frame) and how many waypoints of the current route to keep."""
+        from (((x, y), yaw), map frame) and how many waypoints of the current route to keep.
+        overrides: CoverageParams fields to change for this plan. accept(plan) -> bool: last say before the
+        route is used. Returns True if the route was changed."""
         if self.state != 'WAIT':
             self.send(0.0, 0.0)          # planning blocks the control loop for a moment
         t_start = time.monotonic()
@@ -609,17 +658,20 @@ class MissionNode(Node):
 
         try:
             params = CoverageParams(speed=self.nominal_speed, pause=self.look_pause,
-                                    **dict(self.cov_params, **({'search_budget_s': budget} if budget else {})))
+                                    **dict(self.cov_params, **({'search_budget_s': budget} if budget else {}),
+                                           **(overrides or {})))
             plan = plan_coverage(self.coverage_planner(), start, yaw, target_area, drive_area, params,
                                  lane_angle=-self.arena.theta, seen=seen, use_lanes=use_lanes)
         except Exception as e:  # noqa: BLE001 - never lose the run to the planner: keep the current route
             self.get_logger().error(f'coverage planning failed ({e}): keeping the current route')
             self.coverage_planned = True
-            return
+            return False
         self.coverage_planned = True
         if not plan.viewpoints:
             self.get_logger().warn('coverage planner found no route: keeping the current route')
-            return
+            return False
+        if accept is not None and not accept(plan):
+            return False
         route = [self.arena.odom_to_arena(*w)[:2] for w in plan.waypoints()]
         route = self.off_glass([(round(float(x), 2), round(float(y), 2)) for x, y in route])
         if self.route_end_wall_margin > 0:
@@ -636,6 +688,57 @@ class MissionNode(Node):
             f'{" (poster fronts, all facings)" if params.facing_bins > 1 else ""}, '
             f'{plan.length_m:.0f} m, ~{plan.est_time_s / 60:.1f} min at {self.nominal_speed} m/s '
             f'(planned in {time.monotonic() - t_start:.1f} s): {route}')
+        return True
+
+    def try_extra_search(self, t: float) -> bool:
+        """The search route is done. If targets are still missing, plan a stretch over ground the camera hasn't
+        seen and take it only if the points it's expected to find beat the exit-time points it costs.
+        Returns True if the car keeps searching (route extended). The exit time budget still wins: time_to_leave
+        cuts the stretch short."""
+        if not self.extra_search or self.pose is None or self.planner is None:
+            return False
+        if self.route_mode != 'coverage':
+            return False        # a fixed lanes / custom route was asked for: when it's done, exit as before
+        with self.registry_lock:
+            found = len(self.registry.distinct())
+        missing = self.num_targets - found
+        if missing <= 0:
+            return False
+        # s of search left: before the exit budget forces the exit, and before search_time_limit starts it
+        budget = extra_search_budget(t, self.extra_search_chunk, self.exit_deadline, self.exit_need or 0.0,
+                                     self.search_time_limit)
+        if budget < 20.0:
+            self.get_logger().info(f'Extra search: {missing} targets missing but only {budget:.0f} s to spare: exiting')
+            return False
+        v = max(self.speed_ref(), 0.05)
+        exit_now_s = self.exit_distance() / v * self.exit_safety       # exit drive if it leaves now
+        slow = self.nominal_speed / v                                  # plans assume nominal_speed; real is slower
+        verdict = {}
+
+        def worth_it(plan) -> bool:
+            extra_s = plan.est_time_s * max(1.0, slow)
+            wps = plan.waypoints()
+            exit_after_s = self.exit_distance(wps[-1]) / v * self.exit_safety if wps else exit_now_s
+            n = expected_new_targets(missing, plan.start_fraction, plan.covered_fraction, self.target_detect_prob)
+            gain = n * self.points_per_target
+            cost = extra_search_cost(t, extra_s, exit_now_s, exit_after_s, self.time_points_full_until, self.tmax,
+                                     self.time_points, self.time_shift)
+            ok = gain - cost >= self.extra_search_min_net
+            verdict.update(ok=ok)
+            self.get_logger().info(
+                f'Extra search: {found}/{self.num_targets} found, seen {plan.start_fraction:.0%} -> '
+                f'{plan.covered_fraction:.0%} of the area in ~{extra_s:.0f} s: +{gain:.1f} pts expected '
+                f'({n:.2f} targets) vs -{cost:.1f} pts exit time -> {"searching on" if ok else "exiting"}')
+            return ok
+
+        changed = self.plan_coverage_route(seen=list(self.look_trail), use_lanes=False, budget=budget,
+                                           overrides={'target_fraction': 1.0}, accept=worth_it)
+        if changed:
+            self.reset_goal_state()
+            self.replan()
+        elif 'ok' not in verdict:
+            self.get_logger().info('Extra search: no unseen ground the car can reach in time: exiting')
+        return changed
 
     def on_clicked_point(self, msg: PointStamped):
         """Calibration helper: click 'Publish Point' in rviz to print map and arena coordinates."""
@@ -814,8 +917,17 @@ class MissionNode(Node):
         a = msg.linear_acceleration
         self.imu_acc.append((a.x, a.y, a.z))
         self.imu_frame = msg.header.frame_id
+        if self.fusion is not None:
+            g = msg.angular_velocity
+            try:
+                self.fusion.on_imu(msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9, (g.x, g.y, g.z),
+                                   (a.x, a.y, a.z))
+            except Exception as e:  # noqa: BLE001
+                self.get_logger().error(f'pose EKF (IMU) failed: {e!r}', throttle_duration_sec=5.0)
         if self.impact_detect and self.impact_min_jolt > 0:
             self.jolt.add(time.monotonic(), a.x, a.y, a.z)
+        elif self.fusion is not None:
+            pass                                       # the EKF needs the gyro all run
         elif self.floor is not None and self.floor_source != 'level' and len(self.imu_acc) == self.imu_acc.maxlen:
             self.destroy_subscription(self.imu_sub)    # only needed at the start (calibration)
 
@@ -980,7 +1092,11 @@ class MissionNode(Node):
             self.get_logger().warn(f'TF {frame}->{self.odom_frame} unavailable: {err}', throttle_duration_sec=5.0)
             return None, None
         tr = tf.transform.translation
-        return quat_to_matrix(tf.transform.rotation), np.array([tr.x, tr.y, tr.z])
+        R, t = quat_to_matrix(tf.transform.rotation), np.array([tr.x, tr.y, tr.z])
+        C = self.pose_corr
+        if C is not None and self.pose_ekf == 'drive':
+            R, t = apply_correction(C, R, t)       # same correction as the car's pose: targets stay consistent
+        return R, t
 
     # ------------------------------------------------------------------ mission logic
     def update_speed_estimate(self):
@@ -1006,9 +1122,51 @@ class MissionNode(Node):
                                     throttle_duration_sec=5.0)
             self.send(0.0, 0.0)
 
+    def step_ekf(self) -> bool:
+        """RTAB-Map corrections into the EKF, its log line, and in 'drive' the pose. False = hold the car still."""
+        f = self.fusion
+        if f is None:
+            return True
+        try:
+            if self.pose_source == 'tf' and self.odom_frame != self.ekf_odom_frame and self.raw_pose is not None:
+                try:
+                    tf = self.tf_buffer.lookup_transform(self.odom_frame, self.ekf_odom_frame, Time())
+                except Exception:  # noqa: BLE001 - no map -> odom yet (RTAB-Map starting)
+                    tf = None
+                if tf is not None:
+                    tr = tf.transform.translation
+                    res = f.on_map_correction((tr.x, tr.y, yaw_from_quat(tf.transform.rotation)), self.raw_pose)
+                    if res in ('rejected', 'forced'):
+                        self.get_logger().warn(f'EKF: RTAB-Map fix {res} (pose {self.raw_pose[0]:.2f}, '
+                                               f'{self.raw_pose[1]:.2f}; filter {f.ekf.pose[0]:.2f}, {f.ekf.pose[1]:.2f})')
+            now = time.monotonic()
+            if f.ekf.initialised and self.ekf_log_period > 0 and now - self.last_ekf_log >= self.ekf_log_period:
+                self.last_ekf_log = now
+                self.get_logger().info(f'{f.summary(self.raw_pose)} [{self.pose_ekf}]')
+            if self.pose_ekf != 'drive' or not f.ekf.initialised:
+                return True
+            self.pose = f.ekf.pose
+            if self.raw_pose is not None:
+                self.pose_corr = correction(self.pose, self.raw_pose)
+            stale = self.last_odom_rx is None or now - self.last_odom_rx > 0.5
+            if (f.lost() or stale) and self.state in ('SEARCH', 'EXIT', 'EXIT_PENDING'):
+                self.get_logger().warn('EKF: ZED odometry ' + ('stale' if stale else 'rejected') +
+                                       ' for too long: holding still until it recovers', throttle_duration_sec=2.0)
+                return False
+            return True
+        except Exception as e:  # noqa: BLE001 - fall back to the raw pose, never end the run
+            self.get_logger().error(f'pose EKF failed: {e!r}: using the raw pose', throttle_duration_sec=5.0)
+            if self.pose_ekf == 'drive':
+                self.pose, self.pose_corr = self.raw_pose, None
+            return True
+
     def control_step(self):
         if self.pose_source == 'tf':
             self.update_pose_from_tf()
+        ekf_ok = self.step_ekf()
+        if self.odom_jump is not None and self.pose_ekf == 'drive':
+            self.get_logger().warn(f'ZED odometry jumped {self.odom_jump:.1f} m: the EKF drops that step, driving on')
+            self.odom_jump = None
         if self.odom_jump is not None and self.state != 'DONE':
             self.finish(f'ZED odometry jumped {self.odom_jump:.1f} m between two messages - tracking lost '
                         f'(camera against a wall?), stopping (pose_jump_stop)')
@@ -1072,12 +1230,15 @@ class MissionNode(Node):
                 self.start_exit(f'all {self.num_targets} targets found')
             elif t > self.search_time_limit:
                 self.start_exit('search time limit')
-            elif self.wp_index >= len(self.route):
+            elif self.wp_index >= len(self.route) and not self.try_extra_search(t):
                 self.start_exit('search route complete')
         if self.state == 'EXIT_PENDING':
             self.start_exit('retry')
 
         if self.state in ('SEARCH', 'EXIT', 'EXIT_PENDING'):
+            if not ekf_ok:
+                self.send(0.0, 0.0)
+                return
             self.follow_route()
 
     # ------------------------------------------------------------------ time budget
@@ -1089,15 +1250,17 @@ class MissionNode(Node):
             return min(self.nominal_speed, max(0.05, self.dist_travelled / t))
         return self.nominal_speed
 
-    def exit_distance(self) -> float:
-        """Driving distance to the exit; if its colour is unknown yet, to the farthest possible one."""
+    def exit_distance(self, from_xy=None) -> float:
+        """Driving distance to the exit from the car (or from `from_xy`, map frame); if the exit colour is unknown
+        yet, to the farthest possible one."""
         zones = [self.exit_color] if self.exit_color else [z for z in ZONES if z != self.start_zone]
-        here_arena = self.arena_pose()[:2]
+        xy = tuple(from_xy) if from_xy is not None else tuple(self.pose[:2])
+        here_arena = self.arena.odom_to_arena(*xy)[:2] if from_xy is not None else self.arena_pose()[:2]
         dists = []
         for z in zones:
             d = None
             if z in self.zone_dist and self.cov_grid is not None:
-                d = field_distance(self.cov_grid, self.zone_dist[z], self.pose[:2])
+                d = field_distance(self.cov_grid, self.zone_dist[z], xy)
             dists.append(d if d is not None else 1.4 * math.dist(here_arena, self.zones[z]))
         return max(dists)
 

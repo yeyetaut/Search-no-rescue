@@ -26,6 +26,23 @@ RTAB-Map (pre-built map) ─► /map ─► coverage route + A* ──┘       
 | `exit_star.py` | our HW4 star detector: coloured 5-pointed star on the SAFE poster, latched after 5 sightings |
 | `targets/` | the 15 reference posters (from the HW4 brief's link), downscaled; installed with the package |
 | `mission_node.py` | WAIT → SEARCH → EXIT → DONE state machine, ROS I/O |
+| `pose_ekf.py` | EKF for the pose: ZED odometry + gyro + RTAB-Map fixes (`pose_ekf: off / shadow / drive`) |
+| `semantic_map.py` | the map with the targets on it, saved for the on-board-SLAM bonus |
+| `launch_args.py`, `loop_timing.py`, `tuning.py` | per-run launch arguments, the `Timing:` log line, the heading PID |
+
+**Tools run on the car** (`ros2 run sar_mission <name>`; none of them drives except `drive_test`):
+
+| Tool | For |
+|---|---|
+| `camera_check` | camera height and tilt from the floor, before mapping |
+| `odom_cov` | ZED odometry with a realistic covariance for RTAB-Map (started by `live_slam.launch.py`) |
+| `map_watch`, `map_check` | advice while mapping by hand; a saved map's nodes, loop closures and jumps |
+| `obstacle_test`, `range_test`, `jolt_watch` | obstacle distances, poster recognition range, impact threshold |
+| `tape_test` | ZED distance vs a tape (with and without the region of interest) |
+| `check_perception`, `drive_test`, `yolo_export` | detector on live images; driving tests for the PIDs; YOLO to TensorRT |
+
+Other folders: `config/` (`mission.yaml` for every run; `live_slam.yaml`, `premap.yaml` on top; `zed_mapping*.yaml`
+for the ZED), `launch/`, `scripts/` (`manual_map.sh`, `zed_roi_check.sh`), `rviz/`, `test/` (no ROS needed).
 
 ## Build (on the car)
 
@@ -94,9 +111,10 @@ Start with the car in the start zone, where it will start the real run, facing t
 ros2 launch zed_wrapper zed_camera.launch.py camera_model:=zed2
 remote_control
 ros2 launch car_control car_control.launch.py
+ros2 run sar_mission odom_cov                     # ZED odom with a realistic covariance -> /zed/odom_cov
 ros2 launch zed_wrapper rtabmap.launch.py \
   rgb_topic:=/zed/zed_node/rgb/image_rect_color depth_topic:=/zed/zed_node/depth/depth_registered \
-  camera_info_topic:=/zed/zed_node/rgb/camera_info odom_topic:=/zed/zed_node/odom \
+  camera_info_topic:=/zed/zed_node/rgb/camera_info odom_topic:=/zed/odom_cov \
   visual_odometry:=false frame_id:=zed_camera_link approx_sync:=true wait_imu_to_init:=true \
   rgbd_sync:=true approx_rgbd_sync:=true imu_topic:=/zed/zed_node/imu/data qos:=0 rviz:=true rtabmapviz:=false
 ```
@@ -127,8 +145,10 @@ has moved. Details: [docs/depth-fixes-2026-12-04](../docs/depth-fixes-2026-12-04
 ros2 launch zed_wrapper zed_camera.launch.py camera_model:=zed2
 remote_control                                    # then press reset on the Arduino
 ros2 launch car_control car_control.launch.py     # motor power ON
+ros2 run sar_mission odom_cov                     # needed: with the raw ZED odom RTAB-Map can reject relocalisations (7 Dec)
 ros2 launch zed_wrapper rtabmap.launch.py localization:=true database_path:=$HOME/arena_map.db \
   initial_pose:="0 0 0 0 0 0" <same remaining arguments as step 1>
+# initial_pose = the car's start pose in the MAP frame: "0 0 0 ..." only if it starts where the map started
 ros2 launch sar_mission mission.launch.py start_zone:=green start_yaw_deg:=999.0 \
   answer_start_x:=0.0 answer_start_y:=0.0 answer_start_yaw_deg:=0.0
 ```

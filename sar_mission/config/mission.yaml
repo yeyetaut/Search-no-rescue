@@ -51,6 +51,16 @@ sar_mission:
     pose_source: tf              # tf: pose from TF odom_frame -> base_frame (RTAB-Map localization)
     odom_frame: map              #     use 'odom' + pose_source: odom to run on raw ZED odometry
     base_frame: zed_camera_link
+    # pose EKF (sar_mission/pose_ekf.py): ZED odometry steps + ZED gyro + RTAB-Map corrections.
+    # shadow: runs and logs 'EKF differs from the raw pose by ...' every 5 s, the car drives on the raw pose.
+    # drive:  the car drives on it (heading held by the gyro in fast spins, ZED jumps rejected, map corrections
+    #         blended in). Switch only after shadow logs from the car look right. off: not run.
+    pose_ekf: shadow
+    ekf_odom_frame: odom         # the ZED's odometry frame (RTAB-Map publishes map -> odom)
+    ekf_hold_after: 1.0          # drive: s of rejected ZED odometry before the car holds still
+    ekf_loc_pos_std: 0.10        # m: lower = follows RTAB-Map's corrections faster (and jumpier)
+    ekf_loc_yaw_std_deg: 3.0
+    ekf_odom_v_rel: 0.15         # ZED speed error, relative (it under-measured up to 20 % on the court)
     odom_topic: /zed/zed_node/odom
     # prebuilt: /map was recorded before the run (RTAB-Map localization)
     # live:     /map is built during this run (RTAB-Map SLAM) - see config/live_slam.yaml and
@@ -95,6 +105,18 @@ sar_mission:
     early_exit_when_all_found: true  # leave once num_targets standees are confirmed and the exit sign is known,
     early_exit_after: 300.0      #   but not to arrive before this (s): until 5 min an earlier exit earns nothing
     num_targets: 12
+    # Search more or exit? When the search route is done and targets are still missing, the car plans a stretch
+    # (up to extra_search_chunk s) over ground it hasn't seen and takes it only if the points it expects to find
+    # beat the exit-time points it costs (v2: a target = 6.67 pts; after 5 min the exit loses 1 pt per 30 s).
+    # It logs 'Extra search: ... +x pts expected vs -y pts exit time'. The exit time budget above still wins.
+    extra_search: true
+    extra_search_chunk: 120.0    # s per stretch, then it decides again
+    target_detect_prob: 0.8      # chance a target the camera sees gets reported (from range_test: lower = less
+                                 #   trust that missed targets are on unseen ground)
+    points_per_target: 6.67      # class 3.33 + position 3.33
+    extra_search_min_net: 0.5    # it must come out ahead by this many points
+    time_points_full_until: 300.0  # run clock (s): full exit-time points until here
+    time_points: 20.0
     fallback_exit_color: ''      # colour to use if the sign is never seen ('' = nearest other zone)
 
     # ---------------- obstacle avoidance (depth camera)

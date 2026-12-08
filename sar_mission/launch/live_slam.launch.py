@@ -18,6 +18,11 @@ map_watch logs when to stop, turn slower or back off from a wall; rviz shows the
 (config rviz/mapping.rviz). See docs/manual-mapping-2026-12-04.
 
 Pre-mapping drive (the car drives a fixed loop, the database becomes the pre-built map): see config/premap.yaml.
+
+Localisation in a pre-built map (8 Dec): localization:=true database_path:=<a COPY of the map> loads the map instead
+of wiping it and only localises in it (RTAB-Map's Mem/IncrementalMemory false). Use the same odom_source as the map
+was built with. initial_pose:="x y z roll pitch yaw" (map frame) sets where it starts; empty = the map's last pose,
+until it recognises the place.
 """
 
 import os
@@ -34,14 +39,20 @@ from launch_ros.actions import Node
 from sar_mission.launch_args import RUN_ARGS, run_params, run_params_file
 
 
-def rtabmap_args(camera_height: float) -> str:
+def rtabmap_args(camera_height: float, closure_max_error: float = 3.0, priors: bool = False,
+                 fresh_db: bool = True) -> str:
     """RTAB-Map parameters for mapping a flat indoor arena with the ZED only (no LiDAR).
 
     Grid heights are relative to frame_id (zed_camera_link), so the floor is at -camera_height.
+    closure_max_error: RGBD/OptimizeMaxError, how many standard deviations a loop closure may stretch the graph
+    before it is thrown out as wrong. RTAB-Map's 3 rejected most closures while driving on 8 Dec (0.5 m of drift
+    against ~5 cm per node); they were accepted only when the car stood still. priors: use pose priors (the corner
+    zones sent by ref_point) in the graph optimisation. fresh_db False: add to an existing database (a new session that
+    RTAB-Map joins to the old one when it recognises a place, e.g. a second lap started from the same start box).
     """
     floor = -camera_height
     return ' '.join([
-        '--delete_db_on_start',                          # a fresh map every run (the bonus rule)
+        *(['--delete_db_on_start'] if fresh_db else []),  # a fresh map every run (the bonus rule); never when localising
         '--Reg/Force3DoF true',                          # flat floor: x, y, yaw only
         '--Grid/FromDepth true',                         # 2D occupancy grid from the ZED depth image
         '--Grid/RangeMax 4.0',                           # ZED depth past ~4 m is too noisy for the grid
@@ -55,6 +66,8 @@ def rtabmap_args(camera_height: float) -> str:
         '--Mem/ImagePreDecimation 2',
         '--Kp/MaxFeatures 400',
         '--Vis/MaxFeatures 600',
+        f'--RGBD/OptimizeMaxError {closure_max_error:g}',
+        *(['--Optimizer/PriorsIgnored false'] if priors else []),
     ])
 
 
@@ -64,17 +77,42 @@ def launch_setup(context):
     os.makedirs(os.path.dirname(db), exist_ok=True)
     zed_rtabmap = os.path.join(get_package_share_directory('zed_wrapper'), 'launch', 'rtabmap.launch.py')
     share = get_package_share_directory('sar_mission')
+    ekf = get('odom_source') == 'ekf'
+    localization = get('localization').lower() == 'true'
+    if get('odom_source') not in ('zed', 'ekf'):
+        raise RuntimeError(f"odom_source must be zed or ekf, not {get('odom_source')!r}")
     return [
+        Node(                                           # /zed/zed_node/odom -> /zed/odom_cov (3 cm / 2 deg per node)
+            package='sar_mission',
+            executable='odom_cov',
+            name='odom_cov',
+            output='screen',
+            condition=UnlessCondition(str(ekf)),
+        ),
+        Node(                                           # ZED odometry + gyro -> EKF -> /ekf/odom (8 Dec)
+            package='sar_mission',
+            executable='ekf_odom',
+            name='ekf_odom',
+            output='screen',
+            parameters=[{'zed_scale': float(get('zed_scale'))}],
+            condition=IfCondition(str(ekf)),
+        ),
         IncludeLaunchDescription(
             PythonLaunchDescriptionSource(zed_rtabmap),
             launch_arguments={
-                'localization': 'false',                 # SLAM: build the map, don't load one
+                # SLAM builds the map; localization loads database_path and only localises in it
+                'localization': str(localization).lower(),
                 'database_path': db,
-                'rtabmap_args': rtabmap_args(float(get('camera_height'))),
+                **({'initial_pose': get('initial_pose')} if localization and get('initial_pose') else {}),
+                'rtabmap_args': rtabmap_args(float(get('camera_height')), float(get('closure_max_error')),
+                                             get('priors').lower() == 'true',
+                                             get('fresh_db').lower() == 'true' and not localization),
                 'rgb_topic': '/zed/zed_node/rgb/image_rect_color',
                 'depth_topic': '/zed/zed_node/depth/depth_registered',
                 'camera_info_topic': '/zed/zed_node/rgb/camera_info',
-                'odom_topic': '/zed/zed_node/odom',
+                # the ZED odometry with a realistic covariance (odom_cov above). The ZED's own ~0.2 mm made RTAB-Map
+                # reject every loop closure on 7 Dec (docs/premap-2026-12-07)
+                'odom_topic': '/ekf/odom' if ekf else '/zed/odom_cov',
                 'visual_odometry': 'false',              # ZED visual-inertial odometry is better than RTAB-Map's
                 'frame_id': 'zed_camera_link',
                 'approx_sync': 'true',
@@ -129,5 +167,19 @@ def generate_launch_description():
         DeclareLaunchArgument('camera_height', default_value='0.15', description='ZED lens height above the floor (m), as camera_height in mission.yaml'),
         DeclareLaunchArgument('database_path', default_value=f'~/sar_reports/live_map_{stamp}.db',
                               description='RTAB-Map database for this run (kept as proof of the on-board map)'),
+        DeclareLaunchArgument('odom_source', default_value='zed',
+                              description='zed: the ZED odometry (via odom_cov); ekf: the pose EKF, ZED + gyro (ekf_odom)'),
+        DeclareLaunchArgument('zed_scale', default_value='1.0', description='ekf only: ZED distance scale'),
+        DeclareLaunchArgument('closure_max_error', default_value='3.0',
+                              description='RGBD/OptimizeMaxError (std devs); 8 lets closures through while driving'),
+        DeclareLaunchArgument('fresh_db', default_value='true',
+                              description='false: continue an existing database_path (another lap, a new session)'),
+        DeclareLaunchArgument('localization', default_value='false',
+                              description='true: load database_path (use a copy) and localise in it, no new map'),
+        DeclareLaunchArgument('initial_pose', default_value='',
+                              description='localization only: "x y z roll pitch yaw" in the map frame; '
+                                          'empty = the map\'s last pose until a place is recognised'),
+        DeclareLaunchArgument('priors', default_value='false',
+                              description='true: corner-zone fixes from ref_point pin the map to the court'),
         OpaqueFunction(function=launch_setup),
     ])

@@ -94,6 +94,7 @@ class CoveragePlan:
     covered_fraction: float = 0.0
     length_m: float = 0.0
     est_time_s: float = 0.0
+    start_fraction: float = 0.0     # of the search area already seen before this plan (mid-run re-plans)
 
     def waypoints(self) -> List[Point]:
         return [w for v in self.viewpoints for w in v.waypoints()]
@@ -187,6 +188,59 @@ def field_distance(grid: CoverageGrid, D: np.ndarray, p: Point, search_cells: in
 def exit_time_needed(dist_m: float, speed: float, safety: float = 1.5, margin: float = 60.0) -> float:
     """Seconds to keep in reserve for driving `dist_m` to the exit."""
     return dist_m / max(speed, 0.05) * safety + margin
+
+
+# ---------------------------------------------------------------- search more or exit?
+def expected_new_targets(missing: int, seen_before: float, seen_after: float, detect_prob: float = 0.8) -> float:
+    """Targets a stretch of extra search is expected to find, if it takes the search area seen from
+    `seen_before` to `seen_after` (fractions).
+
+    An unfound target is either on ground not seen yet, or on seen ground but missed (the detector finds a
+    target it sees with detect_prob). With targets spread evenly, the chance it's on the new ground is
+    new / (unseen + seen * (1 - detect_prob)), and then it's found with detect_prob.
+    """
+    if missing <= 0:
+        return 0.0
+    pd = min(max(detect_prob, 0.0), 1.0)
+    unseen = min(max(1.0 - seen_before, 0.0), 1.0)
+    new = min(max(seen_after - seen_before, 0.0), unseen)
+    where = unseen + (1.0 - unseen) * (1.0 - pd)
+    if where <= 0.0:
+        return 0.0
+    return missing * new / where * pd
+
+
+def time_points_lost(arrive_now: float, extra_s: float, full_until: float = 300.0, tmax: float = 600.0,
+                     points: float = 20.0, at_tmax: float = 0.5) -> float:
+    """Exit-time points lost by arriving extra_s later than arrive_now (s of run clock). v2 rules: full
+    `points` up to full_until, then linear down to points * at_tmax at tmax (1 point per 30 s)."""
+    rate = points * (1.0 - at_tmax) / max(1e-6, tmax - full_until)
+
+    def late(a):
+        return max(0.0, min(a, tmax) - full_until)
+    return rate * (late(arrive_now + max(0.0, extra_s)) - late(arrive_now))
+
+
+
+def extra_search_budget(t: float, chunk: float, exit_deadline: float, exit_need: float,
+                        search_time_limit: float) -> float:
+    """Seconds an extra-search stretch may take: one chunk, no later than the exit budget allows, and no later
+    than search_time_limit (the control loop starts the exit there, so coverage past it would never be driven)."""
+    return min(chunk, exit_deadline - t - exit_need, search_time_limit - t)
+
+
+def extra_search_cost(t: float, extra_s: float, exit_now_s: float, exit_after_s: float,
+                      full_until: float = 300.0, tmax: float = 600.0, points: float = 20.0,
+                      time_shift: float = 0.0) -> float:
+    """Exit-time points an extra-search stretch costs.
+
+    t: launch clock now. extra_s: the stretch's driving time. exit_now_s / exit_after_s: exit drive time from here /
+    from the stretch's last waypoint. The arrival moves from t + exit_now_s by extra_s plus however much longer the
+    exit drive gets (a stretch to the far side makes it longer; never counted as shorter than 0 extra).
+    time_shift: s of the session already used before this launch (tmax - time_available after a restart). The
+    points clock is the session clock, so its 5-min and 10-min marks come that much earlier on the launch clock."""
+    delay = max(0.0, extra_s + exit_after_s - exit_now_s)
+    return time_points_lost(t + exit_now_s, delay, full_until - time_shift, tmax - time_shift, points)
 
 
 # ---------------------------------------------------------------- visibility
@@ -511,9 +565,11 @@ def plan_coverage(planner: GridPlanner, start: Point, start_yaw: float, region_f
 
     if not use_lanes:
         covered = fresh()
+        f0 = float(frac(covered))
         fill, fill_len = gap_fill(covered, start, start_yaw, p.search_budget_s)
         return CoveragePlan(viewpoints=fill, area_m2=plan.area_m2, covered_fraction=float(frac(covered)),
-                            length_m=fill_len, est_time_s=fill_len / p.speed + len(fill) * p.pause)
+                            length_m=fill_len, est_time_s=fill_len / p.speed + len(fill) * p.pause,
+                            start_fraction=f0)
 
     # --- lanes (both orientations, each spacing), simulated on the map with A* detours, then gap filling.
     # Keep the plan that fits the time budget with the best coverage (to 1 %), then the fastest.

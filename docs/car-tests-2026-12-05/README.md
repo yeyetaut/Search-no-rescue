@@ -122,3 +122,9 @@ ros2 launch sar_mission live_slam.launch.py start_zone:=<colour> \
   restart every deadline moves earlier so the car is in the exit zone before the session ends.
 - Each launch starts an empty answer file (`~/sar_reports/answers.csv`); the previous one is kept as `answers_<time>.csv`.
 - The map for the bonus is also saved as `~/sar_reports/semantic_map_latest.*` (live mode only).
+- **Search more or exit:** when the search route is done and targets are still missing, the car plans up to 2 min
+  more over ground it hasn't seen. It goes only if the targets it expects to find (6.67 pts each) are worth more
+  than the exit-time points it loses (1 pt per 30 s after 5 min). Before 5 min the time is free, so it always goes.
+  Look for `Extra search: 8/12 found, seen 70% -> 90% ... +8.1 pts expected vs -2.4 pts exit time -> searching on`.
+  The 9-min exit deadline still wins. `target_detect_prob` (0.8) comes from the range test: if the detector
+  misses a lot in view, lower it, and the car will trust less that the missing targets are on unseen ground.
