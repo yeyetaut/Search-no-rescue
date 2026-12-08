@@ -309,6 +309,13 @@ class MissionNode(Node):
         self.lost_phase = None                                   # ('wait' | 'creep', until)
         self.lm_logged = 0
         self.last_fstate = 0.0
+        # standees as landmarks: each confirmed poster target becomes an upright board (standee_width x
+        # standee_height, facing where it was seen from) in the skyline's height map, here (lost check) and in
+        # zone_fix (/sar/learned_boards). They don't move during a run.
+        self.learn_standees = P('learn_standees', True)
+        self.standee_size = (P('standee_width', 0.4), P('standee_height', 1.0))
+        self.boards, self.hm_live = [], None
+        self.boards_pub = self.create_publisher(String, '/sar/learned_boards', 10)
         if self.fusion is not None and P('landmarks', True):
             self.lm = LandmarkFusion(self.fusion.ekf)
             self.fusion.followers = lambda: [h.ekf for h in self.lm.hyps]
@@ -1296,7 +1303,7 @@ class MissionNode(Node):
             t_img, obs, K, floor = obs_from_json(msg.data)
             if obs.n_valid < 30:
                 return
-            scorer = scorer_for(self.hm, obs, K, floor, self.lm.hist, t_img)
+            scorer = scorer_for(self.hm_live or self.hm, obs, K, floor, self.lm.hist, t_img)
             if scorer is None:
                 return
             res = self.lm.skyline_mismatch(scorer, self.fusion.ekf.t)
@@ -1980,10 +1987,41 @@ class MissionNode(Node):
                                                       f'{math.degrees(self.answer_start[2]):.0f} deg')
 
     @guarded
+    def standee_boards(self) -> list:
+        """Confirmed poster targets as boards for the skyline height map: (x, y, facing, width, height) in the pose
+        (map) frame. The registry's facing is in the arena frame: turned back by the arena rotation."""
+        out = []
+        with self.registry_lock:
+            for t in self.registry.targets:
+                if t.n_obs < self.registry.min_obs or t.map_x is None:
+                    continue
+                f = t.facing()
+                if f is None:
+                    continue
+                out.append((round(float(t.map_x), 2), round(float(t.map_y), 2),
+                            round(wrap_angle(f - self.arena.theta), 2), *self.standee_size))
+        return out
+
+    def update_boards(self):
+        if not self.learn_standees or self.lm is None:
+            return
+        b = self.standee_boards()
+        if b != self.boards:
+            self.boards = b
+            if self.hm is not None:
+                from sar_mission.skyline import add_boards
+                self.hm_live = add_boards(self.hm, b) if b else None
+            self.get_logger().info(f'LOCALISATION standees in the skyline map: {len(b)} '
+                                   + ' '.join(f'({x:+.2f}, {y:+.2f})' for x, y, *_ in b))
+        self.boards_pub.publish(String(data=json.dumps(self.boards)))
+
     def publish_report(self):
+        self.update_boards()
         if self.t0 is None:
             if self.arena_anchored:
                 self.publish_markers([])  # not started (or drive: false): show the route on the map anyway
+            if self.perception_in_wait:   # localisation test: targets for loc_viz (no report / answer files)
+                self.report_pub.publish(String(data=self.report_json()))
             return
         js = self.report_json()
         self.report_pub.publish(String(data=js))

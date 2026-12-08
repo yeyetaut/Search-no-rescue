@@ -135,8 +135,10 @@ class ZoneFix(Node):
             self.obs_pub = self.create_publisher(String, '/sar/skyline_obs', 10)
             self.create_subscription(String, '/sar/fusion_state', self.on_fstate, 10)
             self.create_subscription(String, '/sar/detections', self.on_dets, 10)
+            self.create_subscription(String, '/sar/learned_boards', self.on_boards, 5)
         self.dets = []                                         # recent (stamp, [(x0, x1), ...]) poster boxes
         self.hm = None
+        self.hm_live, self.boards = None, []                   # + the standees the mission has placed
         if self.use_skyline:
             from sar_mission.skyline import load_heightmap
             try:
@@ -164,6 +166,17 @@ class ZoneFix(Node):
             self.dets = ([(float(d['t']), boxes)] + self.dets)[:10]
         except (ValueError, KeyError, TypeError):
             pass
+
+    def on_boards(self, m):
+        try:
+            b = [tuple(map(float, v)) for v in json.loads(m.data)]
+        except (ValueError, TypeError):
+            return
+        if b != self.boards and self.hm is not None:
+            from sar_mission.skyline import add_boards
+            self.boards = b
+            self.hm_live = add_boards(self.hm, b) if b else None
+            self.get_logger().info(f'skyline map: {len(b)} standees added')
 
     def on_fstate(self, m):
         try:
@@ -221,7 +234,7 @@ class ZoneFix(Node):
                 seeds = [tuple(pr[:3])] + ([tuple(h[:3]) for h in pr[5][:2]] if pr[4] else [])
                 found, notes = [], []
                 for sd in seeds:
-                    r = search(self.hm, obs, sd, K, self.floor)
+                    r = search(self.hm_live or self.hm, obs, sd, K, self.floor)
                     ok, why = skyline_ok(r)
                     notes.append(why if not ok else f"({r['x']:+.2f}, {r['y']:+.2f}) yaw {math.degrees(r['yaw']):+.0f} "
                                                     f"{r['score']:.1f} px vs {r['runner_up']:.1f}")

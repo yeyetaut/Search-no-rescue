@@ -101,3 +101,24 @@ def test_unmapped_things_are_forgiven_one_way_and_masked():
     assert np.isnan(inlier_fraction(all_hidden, up_exp, row_exp)[0])                # no verdict
     m, k = mask_columns(obs, [(100.0, 200.0)])
     assert k == int(((obs.u >= 70) & (obs.u <= 230)).sum()) and np.isnan(m.row[(obs.u > 100) & (obs.u < 200)]).all()
+
+
+def test_add_boards_places_an_upright_board_where_it_faces():
+    from sar_mission.skyline import add_boards
+    hm = box_court()
+    b = add_boards(hm, [(-1.0, -1.5, 0.0, 0.6, 1.5)])         # faces +x: the board runs along y
+    h = lambda x, y: float(b.heights(np.array([x]), np.array([y]))[0])  # noqa: E731
+    assert h(-1.0, -1.5) == 1.5 and h(-1.0, -1.25) == 1.5 and h(-1.0, -1.85) < 0.1   # 0.6 m along y
+    assert h(-0.85, -1.5) < 0.1                                                        # thin across
+    assert float(hm.heights(np.array([-1.0]), np.array([-1.5]))[0]) == 0.0           # the original is untouched
+    # the camera sees it: a column looking at it is 'up' now
+    up, _ = expected(b, np.array([[-2.0, -1.5, 0.0]]), np.array([0.0]), K, FLOOR)
+    assert up[0, 0]
+
+
+def test_target_facing_points_to_where_it_was_seen_from():
+    from sar_mission.targets import TargetRegistry
+    reg = TargetRegistry()
+    for sx, sy in ((2.0, 0.2), (2.0, -0.2), (1.8, 0.0)):
+        reg.add('SAFE', 0.9, 0.0, 0.0, 0.0, map_x=0.0, map_y=0.0, seen_from=(sx, sy))
+    assert abs(reg.targets[0].facing()) < 0.05

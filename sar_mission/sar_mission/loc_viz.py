@@ -102,6 +102,7 @@ class Renderer:
         self.gallery = deque(maxlen=8)       # (tile, label, score, dist, t, note)
         self.frame = None                    # (bgr, dets, t)
         self.targets: List[dict] = []
+        self.boards: List[Sequence[float]] = []      # standees in the skyline map (x, y, facing, width, height)
         self.expected: List[dict] = []
         self.counts = dict(frames_with_posters=0, detections=0)
 
@@ -151,6 +152,12 @@ class Renderer:
             c = FIX_BGR.get(kind, (120, 120, 120))
             c = tuple(int(v + (235 - v) * min(age / 30, 1)) for v in c)
             cv2.circle(m, self.px(x, y), 3 if n == 1 else 2, c, -1)
+        # standees placed in the skyline map: a thick line, a tick towards its face
+        for bx, by, byaw, bw, _ in self.boards:
+            dx, dy = -math.sin(byaw) * bw / 2, math.cos(byaw) * bw / 2
+            cv2.line(m, self.px(bx - dx, by - dy), self.px(bx + dx, by + dy), (90, 60, 30), 4)
+            cv2.line(m, self.px(bx, by), self.px(bx + 0.15 * math.cos(byaw), by + 0.15 * math.sin(byaw)),
+                     (90, 60, 30), 1)
         # poster sightings
         for t, label, x, y in self.sightings:
             cv2.circle(m, self.px(x, y), 2, class_bgr(label), -1)
@@ -294,6 +301,7 @@ def main():
             self.create_subscription(String, '/sar/fusion_state', self.on_fstate, 10)
             self.create_subscription(String, '/sar/landmark_fix', self.on_fix, 20)
             self.create_subscription(String, '/sar/report', self.on_report, 5)
+            self.create_subscription(String, '/sar/learned_boards', self.on_boards, 5)
             self.create_subscription(PoseWithCovarianceStamped, '/amcl_pose', self.on_amcl,
                                      QoSProfile(depth=5, durability=DurabilityPolicy.TRANSIENT_LOCAL,
                                                 reliability=ReliabilityPolicy.RELIABLE))
@@ -355,6 +363,12 @@ def main():
             try:
                 self.r.targets = json.loads(m.data).get('targets', [])
             except ValueError:
+                pass
+
+        def on_boards(self, m):
+            try:
+                self.r.boards = [tuple(map(float, v)) for v in json.loads(m.data)]
+            except (ValueError, TypeError):
                 pass
 
         def on_amcl(self, m):

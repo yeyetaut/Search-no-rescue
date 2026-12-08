@@ -46,6 +46,30 @@ class HeightMap:
         return out
 
 
+def add_boards(hm: HeightMap, boards: Sequence[Sequence[float]], thickness: float = 0.08) -> HeightMap:
+    """A copy of the height map with upright boards added: (x, y, facing_yaw, width, height) each, facing_yaw = the
+    direction the board's face points (its normal). Used for the standees the mission has recognised posters on:
+    they don't move during a run, so once placed they are landmarks instead of clutter (8 Dec). Walls and scanned
+    obstacles are kept where taller."""
+    H = hm.H.copy()
+    ny, nx = H.shape
+    for x, y, yaw, w, h in boards:
+        r = 0.5 * math.hypot(w, thickness) + hm.res
+        i0, i1 = max(0, int((x - r - hm.x0) / hm.res)), min(nx, int((x + r - hm.x0) / hm.res) + 1)
+        j0, j1 = max(0, int((y - r - hm.y0) / hm.res)), min(ny, int((y + r - hm.y0) / hm.res) + 1)
+        if i0 >= i1 or j0 >= j1:
+            continue
+        cx = hm.x0 + (np.arange(i0, i1) + 0.5) * hm.res - x
+        cy = hm.y0 + (np.arange(j0, j1) + 0.5) * hm.res - y
+        X, Y = np.meshgrid(cx, cy)
+        across = X * math.cos(yaw) + Y * math.sin(yaw)          # along the normal
+        along = -X * math.sin(yaw) + Y * math.cos(yaw)          # along the board
+        cell = (np.abs(along) <= w / 2) & (np.abs(across) <= max(thickness, hm.res) / 2)
+        sub = H[j0:j1, i0:i1]
+        sub[cell] = np.maximum(sub[cell], h)
+    return HeightMap(H, hm.res, hm.x0, hm.y0)
+
+
 def load_heightmap(path: str = '') -> HeightMap:
     if not path:
         path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'config',

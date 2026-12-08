@@ -91,7 +91,7 @@ def run(views, route_file, scenarios):
     from sar_mission.depth_scan import FloorPlane
     from sar_mission.landmark_fusion import Fix, LandmarkFusion, LostParams, compose, relative
     from sar_mission.pose_ekf import X, Y, YAW, PoseEKF, wrap
-    from sar_mission.skyline import expected, inlier_fraction, observe, score, search, skyline_ok
+    from sar_mission.skyline import add_boards, expected, inlier_fraction, observe, score, search, skyline_ok
 
     route = json.load(open(route_file))
     cam = json.load(open(os.path.join(views, 'cam.json')))
@@ -117,8 +117,19 @@ def run(views, route_file, scenarios):
           f'{sum(len(s) >= 2 for s in sightings)}; skyline mismatch at the true pose: median '
           f'{np.median(sky_at_truth):.1f} px, p90 {np.percentile(sky_at_truth, 90):.1f}, max {sky_at_truth.max():.1f}')
 
+    # LEARN=standees.json: the standees become boards in the skyline map once 'seen' (truth within 2.5 m and 40 deg of
+    # the view), placed with the registry's typical errors (BOARD_POS_SD m, BOARD_YAW_SD deg) at the guessed size
+    # (BOARD_W x BOARD_H), as mission_node.standee_boards() does from the recognised posters
+    learn = json.load(open(os.environ['LEARN'])) if os.environ.get('LEARN') else []
+    pos_sd, yaw_sd = float(os.environ.get('BOARD_POS_SD', 0.1)), math.radians(float(os.environ.get('BOARD_YAW_SD', 15)))
+    bw, bh = float(os.environ.get('BOARD_W', 0.6)), float(os.environ.get('BOARD_H', 1.5))
+
     def one(scenario, mode, seed=0):
         rng = np.random.default_rng(seed)
+        brng = np.random.default_rng(100 + seed)
+        noisy = [(sx + brng.normal(0, pos_sd), sy + brng.normal(0, pos_sd),
+                  math.radians(syaw) + math.pi / 2 + brng.normal(0, yaw_sd)) for sx, sy, _, _, syaw, _ in learn]
+        known, hm_cur = set(), [hm]
         scenario, _, at = scenario.partition('@')
         start = tuple(truth[0])
         if scenario == 'start_off':
@@ -155,6 +166,12 @@ def run(views, route_file, scenarios):
                 if scenario == 'jump' and mode != 'dead':
                     F.event('ZED tracking jump', t)
             F.tick(t)
+            for k, (sx, sy, _, _, _, _) in enumerate(learn):
+                d = math.hypot(sx - truth[i][0], sy - truth[i][1])
+                a = abs(wrap(math.atan2(sy - truth[i][1], sx - truth[i][0]) - truth[i][2]))
+                if k not in known and d < 2.5 and a < math.radians(40):
+                    known.add(k)
+                    hm_cur[0] = add_boards(hm, [(*noisy[j], bw, bh) for j in sorted(known)])
             if mode != 'dead':
                 # cones: fast, every frame, no delay
                 ss = sightings[i]
@@ -184,7 +201,7 @@ def run(views, route_file, scenarios):
                                           if F.lost else [])
                     found = []
                     for sd in seeds:
-                        r = search(hm, obs, sd, K, floor)
+                        r = search(hm_cur[0], obs, sd, K, floor)
                         if skyline_ok(r)[0] and not any(math.dist((r['x'], r['y']), q[:2]) < 0.1 for q in found):
                             found.append((r['x'], r['y'], r['yaw']))
                     then_main = F.pose()
@@ -196,9 +213,9 @@ def run(views, route_file, scenarios):
                         F.fix(Fix(t_img, 'skyline', found), t)
                     if then is not None and obs.n_valid >= 30:
                         back = relative(F.hist.q[-1][1], then)          # now -> image time, by the odometry
-                        def scorer(P, obs=obs, back=back):
+                        def scorer(P, obs=obs, back=back, hmc=hm_cur[0]):
                             Pt = np.array([compose(tuple(q), back) for q in P])
-                            return inlier_fraction(obs, *expected(hm, Pt, obs.bearing, K, floor))
+                            return inlier_fraction(obs, *expected(hmc, Pt, obs.bearing, K, floor))
                         F.skyline_mismatch(scorer, t)
             p = F.pose()
             errs.append((math.dist(p[:2], truth[i][:2]), abs(math.degrees(wrap(p[2] - truth[i][2])))))

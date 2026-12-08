@@ -70,6 +70,9 @@ sar_mission:
     heightmap_file: ''           # '' = config/arena_heightmap.npz (the skyline 'am I lost' check)
     amcl_reset_from_ekf: true    # EKF sure (sd < 0.15 m) and AMCL > 0.5 m / 15 deg off -> /initialpose
     amcl_reset_interval: 5.0
+    learn_standees: true         # confirmed poster targets -> boards in the skyline height map (landmarks)
+    standee_width: 0.4           # m: deliberately SMALLER than a standee (~0.6 x 1.5?): in the 8 Dec sim a board
+    standee_height: 1.0          # too small cost nothing, one too big (0.9 x 1.8) made it worse than none
     lost_look_around: true       # drive only: lost -> stop lost_wait s, then creep an arc lost_creep_time s, repeat
     lost_wait: 4.0
     lost_creep_time: 1.0

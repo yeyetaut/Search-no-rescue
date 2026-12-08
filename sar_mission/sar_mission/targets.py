@@ -52,6 +52,15 @@ class Target:
         if poster:
             self.posters[poster] += w
 
+    def facing(self) -> Optional[float]:
+        """Direction the poster faces (same frame as x, y): the mean direction from it to where it was seen from
+        (YOLO reads a poster from its front). None if never seen with a position."""
+        if not self.seen_from:
+            return None
+        ux = sum((sx - self.x) / max(1e-6, math.hypot(sx - self.x, sy - self.y)) for sx, sy in self.seen_from)
+        uy = sum((sy - self.y) / max(1e-6, math.hypot(sx - self.x, sy - self.y)) for sx, sy in self.seen_from)
+        return math.atan2(uy, ux) if math.hypot(ux, uy) > 1e-6 else None
+
     @property
     def label(self) -> str:
         return max(self.votes, key=self.votes.get)
