@@ -187,7 +187,8 @@ def run(a) -> None:
     det = make_detector(kind, targets_dir=targets_dir, min_score=P.get('min_match_score', 0.45),
                         yolo_model=os.path.expanduser(a.yolo_model or P.get('yolo_model', '')),
                         yolo_conf=P.get('yolo_conf', 0.5), yolo_imgsz=P.get('yolo_imgsz', 960),
-                        yolo_class_map=P.get('yolo_class_map', ['']), yolo_device=P.get('yolo_device', ''))
+                        yolo_class_map=P.get('yolo_class_map', ['']), yolo_device=P.get('yolo_device', ''),
+                        yolo_class_names=P.get('yolo_class_names', ['']))
     print(f'Detector: {det.describe()}')
 
     rclpy.init()

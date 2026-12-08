@@ -259,11 +259,14 @@ sar_mission:
     targets_dir: ''              # reference posters; '' = the package's installed targets/ folder
     min_match_score: 0.45        # matcher: verification score needed to accept a poster match (0..1)
     yolo_model: ''               # yolo: path to trained weights (.pt / .onnx / .engine), e.g. ~/models/posters.pt
+                                 #   .engine = TensorRT through yolo_trt.py (no torch needed; ~18 ms on the Xavier vs
+                                 #   4.6 s for the .pt on its CPU-only torch, 8 Dec). Build it with trtexec (yolo_trt.py)
     yolo_conf: 0.5               # yolo: minimum box confidence
     yolo_imgsz: 960              # yolo: inference size. poster_v5 was trained at 960: matching it is ~1.8x less work
                                  #   than 1280. A TensorRT .engine (ros2 run sar_mission yolo_export) only runs at the
                                  #   size it was exported with
     yolo_device: ''              # yolo: '' = auto, 'cpu', or '0' for the GPU
+    yolo_class_names: ['']       # yolo .engine only (it has no names): class order; '' = SAFE, INJURED, HOSTAGE, THREAT
     yolo_class_map: ['']         # yolo: only if class names lack survivor/injured/hostage/threat,
                                  #   e.g. ['person_star=SAFE', 'gunman=THREAT']
     perception_hz: 3.0           # poster + exit star checks per second (runs in a background thread)
