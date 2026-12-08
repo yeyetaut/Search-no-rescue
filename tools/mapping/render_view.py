@@ -1,7 +1,7 @@
 """Render what the car's ZED would see at given arena poses, from the textured arena scan (8 Dec 2026).
 
   blender -b --factory-startup -P tools/mapping/render_view.py -- <courtmap.glb> <out_dir> <poses.json> [cam.json|-]
-        [ideal_cones.json]
+        [ideal_cones.json|-] [extras.json]
 
 poses.json: [{"name": "p1", "x": 1.0, "y": -2.0, "yaw_deg": 90}, ...] in the ARENA frame (origin court centre, +x right,
 +y towards the front wall, yaw 0 = facing +x). cam.json (optional): {"w": 640, "h": 360, "fx": 266.3, "cx": 318.4,
@@ -12,6 +12,8 @@ The scan (Mesh_1) has no floor; the floor is the drawn floor picture plane ("Scr
 and mats), as in the team's Blender file.
 ideal_cones.json ([[x, y], ...] arena frame): the scan's cones are blobs (no taper, no base plate), so these are cut
 out of the scan and replaced by proper cones (0.35 m square plate 3 cm thick + a 0.63 m cone, base radius 0.14).
+extras.json ([[x, y, width, height, yaw_deg, [r, g, b]], ...] arena frame): thin upright boards (standees with
+posters, people) that are NOT in the scan: to test how localisation copes with things the map doesn't have.
 Workbench, flat light, texture colours: albedo, no shading. A test harness for geometry and logic with an exact ground truth, not for the camera's real colours, blur or exposure.
 """
 import json
@@ -27,7 +29,8 @@ cam = dict(w=640, h=360, fx=266.2994689941406, cx=318.40936279296875, cy=185.960
            pitch_up_deg=5.78, roll_deg=0.0)
 if len(a) > 3 and a[3] not in ('', '-'):
     cam.update(json.load(open(a[3])))
-ideal = json.load(open(a[4])) if len(a) > 4 else []
+ideal = json.load(open(a[4])) if len(a) > 4 and a[4] not in ('', '-') else []
+extras = json.load(open(a[5])) if len(a) > 5 else []
 poses = json.load(open(poses_file))
 os.makedirs(out_dir, exist_ok=True)
 CX, CY = 3.19, 4.86                                       # arena origin in the scan's court frame
@@ -66,6 +69,22 @@ if ideal:
         for ob in (plate, bpy.context.active_object):
             ob.data.materials.append(mat)
     print('IDEAL', len(ideal), 'cones; removed', len(kill), 'scan vertices')
+
+for k, (ex, ey, ew, eh, eyaw, rgb) in enumerate(extras):
+    img_e = bpy.data.images.new(f'extra{k}', 4, 4)
+    img_e.pixels = [rgb[0], rgb[1], rgb[2], 1.0] * 16
+    mat_e = bpy.data.materials.new(f'extra{k}')
+    mat_e.use_nodes = True
+    tex_e = mat_e.node_tree.nodes.new('ShaderNodeTexImage')
+    tex_e.image = img_e
+    mat_e.node_tree.links.new(tex_e.outputs['Color'], mat_e.node_tree.nodes['Principled BSDF'].inputs['Base Color'])
+    bpy.ops.mesh.primitive_cube_add(size=1, location=(ex + CX, ey + CY, eh / 2))
+    ob = bpy.context.active_object
+    ob.scale = (ew, 0.03, eh)
+    ob.rotation_euler = (0.0, 0.0, math.radians(eyaw))
+    ob.data.materials.append(mat_e)
+if extras:
+    print('EXTRAS', len(extras), 'boards')
 
 cd = bpy.data.cameras.new('ZED')
 cd.sensor_fit = 'HORIZONTAL'

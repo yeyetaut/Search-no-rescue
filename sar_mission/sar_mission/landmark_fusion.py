@@ -240,6 +240,8 @@ class LandmarkFusion:
         p = self.p
         if not self.lost:
             s = float(scorer(np.array([self.ekf.pose]))[0])
+            if not np.isfinite(s):
+                return 'no verdict'               # the view is mostly hidden by things not in the map
             self.mismatch_run = self.mismatch_run + 1 if s < p.mismatch_frac else 0
             if self.mismatch_run >= p.mismatch_n and p.recover == 'force':
                 self.event(f'skyline: {s:.0%} of columns match', t)
@@ -254,8 +256,10 @@ class LandmarkFusion:
         if not self.hyps:
             return 'lost'
         s = scorer(np.array([h.ekf.pose for h in self.hyps]))
+        if not np.isfinite(s).any():
+            return ''
         for h, v in zip(self.hyps, s):
-            h.logw += p.sky_gain * float(v)
+            h.logw += p.sky_gain * (float(v) if np.isfinite(v) else float(np.nanmean(s)))
         self.evidence += 1
         return self._resolve(t)
 

@@ -81,3 +81,23 @@ def test_arena_heightmap_loads():
     hm = load_heightmap()
     assert hm.heights(np.array([0.0]), np.array([0.0]))[0] < WALL_H          # court centre is not wall
     assert hm.heights(np.array([3.4]), np.array([0.0]))[0] == WALL_H          # beyond the right wall
+
+
+def test_unmapped_things_are_forgiven_one_way_and_masked():
+    from sar_mission.skyline import SkylineObs, inlier_fraction, mask_columns, score
+    n = 20
+    obs = SkylineObs(np.linspace(10, 630, n), np.zeros(n), np.zeros(n, bool), np.full(n, 200.0))
+    up_exp, row_exp = np.zeros((1, n), bool), np.full((1, n), 200.0)
+    assert score(obs, up_exp, row_exp)[0] == 0.0 and inlier_fraction(obs, up_exp, row_exp)[0] == 1.0
+    hidden = SkylineObs(obs.u, obs.bearing, obs.up.copy(), obs.row.copy())
+    hidden.up[:5] = True                                   # a standee through the horizon where the map has wall
+    hidden.row[:5] = 120.0
+    assert score(hidden, up_exp, row_exp)[0] == pytest.approx(5 * 3.0 / n)          # forgiven: occl_cost each
+    assert inlier_fraction(hidden, up_exp, row_exp)[0] == 1.0                       # and left out of the check
+    lower = SkylineObs(obs.u, obs.bearing, obs.up.copy(), obs.row.copy())
+    lower.row[:5] = 230.0                                  # seeing further than the map allows: a real mismatch
+    assert score(lower, up_exp, row_exp)[0] == pytest.approx(5 * 10.0 / n)
+    all_hidden = SkylineObs(obs.u, obs.bearing, np.ones(n, bool), np.full(n, 100.0))
+    assert np.isnan(inlier_fraction(all_hidden, up_exp, row_exp)[0])                # no verdict
+    m, k = mask_columns(obs, [(100.0, 200.0)])
+    assert k == int(((obs.u >= 70) & (obs.u <= 230)).sum()) and np.isnan(m.row[(obs.u > 100) & (obs.u < 200)]).all()

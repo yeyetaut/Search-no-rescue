@@ -134,6 +134,8 @@ class ZoneFix(Node):
             self.fix_pub = self.create_publisher(String, '/sar/landmark_fix', 10)
             self.obs_pub = self.create_publisher(String, '/sar/skyline_obs', 10)
             self.create_subscription(String, '/sar/fusion_state', self.on_fstate, 10)
+            self.create_subscription(String, '/sar/detections', self.on_dets, 10)
+        self.dets = []                                         # recent (stamp, [(x0, x1), ...]) poster boxes
         self.hm = None
         if self.use_skyline:
             from sar_mission.skyline import load_heightmap
@@ -152,6 +154,16 @@ class ZoneFix(Node):
 
     def on_odom(self, m):
         self.odom_yaw = yaw_of(m.pose.pose.orientation)
+
+    def on_dets(self, m):
+        """Posters the mission just recognised: their columns are skipped by the skyline (standees aren't in the
+        height map)."""
+        try:
+            d = json.loads(m.data)
+            boxes = [(min(p[0] for p in q['quad']), max(p[0] for p in q['quad'])) for q in d.get('dets', [])]
+            self.dets = ([(float(d['t']), boxes)] + self.dets)[:10]
+        except (ValueError, KeyError, TypeError):
+            pass
 
     def on_fstate(self, m):
         try:
@@ -183,7 +195,7 @@ class ZoneFix(Node):
 
     def skyline_loop(self):
         """Background: every skyline_period s, the newest frame -> observation + a pose search near the EKF."""
-        from sar_mission.skyline import observe, search, skyline_ok
+        from sar_mission.skyline import mask_columns, observe, search, skyline_ok
         log, last_stamp = self.get_logger(), None
         while rclpy.ok():
             time.sleep(self.skyline_period)
@@ -198,6 +210,10 @@ class ZoneFix(Node):
                 t0 = time.monotonic()
                 bgr = self.bridge.imgmsg_to_cv2(m, desired_encoding='bgr8')
                 obs = observe(bgr, K, self.floor)
+                boxes = [b for t, bs in self.dets if abs(t - stamp) < 0.3 for b in bs]
+                masked = 0
+                if boxes:
+                    obs, masked = mask_columns(obs, boxes)
                 self.obs_pub.publish(String(data=obs_to_json(stamp, obs, K, self.floor)))
                 pr = self.fprior()
                 if pr is None or obs.n_valid < 10:
@@ -214,7 +230,7 @@ class ZoneFix(Node):
                 if found:
                     self.publish_fix('skyline', found, stamp=stamp)
                 self.seen['skyline'] = self.seen.get('skyline', 0) + len(found)
-                log.info(f'SKYLINE {obs.n_valid} columns, {len(seeds)} search(es) in {time.monotonic() - t0:.1f} s '
+                log.info(f'SKYLINE {obs.n_valid} columns{f" ({masked} behind posters skipped)" if masked else ""}, {len(seeds)} search(es) in {time.monotonic() - t0:.1f} s '
                          f'[prior: {pr[6]}]: ' + ' | '.join(notes))
             except Exception as e:  # noqa: BLE001 - never kill the thread
                 log.error(f'skyline failed: {e!r}', throttle_duration_sec=10.0)

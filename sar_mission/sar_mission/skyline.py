@@ -197,26 +197,61 @@ def wall_sides(hm: HeightMap, pose: Tuple[float, float, float], bearing: np.ndar
     return np.argmin(np.abs(d), 1)
 
 
-def score(obs: SkylineObs, up_exp: np.ndarray, row_exp: np.ndarray, cap: float = 10.0) -> np.ndarray:
-    """Mean per-column mismatch in pixels (each column capped at `cap`; a column where one side sees something
-    through the horizon and the other doesn't counts as `cap`) -> (N,). Lower is better."""
+def mask_columns(obs: SkylineObs, boxes: Sequence[Tuple[float, float]], grow: float = 0.3) -> Tuple[SkylineObs, int]:
+    """Drop the columns inside image x-ranges (x0, x1) of things known not to be in the map: the posters YOLO just
+    recognised stand on standees. Each range grows by `grow` of its width on both sides (the standee is wider than
+    its poster). -> (new observation, columns dropped)."""
+    row = obs.row.copy()
+    drop = np.zeros(len(row), bool)
+    for x0, x1 in boxes:
+        g = (x1 - x0) * grow
+        drop |= (obs.u >= x0 - g) & (obs.u <= x1 + g)
+    n = int((drop & np.isfinite(row)).sum())
+    row[drop] = np.nan
+    return SkylineObs(obs.u, obs.bearing, obs.up, row), n
+
+
+def occluded(obs: SkylineObs, up_exp: np.ndarray, row_exp: np.ndarray, ok: np.ndarray, tol: float = 3.0
+             ) -> np.ndarray:
+    """Columns that something NOT in the map may hide (standees, people, bags): the image shows the skyline higher
+    than the map predicts there (something through the horizon where the map has bare wall, or a top / first
+    non-wall row above the predicted one). A missing object can only do that, never the opposite, so only this
+    direction is forgiven. -> (N, n_ok) bool."""
+    o_up, o_row = obs.up[None, ok], obs.row[None, ok]
+    e_up, e_row = up_exp[:, ok], row_exp[:, ok]
+    return (o_up & ~e_up) | ((o_up == e_up) & (o_row < e_row - tol))
+
+
+def score(obs: SkylineObs, up_exp: np.ndarray, row_exp: np.ndarray, cap: float = 10.0,
+          occl_cost: float = 3.0) -> np.ndarray:
+    """Mean per-column mismatch in pixels -> (N,), lower is better. Each column is capped at `cap`; a column where
+    the map has something through the horizon and the image doesn't costs `cap`; a column that something not in
+    the map may hide (occluded()) costs only occl_cost (8 Dec: 12 unmapped standees in the drive renders)."""
     ok = np.isfinite(obs.row)
     if not ok.any():
         return np.full(len(row_exp), np.inf)
     same = up_exp[:, ok] == obs.up[None, ok]
     err = np.where(same, np.minimum(np.abs(row_exp[:, ok] - obs.row[None, ok]), cap), cap)
+    err = np.where(occluded(obs, up_exp, row_exp, ok), np.minimum(err, occl_cost), err)
     return err.mean(-1)
 
 
-def inlier_fraction(obs: SkylineObs, up_exp: np.ndarray, row_exp: np.ndarray, tol: float = 3.0) -> np.ndarray:
-    """Share of the usable columns whose observation matches the expected one within `tol` px (same type) -> (N,).
-    Higher is better. Separates right from wrong poses better than the mean (8 Dec drive renders: median 0.40 at
-    the true pose, 0.23 at 0.3 m / 5 deg off, 0.04-0.06 at 1 m off), so it is the 'am I lost' check."""
+def inlier_fraction(obs: SkylineObs, up_exp: np.ndarray, row_exp: np.ndarray, tol: float = 3.0,
+                    min_cols: int = 12) -> np.ndarray:
+    """Share of the columns not hidden by something unmapped (occluded()) whose observation matches the expected
+    one within `tol` px (same type) -> (N,); nan where fewer than min_cols columns are left (no verdict: e.g. a
+    standee fills the view). Higher is better. Separates right from wrong poses better than the mean (8 Dec drive
+    renders: median 0.40 at the true pose, 0.23 at 0.3 m / 5 deg off, 0.04-0.06 at 1 m off): the 'am I lost' check."""
     ok = np.isfinite(obs.row)
     if not ok.any():
-        return np.zeros(len(row_exp))
+        return np.full(len(row_exp), np.nan)
     same = up_exp[:, ok] == obs.up[None, ok]
-    return (same & (np.abs(row_exp[:, ok] - obs.row[None, ok]) < tol)).mean(-1)
+    good = same & (np.abs(row_exp[:, ok] - obs.row[None, ok]) < tol)
+    valid = ~occluded(obs, up_exp, row_exp, ok, tol) | good
+    n = valid.sum(-1)
+    with np.errstate(invalid='ignore', divide='ignore'):
+        frac = (good & valid).sum(-1) / n
+    return np.where(n >= min_cols, frac, np.nan)
 
 
 def _grid(c, span, step):
