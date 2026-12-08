@@ -16,11 +16,26 @@ results back (CSV files, logs, renders, the numbers in step 3).
   # Mac, from the repo root
   rsync -av --delete --exclude build --exclude __pycache__ --exclude .pytest_cache \
       sar_mission/ nvidia@<ip>:ros2_ws/src/sar_mission/
-  rsync -av docs/premap-2026-12-07/tools/ nvidia@<ip>:premap/
+  rsync -av tools/mapping/ nvidia@<ip>:premap/
   # car
   cd ~/ros2_ws && colcon build --packages-select sar_mission && source install/setup.bash
   cd src/sar_mission && python3 -m pytest -q test          # expect 207 passed
   ```
+
+## 1b. Does the ZED measure distance right? Region of interest (20 min, controller driving)
+The ZED's odometry came out short on the shiny court. Ceiling lights reflected in the floor near the car can fool
+its tracking, and the ZED can hide that part of the image from the tracking only.
+- [ ] ZED running (normal `zed_mapping.yaml`), then
+      `bash $(ros2 pkg prefix sar_mission)/share/sar_mission/scripts/zed_roi_check.sh`. Note the SDK version and
+      the VERDICT. If it isn't "supported", skip the `roi` runs below but still do the `noroi` ones.
+- [ ] Lay a 5 m tape on the court. `ros2 run sar_mission tape_test --depth-check` (note the %).
+- [ ] 3 runs along the tape (down, back, and across the court):
+      `ros2 run sar_mission tape_test --tape 5.0 --label noroi`
+- [ ] Restart the ZED with `ros_params_override_path:=.../config/zed_mapping_roi.yaml`. `tape_test --depth-check`
+      again: the % must **not** drop. If it does, stop: the mask is blanking depth.
+- [ ] The same 3 runs with `--label roi`, then `ros2 run sar_mission tape_test --summary`.
+- [ ] Use `zed_mapping_roi.yaml` from now on only if `roi` is clearly nearer 1.00. Same ratio every run means a
+      scale error, which the EKF can learn. A big spread means the map has to fix it.
 
 ## 2. Rebuild the map without the heading drift (car still, ~10 min, runs alone)
 - [ ] `bash ~/premap/cut_map.sh`. It prints the cut node and how many seconds of the run it keeps.
@@ -55,7 +70,7 @@ ros2 launch zed_wrapper rtabmap.launch.py localization:=true database_path:=$HOM
   camera_info_topic:=/zed/zed_node/rgb/camera_info odom_topic:=/zed/odom_cov \
   visual_odometry:=false frame_id:=zed_camera_link approx_sync:=true wait_imu_to_init:=true \
   rgbd_sync:=true approx_rgbd_sync:=true imu_topic:=/zed/zed_node/imu/data qos:=0 rviz:=false rtabmapviz:=false
-python3 ~/premap/live_view.py        # + on the Mac: tools/pull_map.sh <ip>, open live_map.html
+python3 ~/premap/live_view.py        # + on the Mac: tools/mapping/pull_map.sh <ip>, open live_map.html
 ```
 - [ ] Car on the **yellow box, facing along the right-hand wall** (as when mapping).
 - [ ] `odom_cov`'s first line says the std was ~0.0002 and is raised to 0.03 / 0.035.
@@ -72,6 +87,17 @@ Sections 0–3 of [car-tests-2026-12-05](../car-tests-2026-12-05/README.md), as 
 - [ ] `range_test`: poster range and angle, at least two classes (YOLO if it's ready)
 - [ ] `jolt_watch`: normal driving vs gentle bumps (controller driving), then set `impact_min_jolt`
 
+## 5b. Pose EKF data (controller driving, 10 min)
+The pose EKF (`sar_mission/pose_ekf.py`) runs in **shadow** mode in every mission run: it logs
+`EKF differs from the raw pose by ...` every 5 s but doesn't steer. To tune it, record the sensors (no images, small):
+```
+ros2 bag record -o ~/maps/ekf_bag_$(date +%H%M) /zed/zed_node/odom /zed/zed_node/imu/data /tf /tf_static /cmd_vel
+```
+- [ ] With localisation running (step 4), drive by controller: straight lines, slow turns, **one fast spin**
+      (the 7 Dec slip), a hard stop, and a short wait standing still. Mark where the car really ends up.
+- [ ] Copy the bag to the Mac. The filter gets tuned offline on it; switch `pose_ekf: drive` only if it beats the
+      raw pose there.
+
 ## 6. Mission with the car on blocks (wheels off the floor) — say "go" (15 min)
 The mission drives the wheels as soon as it has odometry and depth. Use the pre-built map (step 4's localisation
 running) and `mission.launch.py start_zone:=yellow start_yaw_deg:=90.0`.
@@ -79,6 +105,7 @@ running) and `mission.launch.py start_zone:=yellow start_yaw_deg:=90.0`.
 - [ ] Steering goes to both locks smoothly (`max_steer` 0.3), and reverse works (`allow_reverse`: needs the
       car_control patch that is only on the car).
 - [ ] `Timing:` lines every 10 s: loop ~100 ms, depth fps, no `driving loop fell behind`.
+- [ ] `EKF ...` lines every 5 s: no errors, ZED steps mostly ok, gyro bias under ~0.5 deg/s.
 - [ ] Note what it does about the exit colour before it has seen the exit sign.
 
 ## 7. Driving runs with a spotter — say "go" before each (30 min)

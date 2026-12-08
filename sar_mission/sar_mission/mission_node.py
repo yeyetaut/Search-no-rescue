@@ -65,6 +65,7 @@ from sar_mission.depth_scan import (FloorCalibrator, FloorEndCheck, FloorPlane, 
 from sar_mission.floor_colour import colour_floor_ranges, floor_mask, nose_on_floor
 from sar_mission.exit_star import ExitLatch, detect_star_on_poster, detect_stars
 from sar_mission.planner import GridPlanner, lookahead_point
+from sar_mission.pose_ekf import EKFParams, PoseFusion, apply_correction, correction
 from sar_mission.semantic_map import save_semantic_map
 from sar_mission.detectors import make_detector
 from sar_mission.loop_timing import LoopTiming
@@ -253,6 +254,27 @@ class MissionNode(Node):
         self.pose_jump_stop = P('pose_jump_stop', 0.0)    # m in one 0.1 s tick = tracking lost: stop (0 = off)
         self.jump_ref = None
         self.odom_jump = None         # set by on_odom when the ZED odometry jumps
+        # pose EKF (pose_ekf.py): ZED odometry steps + ZED gyro + RTAB-Map's corrections.
+        #   off:    not run
+        #   shadow: runs and logs how far it is from the raw pose; the car still drives on the raw pose
+        #   drive:  the car drives on it (and targets are placed with it); a ZED tracking jump is rejected instead of
+        #           ending the run, and the car holds still while the ZED is rejected for > ekf_hold_after s
+        self.pose_ekf = str(P('pose_ekf', 'off'))
+        self.ekf_odom_frame = P('ekf_odom_frame', 'odom')        # the ZED's odometry frame: RTAB-Map's map -> odom
+        self.ekf_log_period = P('ekf_log_period', 5.0)
+        self.fusion = None
+        if self.pose_ekf in ('shadow', 'drive'):
+            self.fusion = PoseFusion(EKFParams(loc_pos_std=float(P('ekf_loc_pos_std', 0.10)),
+                                               loc_yaw_std=math.radians(float(P('ekf_loc_yaw_std_deg', 3.0))),
+                                               odom_v_rel=float(P('ekf_odom_v_rel', 0.15))),
+                                     hold_after=float(P('ekf_hold_after', 1.0)))
+        elif self.pose_ekf != 'off':
+            self.get_logger().warn(f"pose_ekf '{self.pose_ekf}' unknown (off | shadow | drive): off")
+            self.pose_ekf = 'off'
+        self.raw_pose = None          # the pose without the EKF (TF or ZED odometry)
+        self.pose_corr = None         # drive: raw pose -> EKF pose, applied to perception lookups too
+        self.last_odom_rx = None      # monotonic time of the last ZED odometry message
+        self.last_ekf_log = 0.0
         self.floor_imu = P('floor_imu', True)                      # fit failed: floor tilt from the ZED's IMU
         self.imu_acc = deque(maxlen=100)                           # recent accelerometer readings (imu frame)
         self.imu_frame = ''
@@ -409,7 +431,7 @@ class MissionNode(Node):
                                  self.on_info, qos)
         self.create_subscription(Image, P('depth_topic', '/zed/zed_node/depth/depth_registered'), self.on_depth, qos)
         self.create_subscription(Image, P('rgb_topic', '/zed/zed_node/rgb/image_rect_color'), self.on_rgb, qos)
-        if self.floor_imu or (self.impact_detect and self.impact_min_jolt > 0):
+        if self.floor_imu or (self.impact_detect and self.impact_min_jolt > 0) or self.fusion is not None:
             # the ZED IMU runs at a few hundred Hz and depth processing blocks this thread for tens of ms: a deep
             # queue keeps the samples (the sensor-data default of 5 dropped them and shrank crash spikes)
             imu_qos = QoSProfile(depth=200, reliability=ReliabilityPolicy.BEST_EFFORT)
@@ -474,10 +496,21 @@ class MissionNode(Node):
             self.get_logger().warn(f'No TF {self.odom_frame}->{self.base_frame}: {e}', throttle_duration_sec=3.0)
             return
         tr = tf.transform.translation
-        self.pose = (tr.x, tr.y, yaw_from_quat(tf.transform.rotation))
+        self.raw_pose = (tr.x, tr.y, yaw_from_quat(tf.transform.rotation))
+        if self.pose_ekf != 'drive':
+            self.pose = self.raw_pose
 
     def on_odom(self, msg: Odometry):
         p = msg.pose.pose
+        self.last_odom_rx = time.monotonic()
+        if self.fusion is not None:
+            zed = (p.position.x, p.position.y, yaw_from_quat(p.orientation))
+            if self.pose_source == 'odom':
+                self.raw_pose = zed
+            try:
+                self.fusion.on_odom(msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9, zed, self.raw_pose)
+            except Exception as e:  # noqa: BLE001 - the filter must never end the run
+                self.get_logger().error(f'pose EKF (odometry) failed: {e!r}', throttle_duration_sec=5.0)
         if self.pose_jump_stop > 0:
             # the raw ZED odometry (no loop-closure corrections) can't move more than a few cm per message
             now = time.monotonic()
@@ -488,7 +521,9 @@ class MissionNode(Node):
                     self.odom_jump = d
         if self.pose_source != 'odom':
             return
-        self.pose = (p.position.x, p.position.y, yaw_from_quat(p.orientation))
+        self.raw_pose = (p.position.x, p.position.y, yaw_from_quat(p.orientation))
+        if self.pose_ekf != 'drive':
+            self.pose = self.raw_pose
 
     @guarded
     def on_map(self, msg: OccupancyGrid):
@@ -882,8 +917,17 @@ class MissionNode(Node):
         a = msg.linear_acceleration
         self.imu_acc.append((a.x, a.y, a.z))
         self.imu_frame = msg.header.frame_id
+        if self.fusion is not None:
+            g = msg.angular_velocity
+            try:
+                self.fusion.on_imu(msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9, (g.x, g.y, g.z),
+                                   (a.x, a.y, a.z))
+            except Exception as e:  # noqa: BLE001
+                self.get_logger().error(f'pose EKF (IMU) failed: {e!r}', throttle_duration_sec=5.0)
         if self.impact_detect and self.impact_min_jolt > 0:
             self.jolt.add(time.monotonic(), a.x, a.y, a.z)
+        elif self.fusion is not None:
+            pass                                       # the EKF needs the gyro all run
         elif self.floor is not None and self.floor_source != 'level' and len(self.imu_acc) == self.imu_acc.maxlen:
             self.destroy_subscription(self.imu_sub)    # only needed at the start (calibration)
 
@@ -1048,7 +1092,11 @@ class MissionNode(Node):
             self.get_logger().warn(f'TF {frame}->{self.odom_frame} unavailable: {err}', throttle_duration_sec=5.0)
             return None, None
         tr = tf.transform.translation
-        return quat_to_matrix(tf.transform.rotation), np.array([tr.x, tr.y, tr.z])
+        R, t = quat_to_matrix(tf.transform.rotation), np.array([tr.x, tr.y, tr.z])
+        C = self.pose_corr
+        if C is not None and self.pose_ekf == 'drive':
+            R, t = apply_correction(C, R, t)       # same correction as the car's pose: targets stay consistent
+        return R, t
 
     # ------------------------------------------------------------------ mission logic
     def update_speed_estimate(self):
@@ -1074,9 +1122,51 @@ class MissionNode(Node):
                                     throttle_duration_sec=5.0)
             self.send(0.0, 0.0)
 
+    def step_ekf(self) -> bool:
+        """RTAB-Map corrections into the EKF, its log line, and in 'drive' the pose. False = hold the car still."""
+        f = self.fusion
+        if f is None:
+            return True
+        try:
+            if self.pose_source == 'tf' and self.odom_frame != self.ekf_odom_frame and self.raw_pose is not None:
+                try:
+                    tf = self.tf_buffer.lookup_transform(self.odom_frame, self.ekf_odom_frame, Time())
+                except Exception:  # noqa: BLE001 - no map -> odom yet (RTAB-Map starting)
+                    tf = None
+                if tf is not None:
+                    tr = tf.transform.translation
+                    res = f.on_map_correction((tr.x, tr.y, yaw_from_quat(tf.transform.rotation)), self.raw_pose)
+                    if res in ('rejected', 'forced'):
+                        self.get_logger().warn(f'EKF: RTAB-Map fix {res} (pose {self.raw_pose[0]:.2f}, '
+                                               f'{self.raw_pose[1]:.2f}; filter {f.ekf.pose[0]:.2f}, {f.ekf.pose[1]:.2f})')
+            now = time.monotonic()
+            if f.ekf.initialised and self.ekf_log_period > 0 and now - self.last_ekf_log >= self.ekf_log_period:
+                self.last_ekf_log = now
+                self.get_logger().info(f'{f.summary(self.raw_pose)} [{self.pose_ekf}]')
+            if self.pose_ekf != 'drive' or not f.ekf.initialised:
+                return True
+            self.pose = f.ekf.pose
+            if self.raw_pose is not None:
+                self.pose_corr = correction(self.pose, self.raw_pose)
+            stale = self.last_odom_rx is None or now - self.last_odom_rx > 0.5
+            if (f.lost() or stale) and self.state in ('SEARCH', 'EXIT', 'EXIT_PENDING'):
+                self.get_logger().warn('EKF: ZED odometry ' + ('stale' if stale else 'rejected') +
+                                       ' for too long: holding still until it recovers', throttle_duration_sec=2.0)
+                return False
+            return True
+        except Exception as e:  # noqa: BLE001 - fall back to the raw pose, never end the run
+            self.get_logger().error(f'pose EKF failed: {e!r}: using the raw pose', throttle_duration_sec=5.0)
+            if self.pose_ekf == 'drive':
+                self.pose, self.pose_corr = self.raw_pose, None
+            return True
+
     def control_step(self):
         if self.pose_source == 'tf':
             self.update_pose_from_tf()
+        ekf_ok = self.step_ekf()
+        if self.odom_jump is not None and self.pose_ekf == 'drive':
+            self.get_logger().warn(f'ZED odometry jumped {self.odom_jump:.1f} m: the EKF drops that step, driving on')
+            self.odom_jump = None
         if self.odom_jump is not None and self.state != 'DONE':
             self.finish(f'ZED odometry jumped {self.odom_jump:.1f} m between two messages - tracking lost '
                         f'(camera against a wall?), stopping (pose_jump_stop)')
@@ -1146,6 +1236,9 @@ class MissionNode(Node):
             self.start_exit('retry')
 
         if self.state in ('SEARCH', 'EXIT', 'EXIT_PENDING'):
+            if not ekf_ok:
+                self.send(0.0, 0.0)
+                return
             self.follow_route()
 
     # ------------------------------------------------------------------ time budget

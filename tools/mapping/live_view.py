@@ -10,7 +10,7 @@ log file and drawn above the map.
 Run on the car, with the same environment as the rest of the stack:
   source /opt/ros/foxy/setup.bash; source ~/ros2_ws/install/setup.bash; source ~/tour/env.sh
   python3 live_view.py [path/to/mapping_launch.log]
-On the laptop: tools/pull_map.sh <car-ip>, then open tools/live_map.html next to the pulled live_map.png.
+On the laptop: tools/mapping/pull_map.sh <car-ip>, then open tools/mapping/live_map.html next to the pulled live_map.png.
 """
 import math
 import os

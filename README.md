@@ -1,12 +1,22 @@
 # Search and Rescue course challenge
 
-ROS 2 (Foxy) package for an autonomous RC car (ZED2 camera, Jetson). In 20 minutes it searches a
-20 × 20 m arena, classifies the target posters (SAFE / INJURED / HOSTAGE / THREAT) with their locations,
-avoids obstacles, reads the exit star colour and drives out through that exit.
+ROS 2 (Foxy) code for an autonomous 1/10 RC car (ZED2 stereo camera, Jetson, no LiDAR, no wheel encoders).
+Rules (v2 scoring sheet, 27 Nov 2026): a 7 × 10 m squash court with four 1.5 m corner zones, 3–5 obstacles and
+12 standee targets placed on the day. In at most 10 minutes the car finds the targets, classifies them
+(SAFE / INJURED / HOSTAGE / THREAT) with their positions, reads the exit star colour and drives into that zone.
+Full time points for an exit within 5 minutes.
 
-- [`sar_mission/`](sar_mission/): the package. Build, run and design notes are in its [README](sar_mission/README.md)
-- [`PLAN.md`](PLAN.md): approach, open questions and the test sequence on the car
+**Start here:** the next visit to the car is [`docs/next-car-session/`](docs/next-car-session/README.md).
+How to build and run is in [`sar_mission/README.md`](sar_mission/README.md).
 
-Tests (no ROS needed): `cd sar_mission && python3 -m pytest test`
+| Folder | What |
+|---|---|
+| [`sar_mission/`](sar_mission/) | **the ROS 2 package** that runs on the car: mission node, perception, planning, pose EKF, and the test tools run on the car. Tests: `cd sar_mission && python3 -m pytest test` (no ROS needed) |
+| [`tools/`](tools/) | helper scripts outside the package (laptop and car): live map viewer, map repair and drawing |
+| [`docs/`](docs/) | write-ups of each car session, newest first in its [index](docs/README.md), with that day's logs and one-off scripts |
+| [`detection_training/`](detection_training/) | offline YOLO poster detector training (PR #6); not wired into the ROS mission |
+| [`PLAN.md`](PLAN.md) | approach, open questions, test sequence |
 
-- [`detection_training/`](detection_training/): offline poster annotation, YOLO training and baseline inference. Includes current detection limitations; not yet integrated into ROS.
+Not in Git (large or restricted): `maps/` (RTAB-Map databases, about 720 MB each; the current map lives on the car in
+`~/maps/`), `targets/` (full-size poster originals; downscaled copies are in `sar_mission/targets/`), and the
+course PDFs.

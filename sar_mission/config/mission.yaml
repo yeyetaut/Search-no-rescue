@@ -51,6 +51,16 @@ sar_mission:
     pose_source: tf              # tf: pose from TF odom_frame -> base_frame (RTAB-Map localization)
     odom_frame: map              #     use 'odom' + pose_source: odom to run on raw ZED odometry
     base_frame: zed_camera_link
+    # pose EKF (sar_mission/pose_ekf.py): ZED odometry steps + ZED gyro + RTAB-Map corrections.
+    # shadow: runs and logs 'EKF differs from the raw pose by ...' every 5 s, the car drives on the raw pose.
+    # drive:  the car drives on it (heading held by the gyro in fast spins, ZED jumps rejected, map corrections
+    #         blended in). Switch only after shadow logs from the car look right. off: not run.
+    pose_ekf: shadow
+    ekf_odom_frame: odom         # the ZED's odometry frame (RTAB-Map publishes map -> odom)
+    ekf_hold_after: 1.0          # drive: s of rejected ZED odometry before the car holds still
+    ekf_loc_pos_std: 0.10        # m: lower = follows RTAB-Map's corrections faster (and jumpier)
+    ekf_loc_yaw_std_deg: 3.0
+    ekf_odom_v_rel: 0.15         # ZED speed error, relative (it under-measured up to 20 % on the court)
     odom_topic: /zed/zed_node/odom
     # prebuilt: /map was recorded before the run (RTAB-Map localization)
     # live:     /map is built during this run (RTAB-Map SLAM) - see config/live_slam.yaml and

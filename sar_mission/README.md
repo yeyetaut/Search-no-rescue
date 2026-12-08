@@ -26,6 +26,23 @@ RTAB-Map (pre-built map) ─► /map ─► coverage route + A* ──┘       
 | `exit_star.py` | our HW4 star detector: coloured 5-pointed star on the SAFE poster, latched after 5 sightings |
 | `targets/` | the 15 reference posters (from the HW4 brief's link), downscaled; installed with the package |
 | `mission_node.py` | WAIT → SEARCH → EXIT → DONE state machine, ROS I/O |
+| `pose_ekf.py` | EKF for the pose: ZED odometry + gyro + RTAB-Map fixes (`pose_ekf: off / shadow / drive`) |
+| `semantic_map.py` | the map with the targets on it, saved for the on-board-SLAM bonus |
+| `launch_args.py`, `loop_timing.py`, `tuning.py` | per-run launch arguments, the `Timing:` log line, the heading PID |
+
+**Tools run on the car** (`ros2 run sar_mission <name>`; none of them drives except `drive_test`):
+
+| Tool | For |
+|---|---|
+| `camera_check` | camera height and tilt from the floor, before mapping |
+| `odom_cov` | ZED odometry with a realistic covariance for RTAB-Map (started by `live_slam.launch.py`) |
+| `map_watch`, `map_check` | advice while mapping by hand; a saved map's nodes, loop closures and jumps |
+| `obstacle_test`, `range_test`, `jolt_watch` | obstacle distances, poster recognition range, impact threshold |
+| `tape_test` | ZED distance vs a tape (with and without the region of interest) |
+| `check_perception`, `drive_test`, `yolo_export` | detector on live images; driving tests for the PIDs; YOLO to TensorRT |
+
+Other folders: `config/` (`mission.yaml` for every run; `live_slam.yaml`, `premap.yaml` on top; `zed_mapping*.yaml`
+for the ZED), `launch/`, `scripts/` (`manual_map.sh`, `zed_roi_check.sh`), `rviz/`, `test/` (no ROS needed).
 
 ## Build (on the car)
 

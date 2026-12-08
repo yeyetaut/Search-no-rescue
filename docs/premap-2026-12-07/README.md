@@ -25,7 +25,7 @@ on the car.
 6. The user drove two laps plus a pass around the middle obstacle. It was stopped with Ctrl-C (SIGINT to the launch),
    and RTAB-Map saved the database (719 MB).
 
-## Live map on the laptop (`tools/`)
+## Live map on the laptop ([`tools/mapping/`](../../tools/mapping/))
 rviz on the Jetson costs CPU, and the car's screen rides on the car. Instead:
 - **`live_view.py`** (on the car) writes `~/maps/live_map.png` every 2 s. The picture shows the RTAB-Map grid
   (`/rtabmap/map`, subscribed TRANSIENT_LOCAL because RTAB-Map latches it), the path, the car and the start.
@@ -51,7 +51,7 @@ the car stood still, not revisits. Count only links between nodes ≥ 30 apart.
 **Offline fix**, used for the map we kept (run on a copy):
 ```
 cp arena_premap_20261207_1226_raw.db arena_premap_20261207_1226_lc3.db
-python3 tools/fix_odom_covariance.py arena_premap_20261207_1226_lc3.db 0.03 0.035
+python3 tools/mapping/fix_odom_covariance.py arena_premap_20261207_1226_lc3.db 0.03 0.035
 rtabmap-detectMoreLoopClosures --uinfo -r 2.5 -a 45 -i 3 arena_premap_20261207_1226_lc3.db
 ```
 | odometry std per step | search radius | closures added | rejected | revisits joined |
@@ -62,7 +62,7 @@ rtabmap-detectMoreLoopClosures --uinfo -r 2.5 -a 45 -i 3 arena_premap_20261207_1
 
 With 1 cm, single steps came out 8–11 cm off after optimisation: the ZED under-measures distance on this court.
 
-`tools/render_db.py` draws a database from each node's stored local grid at the optimised poses
+`tools/mapping/render_db.py` draws a database from each node's stored local grid at the optimised poses
 (`rtabmap-export --poses` first). Raw (left) vs 3 cm loop-closed (right). The laps line up more tightly on the right:
 
 <img src="images/render_raw.png" width="45%"> <img src="images/render_lc3.png" width="45%">
@@ -102,14 +102,14 @@ pass. Check each new map's drawing for warping, and raise `Vis/MinInliers` (defa
 ## Heading drift at the end of the run
 After the 190°/s and 168°/s spins near the start (12:34:50), the right-hand wall is drawn again at about 30° near the
 start box, so the ZED heading slipped. Everything mapped after that is rotated, and the loop-closed `_lc3.db` most
-likely still holds some of it. **`tools/cut_map.sh`** (run on the car) rebuilds the map from the nodes before the first
+likely still holds some of it. **`tools/mapping/cut_map.sh`** (run on the car) rebuilds the map from the nodes before the first
 fast spin, applies the same covariance fix and loop-closure search, and draws `render_cut.png`. It leaves
 `arena_premap_BEST.db` alone. It is untested end to end, because the car wasn't available.
 
 ## Still to do
 All of these are in the ordered checklist [next-car-session](../next-car-session/README.md).
 
-1. Run `tools/cut_map.sh` on the car and compare `render_cut.png` with `render_lc3.png`. Point `arena_premap_BEST.db`
+1. Run `tools/mapping/cut_map.sh` on the car and compare `render_cut.png` with `render_lc3.png`. Point `arena_premap_BEST.db`
    at the better one.
 2. **Localisation test** with that map: car on the yellow box, `odom_cov` running, RTAB-Map in localisation mode.
    Check that it localises and that the pose matches where the car really is.

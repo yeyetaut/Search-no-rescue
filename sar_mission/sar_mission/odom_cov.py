@@ -15,7 +15,7 @@ one: several cm per link of real error would get most of them rejected, leaving 
 Trade-off: a looser covariance also weakens the check against FALSE matches. In localisation the chain between two
 corrections is short, so a match in the wrong (look-alike) corner still needs metres per link and is rejected. In
 mapping, a false match between nodes minutes apart spreads over hundreds of links and could pass: look at each new
-map's drawing (tools/render_db.py) for warping, and raise Vis/MinInliers (default 20) if it appears.
+map's drawing (tools/mapping/render_db.py) for warping, and raise Vis/MinInliers (default 20) if it appears.
 
 RTAB-Map takes the covariance of the odometry message as the covariance of the link to the next map node (the
 largest one seen since the last node), so this is a per-node standard deviation. With RGBD/LinearUpdate 0.05 a node
