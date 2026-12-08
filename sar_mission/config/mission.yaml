@@ -256,6 +256,7 @@ sar_mission:
     # Pipeline per frame: DETECT -> size gate -> median depth -> pixel->camera->map (TF at the image
     # time) -> range gate -> merge into targets (median position, class votes) -> report JSON
     detector: matcher            # 'matcher' = feature matching on targets_dir JPGs; 'yolo' = trained model
+    perception_in_wait: false    # true: recognise posters in WAIT too (localisation tests with drive:=false)
     targets_dir: ''              # reference posters; '' = the package's installed targets/ folder
     min_match_score: 0.45        # matcher: verification score needed to accept a poster match (0..1)
     yolo_model: ''               # yolo: path to trained weights (.pt / .onnx / .engine), e.g. ~/models/posters.pt

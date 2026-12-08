@@ -332,6 +332,9 @@ class MissionNode(Node):
         self.max_target_range = P('max_target_range', 4.0)
         self.min_poster_px = P('min_poster_px', 40.0)        # smaller = too far to trust the class
         self.perception_period = 1.0 / P('perception_hz', 3.0)
+        # also recognise posters in WAIT (localisation test with drive:=false: carry the car past posters and read
+        # the 'poster ... ->' log lines). They go into the registry like in a run, timed from 0.
+        self.perception_in_wait = P('perception_in_wait', False)
         # detector 'matcher': feature matching on the reference JPGs; 'yolo': trained model (detectors.py)
         targets_dir = P('targets_dir', '') or os.path.join(get_package_share_directory('sar_mission'), 'targets')
         self.detector = make_detector(
@@ -1115,7 +1118,8 @@ class MissionNode(Node):
         while rclpy.ok():
             t_start = time.monotonic()
             msg = self.latest_rgb
-            if msg is not None and msg is not last and self.state in ('SEARCH', 'EXIT', 'EXIT_PENDING'):
+            if msg is not None and msg is not last and (self.state in ('SEARCH', 'EXIT', 'EXIT_PENDING') or
+                                                        (self.state == 'WAIT' and self.perception_in_wait)):
                 last = msg
                 try:
                     self.process_frame(msg)
