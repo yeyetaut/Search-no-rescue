@@ -125,7 +125,11 @@ class ZoneFix(Node):
         # mode 'fuse': fixes to the mission's EKF
         self.fuse = self.mode == 'fuse'
         self.use_skyline = self.fuse and P('skyline', True)
+        # the observation (cheap, feeds the mission's 'am I lost' check) goes out every skyline_period s; the pose
+        # search (~1.5-3.8 s of CPU) only every skyline_search_ok s while the EKF is fine, and on every observation
+        # while it is lost (9 Dec: the search was zone_fix's main CPU load)
         self.skyline_period = P('skyline_period', 2.0)
+        self.skyline_search_ok = P('skyline_search_ok', 4.0)
         # fixes locate the colour image's camera (the ZED's left lens); the EKF and AMCL track zed_camera_link.
         # The lens in the link's frame (x forward, y left), from TF on the car 8 Dec: (-0.010, +0.060)
         self.lens_in_link = tuple(P('lens_in_link', [-0.010, 0.060]))
@@ -209,7 +213,7 @@ class ZoneFix(Node):
     def skyline_loop(self):
         """Background: every skyline_period s, the newest frame -> observation + a pose search near the EKF."""
         from sar_mission.skyline import mask_columns, observe, search, skyline_ok
-        log, last_stamp = self.get_logger(), None
+        log, last_stamp, last_search = self.get_logger(), None, 0.0
         while rclpy.ok():
             time.sleep(self.skyline_period)
             m, K = self.latest_msg, self.K
@@ -231,6 +235,9 @@ class ZoneFix(Node):
                 pr = self.fprior()
                 if pr is None or obs.n_valid < 10:
                     continue
+                if not pr[4] and pr[6].startswith('EKF') and time.monotonic() - last_search < self.skyline_search_ok:
+                    continue                          # the EKF is fine: search every skyline_search_ok s
+                last_search = time.monotonic()
                 seeds = [tuple(pr[:3])] + ([tuple(h[:3]) for h in pr[5][:2]] if pr[4] else [])
                 found, notes = [], []
                 for sd in seeds:

@@ -274,6 +274,10 @@ sar_mission:
     yolo_class_map: ['']         # yolo: only if class names lack survivor/injured/hostage/threat,
                                  #   e.g. ['person_star=SAFE', 'gunman=THREAT']
     perception_hz: 3.0           # poster + exit star checks per second (runs in a background thread)
+    detector_process: true       # 9 Dec: poster detection in its own process (no GIL fight with the control loop);
+                                 # false = in a thread of the mission node, as before
+    control_thread: true         # 9 Dec: the 10 Hz control loop in its own thread, not behind the other callbacks;
+                                 # false = an executor timer, as before
     timing_log_period: 10.0      # s between 'Timing:' log lines (driving loop lag, depth ms, poster checks/s); 0 = off
     min_poster_px: 40.0          # ignore posters whose longest side is shorter than this (too far to classify)
     max_target_range: 4.0        # ignore matches further than this (m); reliable range is ~2 m at HD720

@@ -64,13 +64,14 @@ from sar_mission.depth_scan import (FloorCalibrator, FloorEndCheck, FloorPlane, 
                                     refine_floor_plane, save_floor,
                                     scan_columns, uniform_scan)
 from sar_mission.floor_colour import colour_floor_ranges, floor_mask, nose_on_floor
-from sar_mission.exit_star import ExitLatch, detect_star_in_box, detect_star_on_poster, detect_stars
+from sar_mission.exit_star import ExitLatch
 from sar_mission.planner import GridPlanner, lookahead_point
 from sar_mission.pose_ekf import EKFParams, PoseFusion, apply_correction, compose, correction
 from sar_mission.landmark_fusion import (Fix, LandmarkFusion, amcl_reset_needed, fix_from_json, obs_from_json,
                                          scorer_for, state_to_json)
 from sar_mission.semantic_map import save_semantic_map
-from sar_mission.detectors import Detection, make_detector
+from sar_mission.detectors import make_detector
+from sar_mission.perception_worker import PerceptionWorker, find_posters
 from sar_mission.loop_timing import LoopTiming
 from sar_mission.target_matcher import depth_at, pixel_to_camera
 from sar_mission.targets import TargetRegistry
@@ -92,6 +93,16 @@ def quat_to_matrix(q) -> np.ndarray:
         [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]])
 
 
+def locked(fn):
+    """Callbacks that change what the control thread uses (the pose EKF, landmark fusion, the planner): run them
+    under MissionNode.cb_lock, which control_step holds for its whole tick (9 Dec: control in its own thread)."""
+    @functools.wraps(fn)
+    def wrapper(self, *args, **kwargs):
+        with self.cb_lock:
+            return fn(self, *args, **kwargs)
+    return wrapper
+
+
 def guarded(fn):
     """For executor callbacks: on Foxy an exception escapes rclpy.spin and ends the whole run (the car stops for
     good). Log it and carry on instead: a bad depth frame or a failed file write costs one update, not the run."""
@@ -107,6 +118,7 @@ def guarded(fn):
 
 
 class MissionNode(Node):
+    cb_lock = threading.RLock()       # see locked(); one mission node per process
     def __init__(self):
         super().__init__('sar_mission')
         P = self._param
@@ -344,12 +356,22 @@ class MissionNode(Node):
         self.perception_in_wait = P('perception_in_wait', False)
         # detector 'matcher': feature matching on the reference JPGs; 'yolo': trained model (detectors.py)
         targets_dir = P('targets_dir', '') or os.path.join(get_package_share_directory('sar_mission'), 'targets')
-        self.detector = make_detector(
-            P('detector', 'matcher'), targets_dir=targets_dir, min_score=P('min_match_score', 0.45),
+        self.det_kind = P('detector', 'matcher')
+        self.det_kw = dict(
+            targets_dir=targets_dir, min_score=P('min_match_score', 0.45),
             yolo_model=os.path.expanduser(P('yolo_model', '')), yolo_conf=P('yolo_conf', 0.5),
             yolo_imgsz=P('yolo_imgsz', 960), yolo_class_map=P('yolo_class_map', ['']),
             yolo_device=P('yolo_device', ''), yolo_class_names=P('yolo_class_names', ['']))
-        self.get_logger().info(f'Poster detector: {self.detector.describe()}')
+        # detector_process: the per-frame poster analysis runs in a child process (perception_worker.py), so it
+        # doesn't hold Python's GIL while the control loop wants to run. If it can't start (or dies 3 times),
+        # detection runs in this process as before.
+        self.detector, self.det_worker, self.det_worker_fails = None, None, 0
+        if P('detector_process', True):
+            self.start_det_worker()
+        if self.det_worker is None:
+            self.detector = make_detector(self.det_kind, **self.det_kw)
+        self.get_logger().info('Poster detector: ' + (f'{self.det_worker.description} [own process]'
+                                                      if self.det_worker else self.detector.describe()))
         self.registry = TargetRegistry(P('target_merge_radius', 0.6), P('target_min_observations', 3),
                                        P('target_duplicate_radius', 0.4))
         self.registry_lock = threading.Lock()
@@ -516,7 +538,13 @@ class MissionNode(Node):
             self.create_subscription(String, '/sar/skyline_obs', self.on_skyline_obs, 5)
             self.fstate_pub = self.create_publisher(String, '/sar/fusion_state', 10)
             self.fused_pose_pub = self.create_publisher(PoseWithCovarianceStamped, '/sar/fused_pose', 10)
-        self.create_timer(0.1, self.control_loop)
+        # control_thread: the 10 Hz control loop in its own thread instead of an executor timer, so it no longer
+        # waits behind the depth callback (50-260 ms) and the rest; callbacks that touch what it uses are @locked
+        self.control_thread = P('control_thread', True)
+        self.stopping, self.control_thr = False, None
+        self.cov_thread, self.extra_job = None, None    # coverage planning in the background (WAIT, extra search)
+        if not self.control_thread:
+            self.create_timer(0.1, self.control_loop)
         self.create_timer(2.0, self.publish_report)
         self.timing = LoopTiming(control_period=0.1)
         timing_period = P('timing_log_period', 10.0)
@@ -532,6 +560,9 @@ class MissionNode(Node):
             # saved during the run too, so a crash or an e-stop still leaves a map on board
             self.create_timer(self.semantic_map_period, self.save_semantic_map)
         threading.Thread(target=self.perception_loop, daemon=True).start()
+        if self.control_thread:                       # last: everything it uses exists now
+            self.control_thr = threading.Thread(target=self.control_thread_loop, daemon=True, name='control')
+            self.control_thr.start()
         self.get_logger().info(f'Start zone {self.start_zone}, {len(self.route)} search waypoints: {self.route}')
 
     def _param(self, name, default):
@@ -569,6 +600,7 @@ class MissionNode(Node):
         if self.pose_ekf != 'drive':
             self.pose = self.raw_pose
 
+    @locked
     def on_odom(self, msg: Odometry):
         p = msg.pose.pose
         self.last_odom_rx = time.monotonic()
@@ -600,6 +632,7 @@ class MissionNode(Node):
             self.pose = self.raw_pose
 
     @guarded
+    @locked
     def on_map(self, msg: OccupancyGrid):
         i = msg.info
         if i.width == 0 or i.height == 0:
@@ -616,7 +649,48 @@ class MissionNode(Node):
             self.last_zone_refresh = now
             self.build_zone_distances()
         if self.route_mode == 'coverage' and not self.coverage_planned and self.arena_anchored:
-            self.plan_coverage_route()
+            self.plan_coverage_in_background()
+
+    def planning_now(self) -> bool:
+        return self.cov_thread is not None and self.cov_thread.is_alive()
+
+    def plan_coverage_in_background(self):
+        """WAIT: the coverage plan takes ~4 s on the Jetson (3.8 s on 8 Dec, a 4.4 s control stall). Plan in a thread
+        so the control loop (EKF, landmarks, AMCL start, look-around) keeps running; the run doesn't start until it
+        is done (control_step waits while planning_now())."""
+        if self.planning_now():
+            return
+
+        def work():
+            try:
+                self.plan_coverage_route()
+            except Exception as e:  # noqa: BLE001 - keep the lane route rather than re-planning every tick
+                self.get_logger().error(f'coverage planning failed: {e!r}: keeping the current route')
+                self.coverage_planned = True
+        self.cov_thread = threading.Thread(target=work, daemon=True, name='coverage')
+        self.cov_thread.start()
+
+    def extra_search_async(self, t: float):
+        """Route done: try_extra_search() (a ~4 s plan) in a thread. None while it runs (the car holds still), then
+        its answer once."""
+        if self.extra_job is None:
+            res = {}
+
+            def work():
+                try:
+                    res['ok'] = self.try_extra_search(t)
+                except Exception as e:  # noqa: BLE001 - a failed plan means exiting, as with no plan
+                    self.get_logger().error(f'extra search failed: {e!r}')
+                    res['ok'] = False
+            th = threading.Thread(target=work, daemon=True, name='extra_search')
+            self.extra_job = (th, res)
+            th.start()
+            return None
+        th, res = self.extra_job
+        if th.is_alive():
+            return None
+        self.extra_job = None
+        return res.get('ok', False)
 
     def start_pose_arena(self):
         """(x, y, yaw) of the car at the start, arena frame (start_yaw unset = facing the court centre)."""
@@ -779,6 +853,8 @@ class MissionNode(Node):
             return False
         if accept is not None and not accept(plan):
             return False
+        if self.state not in ('WAIT', 'SEARCH'):
+            return False                 # planned in the background and the run moved on (exit): keep its route
         route = [self.arena.odom_to_arena(*w)[:2] for w in plan.waypoints()]
         route = self.off_glass([(round(float(x), 2), round(float(y), 2)) for x, y in route])
         if self.route_end_wall_margin > 0:
@@ -1043,6 +1119,7 @@ class MissionNode(Node):
             self.save_floor_calibration('start-up fit')
         return True
 
+    @locked
     def on_imu(self, msg: Imu):
         a = msg.linear_acceleration
         self.imu_acc.append((a.x, a.y, a.z))
@@ -1137,35 +1214,54 @@ class MissionNode(Node):
                 self.timing.add('posters', time.monotonic() - t_start)
             time.sleep(max(0.02, self.perception_period - (time.monotonic() - t_start)))
 
+    def start_det_worker(self):
+        try:
+            self.det_worker = PerceptionWorker(self.det_kind, self.det_kw)
+        except Exception as e:  # noqa: BLE001 - any failure: detect in this process instead
+            self.det_worker = None
+            self.det_worker_fails += 1
+            self.get_logger().error(f'poster detector process failed to start: {e}')
+
+    def find_posters(self, bgr):
+        """-> (matches, {index: star on that SAFE poster}, stars in the whole frame): in the detector process, or here
+        if there is none. A dead or stuck process is replaced (3 failures: detect here from then on)."""
+        want_full = self.exit_color is None
+        w = self.det_worker
+        if w is not None:
+            try:
+                return w.analyse(bgr, want_full)
+            except Exception as e:  # noqa: BLE001 - died, hung or failed on this frame
+                self.det_worker = None
+                w.close()
+                self.det_worker_fails += 1
+                self.get_logger().error(f'poster detector process failed ({e}), {self.det_worker_fails} so far: '
+                                        + ('restarting it' if self.det_worker_fails < 3 else 'detecting in-process'))
+                if self.det_worker_fails < 3:
+                    self.start_det_worker()
+                if self.det_worker is None:
+                    self.detector = make_detector(self.det_kind, **self.det_kw)
+                return [], {}, []
+        return find_posters(self.detector, bgr, want_full)
+
     def process_frame(self, msg: Image):
         bgr = self.bridge.imgmsg_to_cv2(msg, desired_encoding='bgr8')
-        # 1. DETECT: posters in the frame (class + 4-corner outline), from the matcher or YOLO
-        matches = self.detector.detect(bgr)
+        # 1. DETECT: posters in the frame (class + 4-corner outline), from the matcher or YOLO, + exit stars
+        matches, poster_stars, frame_stars = self.find_posters(bgr)
         rows = [dict(label=m.label, score=round(float(m.score), 3), name=m.name,
                      quad=[[round(float(u), 1), round(float(v), 1)] for u, v in m.quad], dist=None, map=None,
                      note='') for m in matches]
         try:
-            self._process_matches(msg, bgr, matches, rows)
+            self._process_matches(msg, bgr.shape[1], matches, poster_stars, frame_stars, rows)
         finally:
             if rows and getattr(self, 'det_pub', None) is not None:
                 self.det_pub.publish(String(data=json.dumps(dict(
                     t=msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9, state=self.state, dets=rows))))
 
-    def _process_matches(self, msg, bgr, matches, rows):
+    def _process_matches(self, msg, img_w, matches, poster_stars, frame_stars, rows):
 
         # --- exit star (prioritise star read directly from any matched SAFE poster, then full-frame)
-        poster_stars = {}
-        for m in matches:
-            if m.label == 'SAFE':
-                if isinstance(m, Detection):      # YOLO: upright box, star at its top-right
-                    q = m.quad
-                    ps = detect_star_in_box(bgr, (q[0][0], q[0][1], q[2][0], q[2][1]))
-                else:                             # matcher: exact poster outline
-                    ps = detect_star_on_poster(bgr, m.quad)
-                if ps is not None:
-                    poster_stars[id(m)] = ps
         if self.exit_color is None:
-            stars = [st for st in list(poster_stars.values()) + detect_stars(bgr)
+            stars = [st for st in list(poster_stars.values()) + list(frame_stars)
                      if st.colour != self.start_zone]          # the start zone is never the exit
             if stars:
                 self.get_logger().info(f'saw {stars[0].colour} star ({self.latch.sightings + 1} sightings)',
@@ -1184,10 +1280,10 @@ class MissionNode(Node):
         R, t = self.lookup(msg.header.frame_id, msg.header.stamp)
         if R is None:
             return
-        scale = depth.shape[1] / bgr.shape[1]           # depth may be published at another resolution
+        scale = depth.shape[1] / img_w                  # depth may be published at another resolution
         fx, fy, cx, cy = K
         moving = self.speed_est > self.still_speed
-        for m, row in zip(matches, rows):
+        for i, (m, row) in enumerate(zip(matches, rows)):
             # 2. SIZE GATE: a tiny poster is far away, so its class (and depth) can't be trusted yet
             if m.height_px < self.min_poster_px:
                 row['note'] = f'too small ({m.height_px:.0f} px)'
@@ -1212,7 +1308,7 @@ class MissionNode(Node):
             #    sightings made while moving count less (motion blur, image/pose timing)
             conf = m.score * (self.moving_conf_scale if moving else 1.0)  # motion blur: trust less
             ax, ay, _ = self.arena.odom_to_arena(pos[0], pos[1])
-            ps = poster_stars.get(id(m))
+            ps = poster_stars.get(i)
             poster_name = f'{m.name} ({ps.colour.upper()} Star)' if ps else m.name
             with self.registry_lock:
                 tg = self.registry.add(m.label, conf, ax, ay, self.elapsed(), poster=poster_name,
@@ -1267,15 +1363,31 @@ class MissionNode(Node):
         elif self.last_pose_sample is None:
             self.last_pose_sample = (now, self.pose[0], self.pose[1])
 
+    def control_thread_loop(self):
+        """control_thread: control_loop every 0.1 s on its own clock (a late tick doesn't make the next one late)."""
+        period, nxt = 0.1, time.monotonic()
+        while rclpy.ok() and not self.stopping:
+            self.control_loop()
+            nxt += period
+            d = nxt - time.monotonic()
+            if d > 0:
+                time.sleep(d)
+            else:
+                nxt = time.monotonic()               # fell behind: don't try to catch up with a burst
+
     def control_loop(self):
+        if self.stopping:
+            return
         self.timing.tick()
         try:
-            self.control_step()
+            with self.cb_lock:
+                self.control_step()
         except Exception as e:  # noqa: BLE001 - on Foxy an exception would end the run: stop for this tick only
             self.get_logger().error(f'control loop failed: {e!r}\n{traceback.format_exc()}',
                                     throttle_duration_sec=5.0)
             self.send(0.0, 0.0)
 
+    @locked
     def on_landmark_fix(self, msg: String):
         """A fix from zone_fix (mode 'fuse'): into the EKF (landmark_fusion)."""
         if self.lm is None or not self.fusion.ekf.initialised:
@@ -1295,6 +1407,7 @@ class MissionNode(Node):
         except Exception as e:  # noqa: BLE001 - never end the run
             self.get_logger().error(f'landmark fix failed: {e!r}', throttle_duration_sec=5.0)
 
+    @locked
     def on_skyline_obs(self, msg: String):
         """A skyline observation from zone_fix: does the camera match the map at the EKF pose (lost check)?"""
         if self.lm is None or self.hm is None or not self.fusion.ekf.initialised:
@@ -1481,7 +1594,10 @@ class MissionNode(Node):
                 self.anchor_arena()
             if self.arena_anchored and (self.planner is not None or self.live_map) \
                     and self.route_mode == 'coverage' and not self.coverage_planned:
-                self.plan_coverage_route()
+                self.plan_coverage_in_background()
+            if self.planning_now():
+                self.get_logger().info('Planning the coverage route...', throttle_duration_sec=3.0)
+                return
             if self.route_mode == 'coverage' and not self.coverage_planned and self.use_planner:
                 now = time.monotonic()
                 self.wait_since = self.wait_since or now
@@ -1503,7 +1619,8 @@ class MissionNode(Node):
                     self.anchor_arena()
                     if self.route_mode == 'coverage' and (self.planner is not None or self.live_map):
                         self.coverage_planned = False
-                        self.plan_coverage_route()
+                        self.plan_coverage_in_background()
+                        return                    # start once the new route is planned
                 self.t0 = time.monotonic()
                 self.start_pose = tuple(self.pose)
                 self.get_logger().info(
@@ -1531,8 +1648,13 @@ class MissionNode(Node):
                 self.start_exit(f'all {self.num_targets} targets found')
             elif t > self.search_time_limit:
                 self.start_exit('search time limit')
-            elif self.wp_index >= len(self.route) and not self.try_extra_search(t):
-                self.start_exit('search route complete')
+            elif self.wp_index >= len(self.route) or self.extra_job is not None:
+                more = self.extra_search_async(t)
+                if more is None:
+                    self.get_logger().info('Route done: planning an extra search stretch...', throttle_duration_sec=3.0)
+                    return self.send(0.0, 0.0)
+                if not more:
+                    self.start_exit('search route complete')
         if self.state == 'EXIT_PENDING':
             self.start_exit('retry')
 
@@ -2133,6 +2255,11 @@ def main(args=None):
         # Ctrl-C usually arrives twice (the terminal signals the whole process group and ros2 launch
         # forwards it again): ignore the repeats so the stop commands, report and map save finish
         signal.signal(signal.SIGINT, signal.SIG_IGN)
+        node.stopping = True             # the control thread sends nothing more
+        if node.control_thr is not None:
+            node.control_thr.join(timeout=1.0)
+        if node.det_worker is not None:
+            node.det_worker.close()
         for _ in range(5):
             node.send(0.0, 0.0)
         time.sleep(0.2)                  # let the stop commands go out before the node is destroyed
