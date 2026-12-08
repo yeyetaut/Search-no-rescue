@@ -496,6 +496,8 @@ class MissionNode(Node):
         self.create_subscription(PointStamped, '/clicked_point', self.on_clicked_point, 10)
         self.cmd_pub = self.create_publisher(Twist, P('cmd_vel_topic', '/cmd_vel'), 10)
         self.report_pub = self.create_publisher(String, '/sar/report', 10)
+        # every recognised poster per frame (box, class, score, depth, map position) for loc_viz.py
+        self.det_pub = self.create_publisher(String, '/sar/detections', 10)
         self.marker_pub = self.create_publisher(MarkerArray, '/sar/markers', 10)
         self.steer_debug_pub = self.create_publisher(Float32MultiArray, '/sar/steer_debug', 10)
         self.scan_pub = self.create_publisher(LaserScan, P('scan_topic', '/sar/scan'), 10) \
@@ -1132,6 +1134,17 @@ class MissionNode(Node):
         bgr = self.bridge.imgmsg_to_cv2(msg, desired_encoding='bgr8')
         # 1. DETECT: posters in the frame (class + 4-corner outline), from the matcher or YOLO
         matches = self.detector.detect(bgr)
+        rows = [dict(label=m.label, score=round(float(m.score), 3), name=m.name,
+                     quad=[[round(float(u), 1), round(float(v), 1)] for u, v in m.quad], dist=None, map=None,
+                     note='') for m in matches]
+        try:
+            self._process_matches(msg, bgr, matches, rows)
+        finally:
+            if rows and getattr(self, 'det_pub', None) is not None:
+                self.det_pub.publish(String(data=json.dumps(dict(
+                    t=msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9, state=self.state, dets=rows))))
+
+    def _process_matches(self, msg, bgr, matches, rows):
 
         # --- exit star (prioritise star read directly from any matched SAFE poster, then full-frame)
         poster_stars = {}
@@ -1158,6 +1171,8 @@ class MissionNode(Node):
         # --- target posters
         depth, K, pose = self.depth, self.K, self.pose
         if depth is None or K is None or pose is None or not matches:
+            for r in rows:
+                r['note'] = 'no depth / pose yet'
             return
         R, t = self.lookup(msg.header.frame_id, msg.header.stamp)
         if R is None:
@@ -1165,21 +1180,26 @@ class MissionNode(Node):
         scale = depth.shape[1] / bgr.shape[1]           # depth may be published at another resolution
         fx, fy, cx, cy = K
         moving = self.speed_est > self.still_speed
-        for m in matches:
+        for m, row in zip(matches, rows):
             # 2. SIZE GATE: a tiny poster is far away, so its class (and depth) can't be trusted yet
             if m.height_px < self.min_poster_px:
+                row['note'] = f'too small ({m.height_px:.0f} px)'
                 continue
             # 3. DEPTH: median ZED depth over the middle of the poster (edges mix in the background)
             z = depth_at(depth, m.quad, scale)
+            row['dist'] = None if z is None else round(float(z), 2)
             if z is None:
+                row['note'] = 'no depth'
                 self.get_logger().info(f'poster {m.name} seen but no depth', throttle_duration_sec=2.0)
                 continue
             # 4. PIXEL -> CAMERA 3D -> ODOM/MAP frame (TF from the camera frame at this image)
             u, v = m.center
             p_cam = pixel_to_camera(u * scale, v * scale, z, fx, fy, cx, cy)
             pos = R @ p_cam + t
+            row['map'] = [round(float(pos[0]), 3), round(float(pos[1]), 3)]
             # 5. RANGE GATE: depth error grows with distance squared
             if math.hypot(pos[0] - pose[0], pos[1] - pose[1]) > self.max_target_range:
+                row['note'] = 'too far'
                 continue
             # 6. MERGE into the registry (median position, confidence-weighted class votes);
             #    sightings made while moving count less (motion blur, image/pose timing)
@@ -1191,6 +1211,7 @@ class MissionNode(Node):
                 tg = self.registry.add(m.label, conf, ax, ay, self.elapsed(), poster=poster_name,
                                        map_x=float(pos[0]), map_y=float(pos[1]),
                                        seen_from=self.arena.odom_to_arena(pose[0], pose[1])[:2])
+            row['note'], row['target'] = 'added', tg.id
             self.get_logger().info(
                 f'poster "{poster_name}" -> {m.label} (dist={z:.2f} m, map=({pos[0]:.2f}, {pos[1]:.2f}), '
                 f'arena=({ax:.2f}, {ay:.2f}), score={m.score:.2f}, {m.inliers} inl) '

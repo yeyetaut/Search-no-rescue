@@ -1,0 +1,12 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Car: localisation + posters</title>
+<style>body{margin:0;background:#222;color:#ddd;font:13px -apple-system,sans-serif;text-align:center}
+img{max-height:92vh;max-width:100vw;margin-top:4px}#k{padding:4px;line-height:1.5}</style></head>
+<body><div id="k">Map: front wall at the top, 1 m grid · <b>thick arrow</b> = fused pose (green ok / orange unsure /
+red LOST) with its 1-sigma circle · grey arrow = AMCL · purple arrows = hypotheses while lost · blue line = trail ·
+dots = recent fixes (red cone, cyan skyline, pink mat) · small dots = poster sightings · filled circles = targets
+(class letter + observations) · hollow squares = where posters are expected, with the error to the nearest target ·
+Right: camera with recognised posters, latest poster crops</div>
+<img id="m" src="loc_viz.jpg">
+<script>setInterval(()=>{document.getElementById('m').src='loc_viz.jpg?'+Date.now()},2000)</script>
+</body></html>
