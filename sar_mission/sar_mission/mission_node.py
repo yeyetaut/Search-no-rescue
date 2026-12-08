@@ -67,6 +67,8 @@ from sar_mission.floor_colour import colour_floor_ranges, floor_mask, nose_on_fl
 from sar_mission.exit_star import ExitLatch, detect_star_in_box, detect_star_on_poster, detect_stars
 from sar_mission.planner import GridPlanner, lookahead_point
 from sar_mission.pose_ekf import EKFParams, PoseFusion, apply_correction, compose, correction
+from sar_mission.landmark_fusion import (Fix, LandmarkFusion, amcl_reset_needed, fix_from_json, obs_from_json,
+                                         scorer_for, state_to_json)
 from sar_mission.semantic_map import save_semantic_map
 from sar_mission.detectors import Detection, make_detector
 from sar_mission.loop_timing import LoopTiming
@@ -291,8 +293,33 @@ class MissionNode(Node):
         elif self.pose_ekf != 'off':
             self.get_logger().warn(f"pose_ekf '{self.pose_ekf}' unknown (off | shadow | drive): off")
             self.pose_ekf = 'off'
+        # landmark fusion (landmark_fusion.py, 8 Dec): zone_fix's mat / cone / skyline fixes (zone_fix mode 'fuse')
+        # and AMCL's pose go into the EKF as weighted, gated fixes; it notices when it is lost and recovers with
+        # several hypotheses. Needs pose_ekf shadow or drive. In drive the car uses its pose, and while lost it stops
+        # and looks around (lost_look_around).
+        self.lm = None
+        self.hm = None
+        self.amcl_reset = P('amcl_reset_from_ekf', True)        # EKF sure (< 0.15 m) and AMCL > 0.5 m off -> /initialpose
+        self.amcl_reset_interval = P('amcl_reset_interval', 5.0)
+        self.last_amcl_reset = 0.0
+        self.lost_look_around = P('lost_look_around', True)
+        self.lost_wait = P('lost_wait', 4.0)                     # s standing still for fixes, then
+        self.lost_creep_time = P('lost_creep_time', 1.0)         # s creeping on an arc to see something new
+        self.lost_creep_speed = P('lost_creep_speed', 0.6)
+        self.lost_phase = None                                   # ('wait' | 'creep', until)
+        self.lm_logged = 0
+        self.last_fstate = 0.0
+        if self.fusion is not None and P('landmarks', True):
+            self.lm = LandmarkFusion(self.fusion.ekf)
+            self.fusion.followers = lambda: [h.ekf for h in self.lm.hyps]
+            try:
+                from sar_mission.skyline import load_heightmap
+                self.hm = load_heightmap(P('heightmap_file', ''))
+            except Exception as e:  # noqa: BLE001 - no skyline 'lost' check, the rest still works
+                self.get_logger().error(f'landmarks: no height map ({e!r}): skyline lost check off')
         self.raw_pose = None          # the pose without the EKF (TF or ZED odometry)
         self.zed_pose = None          # the latest ZED odometry pose (odom -> camera), for map fixes
+        self.zed_pose3 = None         # the same in 3D (position, orientation msg): AMCL's pose = map->odom x this
         self.pose_corr = None         # drive: raw pose -> EKF pose, applied to perception lookups too
         self.last_odom_rx = None      # monotonic time of the last ZED odometry message
         self.last_ekf_log = 0.0
@@ -471,7 +498,12 @@ class MissionNode(Node):
         self.scan_pub = self.create_publisher(LaserScan, P('scan_topic', '/sar/scan'), 10) \
             if self.scan_publish else None
         self.initial_pose_pub = self.create_publisher(PoseWithCovarianceStamped, '/initialpose', 10) \
-            if self.publish_initial_pose else None
+            if self.publish_initial_pose or self.lm is not None else None
+        if self.lm is not None:
+            self.create_subscription(String, '/sar/landmark_fix', self.on_landmark_fix, 20)
+            self.create_subscription(String, '/sar/skyline_obs', self.on_skyline_obs, 5)
+            self.fstate_pub = self.create_publisher(String, '/sar/fusion_state', 10)
+            self.fused_pose_pub = self.create_publisher(PoseWithCovarianceStamped, '/sar/fused_pose', 10)
         self.create_timer(0.1, self.control_loop)
         self.create_timer(2.0, self.publish_report)
         self.timing = LoopTiming(control_period=0.1)
@@ -531,10 +563,14 @@ class MissionNode(Node):
         if self.fusion is not None:
             zed = (p.position.x, p.position.y, yaw_from_quat(p.orientation))
             self.zed_pose = zed
+            self.zed_pose3 = (np.array([p.position.x, p.position.y, p.position.z]), p.orientation)
             if self.pose_source == 'odom':
                 self.raw_pose = zed
             try:
-                self.fusion.on_odom(msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9, zed, self.raw_pose)
+                t_odom = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+                self.fusion.on_odom(t_odom, zed, self.raw_pose)
+                if self.lm is not None and self.fusion.ekf.initialised:
+                    self.lm.tick(t_odom)
             except Exception as e:  # noqa: BLE001 - the filter must never end the run
                 self.get_logger().error(f'pose EKF (odometry) failed: {e!r}', throttle_duration_sec=5.0)
         if self.pose_jump_stop > 0:
@@ -1208,6 +1244,120 @@ class MissionNode(Node):
                                     throttle_duration_sec=5.0)
             self.send(0.0, 0.0)
 
+    def on_landmark_fix(self, msg: String):
+        """A fix from zone_fix (mode 'fuse'): into the EKF (landmark_fusion)."""
+        if self.lm is None or not self.fusion.ekf.initialised:
+            return
+        try:
+            fix, note = fix_from_json(msg.data)
+            before = self.lm.pose()
+            res = self.lm.fix(fix, self.fusion.ekf.t)
+            after = self.lm.pose()
+            sp, _ = self.lm.ekf.std()
+            self.get_logger().info(
+                f'LANDMARK {fix.kind}{" " + note if note else ""} ({len(fix.poses)} candidate'
+                f'{"s" if len(fix.poses) > 1 else ""}, {self.fusion.ekf.t - fix.t:.1f} s old): {res}; EKF '
+                f'({after[0]:+.2f}, {after[1]:+.2f}) yaw {math.degrees(after[2]):+.0f}, moved '
+                f'{math.dist(before[:2], after[:2]):.2f} m, sd {sp:.2f} [{self.lm.state()}]')
+            self.log_lm()
+        except Exception as e:  # noqa: BLE001 - never end the run
+            self.get_logger().error(f'landmark fix failed: {e!r}', throttle_duration_sec=5.0)
+
+    def on_skyline_obs(self, msg: String):
+        """A skyline observation from zone_fix: does the camera match the map at the EKF pose (lost check)?"""
+        if self.lm is None or self.hm is None or not self.fusion.ekf.initialised:
+            return
+        try:
+            t_img, obs, K, floor = obs_from_json(msg.data)
+            if obs.n_valid < 30:
+                return
+            scorer = scorer_for(self.hm, obs, K, floor, self.lm.hist, t_img)
+            if scorer is None:
+                return
+            res = self.lm.skyline_mismatch(scorer, self.fusion.ekf.t)
+            if res != 'ok' or self.lm.lost:
+                self.get_logger().info(f'SKYLINE check: {res} [{self.lm.state()}, {len(self.lm.hyps)} hypotheses]')
+            self.log_lm()
+        except Exception as e:  # noqa: BLE001
+            self.get_logger().error(f'skyline check failed: {e!r}', throttle_duration_sec=5.0)
+
+    def log_lm(self):
+        for line in self.lm.log[self.lm_logged:]:
+            self.get_logger().warn(f'LOCALISATION {line}')
+        self.lm_logged = len(self.lm.log)
+
+    def landmark_tick(self, corr, amcl_pose):
+        """Every control tick with landmarks on: AMCL's pose as a fix (when map -> odom changes), the AMCL reset,
+        and the fused state for zone_fix / rviz."""
+        f, lm = self.fusion, self.lm
+        if corr is not None and amcl_pose is not None:
+            last, f.last_corr = f.last_corr, tuple(corr)
+            if last is None or math.dist(last[:2], corr[:2]) > 1e-3 or abs(wrap_angle(last[2] - corr[2])) > 1e-3:
+                before = lm.pose()
+                res = lm.fix(Fix(f.ekf.t, 'amcl', [tuple(amcl_pose)]), f.ekf.t)
+                p = lm.pose()
+                self.get_logger().info(f'LANDMARK amcl ({amcl_pose[0]:+.2f}, {amcl_pose[1]:+.2f}) yaw '
+                                       f'{math.degrees(amcl_pose[2]):+.0f}: {res}; EKF ({p[0]:+.2f}, {p[1]:+.2f}) yaw '
+                                       f'{math.degrees(p[2]):+.0f}, moved {math.dist(before[:2], p[:2]):.2f} m, sd '
+                                       f'{lm.ekf.std()[0]:.2f} [{lm.state()}]')
+                self.log_lm()
+            reset = amcl_reset_needed(lm, amcl_pose) if self.amcl_reset else None
+            now = time.monotonic()
+            if reset is not None and now - self.last_amcl_reset > self.amcl_reset_interval \
+                    and self.initial_pose_pub is not None:
+                self.last_amcl_reset = now
+                self.get_logger().warn(f'LOCALISATION AMCL ({amcl_pose[0]:+.2f}, {amcl_pose[1]:+.2f}) is '
+                                       f'{math.dist(reset[:2], amcl_pose[:2]):.2f} m from the EKF, which is sure: '
+                                       f'resetting AMCL to ({reset[0]:+.2f}, {reset[1]:+.2f}) yaw '
+                                       f'{math.degrees(reset[2]):+.0f}')
+                self.publish_pose(self.initial_pose_pub, reset, 0.1, math.radians(5))
+        now = time.monotonic()
+        if now - self.last_fstate >= 0.5:
+            self.last_fstate = now
+            self.fstate_pub.publish(String(data=state_to_json(lm, f.ekf.t)))
+            sp, sy = lm.ekf.std()
+            self.publish_pose(self.fused_pose_pub, lm.pose(), sp, sy)
+
+    def publish_pose(self, pub, pose, pos_sd, yaw_sd):
+        m = PoseWithCovarianceStamped()
+        m.header.frame_id = 'map'
+        m.header.stamp = self.get_clock().now().to_msg()
+        m.pose.pose.position.x, m.pose.pose.position.y = float(pose[0]), float(pose[1])
+        m.pose.pose.orientation.z, m.pose.pose.orientation.w = math.sin(pose[2] / 2), math.cos(pose[2] / 2)
+        cov = [0.0] * 36
+        cov[0] = cov[7] = float(pos_sd) ** 2
+        cov[35] = float(yaw_sd) ** 2
+        m.pose.covariance = cov
+        pub.publish(m)
+
+    def look_around(self, now: float):
+        """Drive mode, localisation lost: stand still for fixes (lost_wait s); if still lost, creep forward on a
+        full-lock arc for lost_creep_time s (only if the depth scan ahead is clear) to see something new; repeat.
+        The pose is not trusted, so only the raw depth scan is used (no virtual walls)."""
+        self.progress_ref = None
+        self.wp_start += 0.1                  # doesn't count towards the waypoint timeout
+        ph = self.lost_phase
+        if ph is None or (ph[0] == 'creep' and now >= ph[1]):
+            self.lost_phase = ('wait', now + self.lost_wait)
+            self.get_logger().warn('LOCALISATION lost: stopping to look', throttle_duration_sec=2.0)
+            return self.send(0.0, 0.0)
+        if ph[0] == 'wait' and now < ph[1]:
+            return self.send(0.0, 0.0)
+        if ph[0] == 'wait':
+            clear = False
+            if self.scan is not None and now - self.scan[2] < 0.5:
+                r, a = np.nan_to_num(np.asarray(self.scan[0], float), nan=np.inf), np.asarray(self.scan[1], float)
+                ahead = np.abs(a) < math.radians(35)
+                clear = bool(ahead.any()) and float(np.min(r[ahead])) > self.avoid.stop_dist + 0.35
+            if not clear:
+                self.lost_phase = ('wait', now + 1.0)
+                self.get_logger().warn('LOCALISATION lost and the way ahead is not clear: waiting',
+                                       throttle_duration_sec=3.0)
+                return self.send(0.0, 0.0)
+            self.lost_phase = ('creep', now + self.lost_creep_time)
+            self.get_logger().warn('LOCALISATION still lost: creeping on an arc to look around')
+        return self.send(self.lost_creep_speed, self.avoid.max_steer)
+
     def step_ekf(self) -> bool:
         """RTAB-Map corrections into the EKF, its log line, and in 'drive' the pose. False = hold the car still."""
         f = self.fusion
@@ -1225,18 +1375,40 @@ class MissionNode(Node):
                     # the fix = this exact map -> odom x the latest ZED pose. (raw_pose comes from a lookup through the
                     # whole chain, which interpolates AMCL's future-stamped map -> odom between its old and new
                     # value: right after a jump it holds only part of it, and the EKF never saw the rest. 8 Dec.)
-                    fix = compose(corr, self.zed_pose) if self.zed_pose is not None else self.raw_pose
-                    res = f.on_map_correction(corr, fix)
+                    fix = self.raw_pose
+                    if self.zed_pose3 is not None:
+                        # in 3D, as TF chains them: AMCL computes map -> odom against the tilted camera link, so
+                        # map -> odom carries some roll / pitch, and a 2D compose(corr, zed_pose) is off by
+                        # ~0.3 m when the ZED's odom origin is ~2 m away (8 Dec smoke test, camera roll -3 deg)
+                        R1 = quat_to_matrix(tf.transform.rotation)
+                        R = R1 @ quat_to_matrix(self.zed_pose3[1])
+                        t = R1 @ self.zed_pose3[0] + np.array([tr.x, tr.y, tr.z])
+                        fix = (float(t[0]), float(t[1]), math.atan2(R[1, 0], R[0, 0]))
+                    elif self.zed_pose is not None:
+                        fix = compose(corr, self.zed_pose)
+                    if self.lm is not None:
+                        if f.ekf.initialised:
+                            self.landmark_tick(corr, fix)
+                        res = ''
+                    else:
+                        res = f.on_map_correction(corr, fix)
                     if res in ('rejected', 'forced'):
                         self.get_logger().warn(f'EKF: map fix (AMCL / RTAB-Map) {res} (pose {fix[0]:.2f}, '
                                                f'{fix[1]:.2f}; filter {f.ekf.pose[0]:.2f}, {f.ekf.pose[1]:.2f})')
             now = time.monotonic()
             if f.ekf.initialised and self.ekf_log_period > 0 and now - self.last_ekf_log >= self.ekf_log_period:
                 self.last_ekf_log = now
-                self.get_logger().info(f'{f.summary(self.raw_pose)} [{self.pose_ekf}]')
+                lm = ''
+                if self.lm is not None:
+                    st, p = self.lm.stats, self.lm.pose()
+                    lm = (f'; landmarks {self.lm.state().upper()}: pose ({p[0]:+.2f}, {p[1]:+.2f}) yaw '
+                          f'{math.degrees(p[2]):+.0f}, fixes {st["accepted"]} used / {st["gated"]} gated, lost '
+                          f'{st["lost"]}x, recovered {st["recovered"]}x'
+                          + (f', {len(self.lm.hyps)} hypotheses' if self.lm.lost else ''))
+                self.get_logger().info(f'{f.summary(self.raw_pose)}{lm} [{self.pose_ekf}]')
             if self.pose_ekf != 'drive' or not f.ekf.initialised:
                 return True
-            self.pose = f.ekf.pose
+            self.pose = self.lm.pose() if self.lm is not None else f.ekf.pose
             if self.raw_pose is not None:
                 self.pose_corr = correction(self.pose, self.raw_pose)
             stale = self.last_odom_rx is None or now - self.last_odom_rx > 0.5
@@ -1336,6 +1508,15 @@ class MissionNode(Node):
             if not ekf_ok:
                 self.send(0.0, 0.0)
                 return
+            if self.lm is not None and self.lost_look_around and self.pose_ekf == 'drive' and self.lm.lost \
+                    and self.reversing is None:
+                return self.look_around(time.monotonic())
+            if self.lost_phase is not None:
+                self.lost_phase = None
+                self.get_logger().info('LOCALISATION found again: back on the route')
+                self.plan = None                  # the pose moved: plan the path again from where the car is
+                self.progress_ref = None
+                self.heading_pid.soft_reset()
             self.follow_route()
 
     # ------------------------------------------------------------------ time budget

@@ -108,6 +108,30 @@ def bare(mode='drive', pose_source='tf'):
     n.tf_buffer = TFBuf()
     n.imu_acc, n.imu_frame = [], ''
     n.impact_detect, n.impact_min_jolt, n.floor = False, 0.0, None
+    n.lm = None
+    return n
+
+
+class Pub:
+    def __init__(self):
+        self.msgs = []
+
+    def publish(self, m):
+        self.msgs.append(m)
+
+
+def bare_lm(mode='shadow'):
+    """A bare node with landmark fusion on (as __init__ sets it up with landmarks: true)."""
+    from sar_mission.landmark_fusion import LandmarkFusion
+    n = bare(mode)
+    n.lm = LandmarkFusion(n.fusion.ekf)
+    n.fusion.followers = lambda: [h.ekf for h in n.lm.hyps]
+    n.hm = None
+    n.amcl_reset, n.amcl_reset_interval, n.last_amcl_reset = True, 5.0, 0.0
+    n.lost_look_around, n.lost_wait, n.lost_creep_time, n.lost_creep_speed = True, 4.0, 1.0, 0.6
+    n.lost_phase, n.lm_logged, n.last_fstate = None, 0, 0.0
+    n.initial_pose_pub, n.fstate_pub, n.fused_pose_pub = Pub(), Pub(), Pub()
+    n.get_clock = lambda: NS(now=lambda: NS(to_msg=lambda: None))
     return n
 
 
@@ -181,3 +205,94 @@ def test_a_filter_error_falls_back_to_the_raw_pose():
     assert M.step_ekf(n) is True
     assert n.pose == n.raw_pose and n.pose_corr is None
     assert any(k == 'error' and 'raw pose' in m for k, m in n.log.lines)
+
+
+# ---------------------------------------------------------------- landmark fusion (8 Dec)
+def test_landmarks_amcl_relocalisation_is_a_fix_and_state_is_published():
+    n = bare_lm('drive')
+    M.update_pose_from_tf(n)
+    t = drive(n, 1.0)
+    n.tf_buffer.map_odom = (0.3, -0.1, 0.0)
+    n.tf_buffer.cam = (0.5 * t + 0.3, -0.1, 0.0)
+    M.update_pose_from_tf(n)
+    M.step_ekf(n)
+    assert n.lm.stats['accepted'] >= 1 and n.fusion.ekf.stats.loc_ok == 0     # through the fusion, not on_map_correction
+    assert n.pose[0] > 0.5 * t + 0.05
+    assert n.fstate_pub.msgs and not n.initial_pose_pub.msgs                  # AMCL close: no reset
+
+
+def test_landmark_fix_message_moves_the_filter():
+    from sar_mission.landmark_fusion import Fix, fix_to_json
+    n = bare_lm('drive')
+    M.update_pose_from_tf(n)
+    drive(n, 1.0)
+    p, used = n.fusion.ekf.pose, n.lm.stats['accepted']
+    # a cone fix from an image 0.5 s old (the car drove 0.25 m since): 0.1 m to the left of where the car was then
+    fix = Fix(n.fusion.ekf.t - 0.5, 'cones', [(p[0] - 0.25, p[1] + 0.1, p[2])])
+    M.on_landmark_fix(n, NS(data=fix_to_json(fix, 'cone_l, cone_r')))
+    assert n.lm.stats['accepted'] == used + 1
+    assert n.fusion.ekf.pose[1] - p[1] > 0.03 and abs(n.fusion.ekf.pose[0] - p[0]) < 0.05   # carried forward
+    assert any('LANDMARK cones cone_l, cone_r' in m for _, m in n.log.lines)
+
+
+def test_amcl_far_from_a_sure_ekf_is_reset():
+    n = bare_lm('shadow')
+    M.update_pose_from_tf(n)
+    t = drive(n, 1.0)
+    n.fusion.ekf.P[:3, :3] = np.diag([0.05 ** 2, 0.05 ** 2, math.radians(2) ** 2])
+    n.tf_buffer.map_odom = (0.0, 1.2, 0.0)                  # AMCL jumps 1.2 m sideways
+    n.tf_buffer.cam = (0.5 * t, 1.2, 0.0)
+    M.update_pose_from_tf(n)
+    M.step_ekf(n)
+    assert len(n.initial_pose_pub.msgs) == 1
+    assert any('resetting AMCL' in m for _, m in n.log.lines)
+    M.step_ekf(n)
+    assert len(n.initial_pose_pub.msgs) == 1                # rate-limited
+
+
+def test_lost_in_drive_mode_stops_then_creeps_only_when_clear():
+    n = bare_lm('drive')
+    M.update_pose_from_tf(n)
+    drive(n, 1.0)
+    n.lm._go_lost(n.fusion.ekf.t, 'test')
+    sent = []
+    n.send = lambda v, s: sent.append((v, s))
+    n.avoid = NS(stop_dist=0.45, max_steer=0.2)
+    n.wp_start, n.progress_ref = 0.0, None
+    angles = np.radians(np.linspace(-45, 45, 31))
+    n.scan = (np.full(31, 3.0), angles, time.monotonic())
+    now = time.monotonic()
+    M.look_around(n, now)
+    assert sent[-1] == (0.0, 0.0) and n.lost_phase[0] == 'wait'
+    n.scan = (n.scan[0], angles, now + 4.1)
+    M.look_around(n, now + 4.1)                             # waited: way ahead clear -> creep on an arc
+    assert sent[-1] == (0.6, 0.2) and n.lost_phase[0] == 'creep'
+    M.look_around(n, now + 5.2)                             # creep over -> stand and look again
+    assert sent[-1] == (0.0, 0.0) and n.lost_phase[0] == 'wait'
+    n.scan = (np.full(31, 0.5), angles, now + 9.3)         # something close ahead
+    M.look_around(n, now + 9.3)
+    assert sent[-1] == (0.0, 0.0) and n.lost_phase[0] == 'wait'
+
+
+def test_amcl_pose_is_chained_in_3d():
+    """map -> odom with a roll (AMCL against a tilted camera link): the fix must match TF's 3D chain."""
+    n = bare_lm('shadow')
+    roll = math.radians(-3.0)
+    q_roll_yaw = NS(x=math.sin(roll / 2) * math.cos(0.3), y=-math.sin(roll / 2) * math.sin(0.3),
+                    z=math.cos(roll / 2) * math.sin(0.3), w=math.cos(roll / 2) * math.cos(0.3))   # yaw 0.6, roll -3
+    R1 = mn.quat_to_matrix(q_roll_yaw)
+    t1 = np.array([1.0, -2.0, 0.0])
+    zed_t = np.array([-0.68, 1.69, 0.18])
+    n.zed_pose3 = (zed_t, quat(2.6))
+    n.zed_pose = (zed_t[0], zed_t[1], 2.6)
+    n.raw_pose = (0.0, 0.0, 0.0)
+    n.fusion.ekf.init((0.0, 0.0, 0.0), 0.0)
+    got = []
+    n.landmark_tick = lambda corr, fix: got.append(fix)
+    n.tf_buffer.lookup_transform = lambda *a, **k: NS(transform=NS(translation=NS(x=t1[0], y=t1[1], z=t1[2]),
+                                                                   rotation=q_roll_yaw))
+    M.step_ekf(n)
+    want = R1 @ zed_t + t1
+    R = R1 @ mn.quat_to_matrix(quat(2.6))
+    assert got and got[0][:2] == pytest.approx(want[:2], abs=1e-9)
+    assert got[0][2] == pytest.approx(math.atan2(R[1, 0], R[0, 0]), abs=1e-9)

@@ -14,6 +14,8 @@ Start the camera and the car first. The ZED must not publish map -> odom itself 
 Localisation test, driving by hand with the controller (the mission node never leaves WAIT):
   ros2 launch sar_mission png_map.launch.py drive:=false rviz:=true start_zone:=green start_yaw_deg:=-90.0
 zone_fix:=log|reset adds the zone-mat landmarks (zone_fix.py); map:=~/maps/court_ply.yaml is the arena scan map.
+zone_fix:=fuse (8 Dec): mats, cones and the skyline go to the mission node's pose EKF (landmark_fusion.py), which
+also takes AMCL's pose, notices when it is lost, and resets AMCL when it is sure and AMCL is > 0.5 m off.
 """
 
 import os
@@ -77,7 +79,7 @@ def launch_setup(context):
         Node(package='sar_mission', executable='zone_fix', name='zone_fix', output='screen',
              parameters=[{'mode': get('zone_fix'),
                           **({'camera_height': float(get('camera_height'))} if get('camera_height') else {})}],
-             condition=IfCondition(str(get('zone_fix') in ('log', 'reset')))),
+             condition=IfCondition(str(get('zone_fix') in ('log', 'reset', 'fuse')))),
         Node(package='rviz2', executable='rviz2', name='rviz2',
              arguments=['-d', os.path.join(share, 'rviz', 'localization.rviz')],
              condition=IfCondition(get('rviz'))),
@@ -92,7 +94,7 @@ def generate_launch_description():
                                description='false: localise only, the mission node never drives (hand driving)'),
          DeclareLaunchArgument('rviz', default_value='false'),
          DeclareLaunchArgument('zone_fix', default_value='off',
-                               description='zone mats as landmarks: off | log | reset (zone_fix.py)'),
+                               description='landmarks (zone_fix.py): off | log | reset | fuse (into the EKF)'),
          DeclareLaunchArgument('camera_height', default_value='',
                                description="ZED lens height (m); '' = camera_height in mission.yaml"),
          DeclareLaunchArgument('params_file', default_value='',

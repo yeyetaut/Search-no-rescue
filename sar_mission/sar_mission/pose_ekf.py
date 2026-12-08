@@ -297,6 +297,7 @@ class PoseFusion:
         self.prev = None              # (stamp, ZED pose)
         self.last_corr = None         # last map->odom seen
         self.last_fix = ''
+        self.followers = lambda: []   # more filters fed the same odometry and gyro (landmark_fusion hypotheses)
 
     def on_imu(self, t: float, gyro: Sequence[float], acc: Sequence[float]):
         if self.up is None:
@@ -323,13 +324,15 @@ class PoseFusion:
         dt = t - t0
         if dt <= 0:
             return
-        ekf.predict(t)
         rates = [r for s, r in self.gyro if s <= t]
         self.gyro = [g for g in self.gyro if g[0] > t]
-        if rates:
-            ekf.update_gyro(float(np.mean(rates)), len(rates))
-        if dt <= ekf.p.max_dt:
-            ekf.update_odom(*odom_step(z0, zed_pose, dt), t)
+        step = odom_step(z0, zed_pose, dt) if dt <= ekf.p.max_dt else None
+        for e in [ekf] + [f for f in self.followers() if f.initialised]:
+            e.predict(t)
+            if rates:
+                e.update_gyro(float(np.mean(rates)), len(rates))
+            if step is not None:
+                e.update_odom(*step, t)
         self.prev = (t, tuple(zed_pose))
 
     def on_map_correction(self, map_odom: Pose, map_pose: Pose) -> str:

@@ -10,8 +10,21 @@ it compares that with /amcl_pose (zone_landmarks.reset_decision):
                 crashing on 8 Dec.)
 When no clean whole mat is in view but the floor just ahead of the camera is mat (the car is at or on a zone),
 an 'at the mat' fix: good to ~half a mat, so AMCL is only reset when it is lost or > on_mat_disagree off.
+Red cones (cone_landmarks.py; `cones` True, positions from `cones_file`, default the 8 Dec scan): each clean cone
+(whole, within cone_max_range, tip and base distances agreeing) is matched to the mapped cone nearest to where
+AMCL puts it. Two or more give position + heading, one gives position from the heading prior. With AMCL unsure,
+only two or more cones whose spacing matches the map are used. Same agreement / reset / restart rules as the mats.
 Heading prior for the fix: AMCL's heading while it is confident; otherwise the last confident AMCL heading plus
 how far the odometry has turned since (the mats only give heading modulo 90 deg).
+
+mode 'fuse' (with the mission node's pose_ekf on, 8 Dec): no resets and no agreement wait here. Every clean fix
+goes to the mission's EKF (/sar/landmark_fix, landmark_fusion.Fix as JSON, stamped with its image's time), which
+weighs it, gates it, and resets AMCL itself when it is sure and AMCL is far off. The prior comes from the EKF
+(/sar/fusion_state), AMCL only until that arrives. While the EKF is lost, a fix offers every candidate pose (each
+fit of 2+ cones near any hypothesis; for one cone, each mapped cone). Plus the skyline (skyline.py, `skyline` True):
+a background thread takes the newest frame every `skyline_period` s, publishes the observation (/sar/skyline_obs,
+for the EKF's 'am I lost' check) and searches for the pose around the EKF pose (and the top hypotheses when lost);
+a fix that passes skyline_ok goes out like the others. ~1.5 s per search on the Jetson.
 
 Also, in any mode:
   - measures the real mat centres: while AMCL is confident, the median of where its pose puts each clean mat.
@@ -26,6 +39,7 @@ Never publishes /cmd_vel.
 import json
 import math
 import os
+import threading
 import time
 
 import numpy as np
@@ -38,8 +52,12 @@ from nav_msgs.msg import Odometry
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from sensor_msgs.msg import CameraInfo, Image
+from std_msgs.msg import String
 
+from sar_mission.cone_landmarks import (cone_decision, cone_ok, detect_cones, load_cones, localise_from_cones,
+                                        match_cones, pairs_consistent, pose_from_cones)
 from sar_mission.depth_scan import FloorPlane, load_floor
+from sar_mission.landmark_fusion import Fix, fix_to_json, obs_to_json
 from sar_mission.zone_landmarks import (CentreEstimator, FixAgreement, analyse_frame, car_pose_from_sighting,
                                         car_pose_on_mat, clean_sighting, implied_zone_centre, load_zone_centres,
                                         on_mat_decision, reset_decision, wrap)
@@ -66,9 +84,13 @@ class ZoneFix(Node):
         self.gate = dict(max_sd=P('max_sd', 0.6), max_disagree=P('max_disagree', 0.5), max_range=P('max_range', 2.0),
                          min_fill=P('min_fill', 0.75), area_range=(P('min_area', 0.3), P('max_area', 1.0)),
                          max_lost_sd=P('max_lost_sd', 1.5))
-        agree_n, agree_window = P('agree_n', 3), P('agree_window', 2.5)
-        self.agree = FixAgreement(n=agree_n, window=agree_window, max_spread=P('agree_spread', 0.2))
+        agree_n, agree_window, agree_spread = P('agree_n', 3), P('agree_window', 2.5), P('agree_spread', 0.2)
+        self.agree = FixAgreement(n=agree_n, window=agree_window, max_spread=agree_spread)
         self.agree_on = FixAgreement(n=agree_n, window=agree_window, max_spread=0.3)
+        self.use_cones = P('cones', True)
+        self.cones = load_cones(P('cones_file', ''))
+        self.cone_max_range = P('cone_max_range', 4.0)
+        self.agree_cone = FixAgreement(n=agree_n, window=agree_window, max_spread=agree_spread)   # (declared once)
         self.on_mat_disagree = P('on_mat_disagree', 0.9)      # m: an 'at the mat' fix is only good to ~half a mat
         self.on_mat_sd = P('on_mat_sd', 0.35)                 # m, that reset's position spread
         self.reset_interval = P('reset_interval', 5.0)
@@ -100,7 +122,28 @@ class ZoneFix(Node):
         self.create_timer(10.0, self.status)
         self.create_timer(2.0, self.watch_amcl)
         self.create_timer(0.4, self.send_pending)
-        self.get_logger().info(f'zone_fix mode {self.mode}; zones {self.zones}; gate {self.gate}; floor '
+        # mode 'fuse': fixes to the mission's EKF
+        self.fuse = self.mode == 'fuse'
+        self.use_skyline = self.fuse and P('skyline', True)
+        self.skyline_period = P('skyline_period', 2.0)
+        # fixes locate the colour image's camera (the ZED's left lens); the EKF and AMCL track zed_camera_link.
+        # The lens in the link's frame (x forward, y left), from TF on the car 8 Dec: (-0.010, +0.060)
+        self.lens_in_link = tuple(P('lens_in_link', [-0.010, 0.060]))
+        self.fstate, self.fstate_rx, self.img_stamp, self.latest_msg = None, 0.0, 0.0, None
+        if self.fuse:
+            self.fix_pub = self.create_publisher(String, '/sar/landmark_fix', 10)
+            self.obs_pub = self.create_publisher(String, '/sar/skyline_obs', 10)
+            self.create_subscription(String, '/sar/fusion_state', self.on_fstate, 10)
+        self.hm = None
+        if self.use_skyline:
+            from sar_mission.skyline import load_heightmap
+            try:
+                self.hm = load_heightmap(P('heightmap_file', ''))
+                threading.Thread(target=self.skyline_loop, daemon=True).start()
+            except Exception as e:  # noqa: BLE001 - no height map: cones and mats only
+                self.get_logger().error(f'skyline off: no height map ({e!r})')
+        self.get_logger().info(f'zone_fix mode {self.mode}; zones {self.zones}; '
+                               f'cones {self.cones if self.use_cones else "off"}; gate {self.gate}; floor '
                                f'{self.floor.height:.3f} m up, pitch {self.floor.pitch_down_deg:+.1f} deg')
 
     # ---- inputs
@@ -109,6 +152,72 @@ class ZoneFix(Node):
 
     def on_odom(self, m):
         self.odom_yaw = yaw_of(m.pose.pose.orientation)
+
+    def on_fstate(self, m):
+        try:
+            self.fstate, self.fstate_rx = json.loads(m.data), time.monotonic()
+        except ValueError:
+            pass
+
+    # ---- mode 'fuse'
+    def fprior(self):
+        """Prior for a fix: (x, y, yaw, sd, lost, hypotheses, source), from the EKF, or AMCL until the EKF runs."""
+        d = self.fstate
+        if d is not None and time.monotonic() - self.fstate_rx < 2.0:
+            return (*d['pose'], d['std'], d['state'] == 'lost', d.get('hyps', []), 'EKF ' + d['state'])
+        if self.amcl is not None:
+            ax, ay, _, asd, _ = self.amcl
+            yaw, src = self.prior_yaw()
+            return ax, ay, yaw, asd, False, [], src
+        return None
+
+    def publish_fix(self, kind, poses, pos_std=0.0, yaw_std=0.0, note='', stamp=None):
+        lx, ly = self.lens_in_link
+        link = []
+        for p in poses:                                # lens pose -> link pose: step back by the lens offset
+            x, y, yaw = map(float, p[:3])
+            c, s = math.cos(yaw), math.sin(yaw)
+            link.append((x - c * lx + s * ly, y - s * lx - c * ly, yaw))
+        f = Fix(self.img_stamp if stamp is None else stamp, kind, link, pos_std, yaw_std)
+        self.fix_pub.publish(String(data=fix_to_json(f, note)))
+
+    def skyline_loop(self):
+        """Background: every skyline_period s, the newest frame -> observation + a pose search near the EKF."""
+        from sar_mission.skyline import observe, search, skyline_ok
+        log, last_stamp = self.get_logger(), None
+        while rclpy.ok():
+            time.sleep(self.skyline_period)
+            m, K = self.latest_msg, self.K
+            if m is None or K is None:
+                continue
+            stamp = m.header.stamp.sec + m.header.stamp.nanosec * 1e-9
+            if stamp == last_stamp:
+                continue
+            last_stamp = stamp
+            try:
+                t0 = time.monotonic()
+                bgr = self.bridge.imgmsg_to_cv2(m, desired_encoding='bgr8')
+                obs = observe(bgr, K, self.floor)
+                self.obs_pub.publish(String(data=obs_to_json(stamp, obs, K, self.floor)))
+                pr = self.fprior()
+                if pr is None or obs.n_valid < 10:
+                    continue
+                seeds = [tuple(pr[:3])] + ([tuple(h[:3]) for h in pr[5][:2]] if pr[4] else [])
+                found, notes = [], []
+                for sd in seeds:
+                    r = search(self.hm, obs, sd, K, self.floor)
+                    ok, why = skyline_ok(r)
+                    notes.append(why if not ok else f"({r['x']:+.2f}, {r['y']:+.2f}) yaw {math.degrees(r['yaw']):+.0f} "
+                                                    f"{r['score']:.1f} px vs {r['runner_up']:.1f}")
+                    if ok and not any(math.dist((r['x'], r['y']), q[:2]) < 0.1 for q in found):
+                        found.append((r['x'], r['y'], r['yaw']))
+                if found:
+                    self.publish_fix('skyline', found, stamp=stamp)
+                self.seen['skyline'] = self.seen.get('skyline', 0) + len(found)
+                log.info(f'SKYLINE {obs.n_valid} columns, {len(seeds)} search(es) in {time.monotonic() - t0:.1f} s '
+                         f'[prior: {pr[6]}]: ' + ' | '.join(notes))
+            except Exception as e:  # noqa: BLE001 - never kill the thread
+                log.error(f'skyline failed: {e!r}', throttle_duration_sec=10.0)
 
     def on_amcl(self, m):
         p, c = m.pose.pose, m.pose.covariance
@@ -129,9 +238,11 @@ class ZoneFix(Node):
     # ---- per frame
     def on_rgb(self, m):
         now = time.monotonic()
+        self.latest_msg = m                           # for the skyline thread
         if self.K is None or now - self.last_run < self.period:
             return
         self.last_run = now
+        self.img_stamp = m.header.stamp.sec + m.header.stamp.nanosec * 1e-9
         bgr = self.bridge.imgmsg_to_cv2(m, desired_encoding='bgr8')
         self.frames += 1
         sightings, on = analyse_frame(bgr, self.K, self.floor, colours=self.colours,
@@ -141,12 +252,27 @@ class ZoneFix(Node):
             self.on_mat(on, now)
         elif on is None:
             self.agree_on.clear()
+        if self.use_cones:
+            self.on_cones(detect_cones(bgr, self.K, self.floor), now)
 
     def on_sighting(self, s, now) -> bool:   # (not "handle": that is rclpy Node's own attribute). True = clean
         self.seen[s.colour] = self.seen.get(s.colour, 0) + 1
         log = self.get_logger()
         seen = (f'ZONE {s.colour}: {s.fwd:+.2f} fwd {s.left:+.2f} left ({s.range:.2f} m), {s.area_m2:.2f} m2, '
                 f'fill {s.fill:.2f}, {"whole" if s.complete else "cut off"}')
+        if self.fuse:
+            pr = self.fprior()
+            if pr is None:
+                log.info(seen + ' | no prior yet (EKF / AMCL)')
+                return False
+            x, y, yaw, from_edges = car_pose_from_sighting(s, self.zones[s.colour], pr[2])
+            clean, why = clean_sighting(s, self.gate['max_range'], self.gate['min_fill'], self.gate['area_range'])
+            if clean:
+                self.publish_fix('mat', [(x, y, yaw)], 0.0, math.radians(8) if from_edges else math.radians(15),
+                                 s.colour)
+            log.info(f'{seen} | fix ({x:+.2f}, {y:+.2f}) yaw {math.degrees(yaw):+.0f} [prior: {pr[6]}] | '
+                     + ('-> EKF' if clean else f'not used: {why}'))
+            return clean
         if self.amcl is None:
             log.info(seen + ' | no AMCL pose yet')
             return False
@@ -171,6 +297,13 @@ class ZoneFix(Node):
     def on_mat(self, on, now):
         """The floor just ahead is mat: the car is at that zone. Only good to about half a mat."""
         seen = f'AT {on.colour} mat ({on.fraction:.0%} of the floor just ahead)'
+        if self.fuse:
+            pr = self.fprior()
+            if pr is not None:
+                x, y = car_pose_on_mat(on, self.zones[on.colour], pr[2])
+                self.publish_fix('mat', [(x, y, pr[2])], self.on_mat_sd, math.radians(15), 'at ' + on.colour)
+                self.get_logger().info(f'{seen} | fix ({x:+.2f}, {y:+.2f}) [prior: {pr[6]}] -> EKF')
+            return
         if self.amcl is None:
             self.get_logger().info(seen + ' | no AMCL pose yet')
             return
@@ -186,6 +319,95 @@ class ZoneFix(Node):
         if agreed is not None:
             self.act(action, agreed, f'being at the {on.colour} mat', self.on_mat_sd, math.radians(15), now)
 
+    def on_cones(self, sightings, now):
+        """Red cones in view: match them to the mapped cones and locate the car from them."""
+        if not sightings:
+            return
+        self.seen['cone'] = self.seen.get('cone', 0) + len(sightings)
+        log = self.get_logger()
+        good, notes = [], []
+        for s in sightings:
+            ok, why = cone_ok(s, self.cone_max_range)
+            notes.append(f'{s.range:.2f} m at {math.degrees(s.bearing):+.0f} deg '
+                         f'(tip {s.range_top:.2f} base {s.range_base:.2f}){"" if ok else ": " + why}')
+            if ok:
+                good.append(s)
+        seen = f'CONES {len(good)}/{len(sightings)} clean: ' + '; '.join(notes)
+        if not good:
+            log.info(seen)
+            return
+        if self.fuse:
+            return self.fuse_cones(good, seen)
+        if self.amcl is None:
+            log.info(seen + ' | no AMCL pose yet')
+            return
+        ax, ay, ayaw, asd, _ = self.amcl
+        prior, prior_src = self.prior_yaw()
+        # two or more cones: every assignment whose spacing fits the map; AMCL only picks between the fits
+        two = localise_from_cones(good, self.cones, (ax, ay, prior)) if len(good) >= 2 else None
+        if two is not None:
+            x, y, yaw, rms, m = two
+            from_cones = True
+        else:
+            m = match_cones(good, (ax, ay, prior), self.cones, pos_sd=min(asd, 1.0))
+            if not m:
+                log.info(seen + f' | no mapped cone where AMCL ({ax:+.2f}, {ay:+.2f}) puts them')
+                return
+            if len(m) >= 2 and not pairs_consistent(m):
+                log.info(seen + f' | {", ".join(n for _, n, _ in m)}: spacing does not match the map, not used')
+                return
+            if asd > self.gate['max_sd'] and len(m) < 2:
+                log.info(seen + f' | only {m[0][1]} with AMCL unsure (sd {asd:.2f}): need two cones')
+                return
+            x, y, yaw, from_cones, rms = pose_from_cones(m, prior)
+        names = ', '.join(n for _, n, _ in m)
+        action, why = cone_decision((ax, ay), asd, (x, y), len(m), rms, self.gate['max_sd'],
+                                    self.gate['max_disagree'], self.gate['max_lost_sd'])
+        agreed = self.agree_cone.add(now, names, x, y, yaw)
+        log.info(f'{seen} | {names}: fix ({x:+.2f}, {y:+.2f}) yaw {math.degrees(yaw):+.0f}'
+                 f'{" (cones)" if from_cones else ""} rms {rms:.2f} [prior: {prior_src}] | AMCL ({ax:+.2f}, '
+                 f'{ay:+.2f}) yaw {math.degrees(ayaw):+.0f} sd {asd:.2f} | '
+                 f'{action.upper() if action != "keep" else "keep"}: {why}'
+                 f'{"" if action == "keep" or agreed else " (waiting for agreeing frames)"}')
+        if agreed is not None:
+            self.act(action, agreed, f'cones {names}', self.fix_sd if len(m) >= 2 else 0.25,
+                     math.radians(6) if from_cones else math.radians(15), now)
+
+    def fuse_cones(self, good, seen):
+        """Mode 'fuse': cone fixes for the EKF. 2+ cones: every spacing-consistent fit near the EKF pose or a
+        hypothesis. 1 cone: matched within the EKF's spread; while lost, one candidate per mapped cone."""
+        log, pr = self.get_logger(), self.fprior()
+        if pr is None:
+            log.info(seen + ' | no prior yet (EKF / AMCL)')
+            return
+        x0, y0, yaw0, sd, lost, hyps, src = pr
+        if len(good) >= 2:
+            fits = []
+            for prior in [(x0, y0, yaw0)] + [tuple(h[:3]) for h in hyps[:3]]:
+                r = localise_from_cones(good, self.cones, prior)
+                if r and not any(math.dist(r[:2], q[:2]) < 0.1 for q in fits):
+                    fits.append(r)
+            if fits:
+                self.publish_fix('cones', [f[:3] for f in fits], note=', '.join(n for _, n, _ in fits[0][4]))
+                log.info(seen + f' [prior: {src}] | ' + ' or '.join(
+                    f"{', '.join(n for _, n, _ in f[4])}: ({f[0]:+.2f}, {f[1]:+.2f}) yaw {math.degrees(f[2]):+.0f} "
+                    f"rms {f[3]:.2f}" for f in fits) + ' -> EKF')
+                return
+            log.info(seen + ' | spacing matches no part of the map: not used')
+            return
+        if lost:
+            cands = [pose_from_cones([(good[0], n, xy)], yaw0)[:3] for n, xy in self.cones.items()]
+            self.publish_fix('cone', cands, note='any cone (lost)')
+            log.info(seen + f' [prior: {src}] | lost: {len(cands)} candidates -> EKF')
+            return
+        m = match_cones(good, (x0, y0, yaw0), self.cones, pos_sd=max(0.3, min(sd, 1.0)))
+        if not m:
+            log.info(seen + f' | no mapped cone where the EKF ({x0:+.2f}, {y0:+.2f}) puts it')
+            return
+        x, y, yaw, _, _ = pose_from_cones(m[:1], yaw0)
+        self.publish_fix('cone', [(x, y, yaw)], note=m[0][1])
+        log.info(seen + f' [prior: {src}] | {m[0][1]}: ({x:+.2f}, {y:+.2f}) -> EKF')
+
     def act(self, action, agreed, what, fix_sd, yaw_sd, now):
         """Carry out a reset / restart decision (mode reset only, rate-limited, not during a restart)."""
         if action == 'keep' or self.mode != 'reset' or self.busy or now - self.last_reset < self.reset_interval:
@@ -193,6 +415,7 @@ class ZoneFix(Node):
         self.last_reset = now
         self.agree.clear()
         self.agree_on.clear()
+        self.agree_cone.clear()
         fx, fy, fyaw = agreed
         if action == 'restart':
             self.get_logger().warn(f'AMCL lost: restarting it, then setting it from {what}: '
@@ -300,7 +523,7 @@ class ZoneFix(Node):
     def status(self):
         est = self.centres.estimates()
         self.get_logger().info(f'{self.frames} frames checked in 10 s (camera_info {"ok" if self.K else "MISSING"}, '
-                               f'AMCL {"ok" if self.amcl else "none"}); mats seen: {self.seen or "none"}'
+                               f'AMCL {"ok" if self.amcl else "none"}); mats / cones seen: {self.seen or "none"}'
                                + (f'; mat centres measured: {est}' if est else ''))
         self.frames, self.seen = 0, {}
         if est:

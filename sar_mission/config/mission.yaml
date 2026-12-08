@@ -64,6 +64,16 @@ sar_mission:
     ekf_loc_pos_std: 0.10        # m: lower = follows RTAB-Map's corrections faster (and jumpier)
     ekf_loc_yaw_std_deg: 3.0
     ekf_odom_v_rel: 0.15         # ZED speed error, relative (it under-measured up to 20 % on the court)
+    # landmark fusion (landmark_fusion.py), with pose_ekf shadow/drive and zone_fix:=fuse: mat / cone / skyline
+    # fixes + AMCL into the EKF, lost detection, multi-hypothesis recovery
+    landmarks: true
+    heightmap_file: ''           # '' = config/arena_heightmap.npz (the skyline 'am I lost' check)
+    amcl_reset_from_ekf: true    # EKF sure (sd < 0.15 m) and AMCL > 0.5 m / 15 deg off -> /initialpose
+    amcl_reset_interval: 5.0
+    lost_look_around: true       # drive only: lost -> stop lost_wait s, then creep an arc lost_creep_time s, repeat
+    lost_wait: 4.0
+    lost_creep_time: 1.0
+    lost_creep_speed: 0.6
     odom_topic: /zed/zed_node/odom
     # prebuilt: /map was recorded before the run (RTAB-Map localization)
     # live:     /map is built during this run (RTAB-Map SLAM) - see config/live_slam.yaml and
