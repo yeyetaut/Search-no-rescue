@@ -231,6 +231,8 @@ class MissionNode(Node):
         # search route done but targets still missing: search on only while the targets it's expected to find
         # are worth more than the exit-time points it costs (v2: 6.67 per target, 1 point per 30 s after 5 min)
         self.extra_search = P('extra_search', True)
+        # drive tests (9 Dec): stop (DONE) when the route is done, instead of searching on / heading for an exit
+        self.stop_after_route = P('stop_after_route', False)
         self.extra_search_chunk = P('extra_search_chunk', 120.0)        # s planned per stretch, then decide again
         self.target_detect_prob = P('target_detect_prob', 0.8)          # chance a target in view gets reported
         self.points_per_target = P('points_per_target', 6.67)           # class + position
@@ -407,6 +409,9 @@ class MissionNode(Node):
         self.allow_reverse = P('allow_reverse', False)
         # --- turning circle / 3-point turns (car-like steering can't reach a target inside its circle)
         self.turn_radius = P('turn_radius', 1.5)              # m at max_steer - MEASURE (3 Dec: ~1.5 at 0.2)
+        # 9 Dec drive test: reversing at full lock went round in a circle. Reverse with this fraction of max_steer
+        # (the arc's radius grows ~1/frac); 1.0 = full lock as before
+        self.reverse_steer_frac = min(1.0, max(0.1, P('reverse_steer_frac', 1.0)))
         self.reverse_speed = P('reverse_speed', 0.3)          # m/s (car_control reverse PID tuned at 0.3)
         self.three_point_turns = P('three_point_turns', True)  # needs allow_reverse
         self.three_point_min_bearing = math.radians(P('three_point_min_bearing_deg', 60.0))
@@ -431,6 +436,10 @@ class MissionNode(Node):
         self.impact_max_steer_frac = P('impact_max_steer_frac', 0.7)
         self.hit_ahead = P('hit_ahead', 0.35)                 # m from the camera to the marked obstacle
         self.hit_radius = P('hit_radius', 0.3)                # m, size of the marked obstacle
+        # 9 Dec drive test: standees aren't in the pre-built map and the car drove into one. Recognised posters
+        # (confirmed targets) block A* as a disc of this radius (+ inflation_radius); 0 = off
+        self.standee_block_radius = P('standee_block_radius', 0.3)
+        self.planner_standees = ()                            # the standee positions the current planner blocks
         self.impact_reverse_dist = P('impact_reverse_dist', 0.8)
         # 5 Dec: a stop only counts as an impact with a jolt on the IMU. 4 Dec the car 'hit' things it never
         # touched: the weak throttle stalls, and the pose (-> speed) freezes when a wall fills the camera view
@@ -525,6 +534,7 @@ class MissionNode(Node):
         self.create_subscription(PointStamped, '/clicked_point', self.on_clicked_point, 10)
         self.cmd_pub = self.create_publisher(Twist, P('cmd_vel_topic', '/cmd_vel'), 10)
         self.report_pub = self.create_publisher(String, '/sar/report', 10)
+        self.nav_pub = self.create_publisher(String, '/sar/nav', 5)   # route + A* path for loc_viz (9 Dec)
         # every recognised poster per frame (box, class, score, depth, map position) for loc_viz.py
         self.det_pub = self.create_publisher(String, '/sar/detections', 10)
         self.marker_pub = self.create_publisher(MarkerArray, '/sar/markers', 10)
@@ -758,7 +768,38 @@ class MissionNode(Node):
         for hx, hy in self.hit_points:
             r, c = pl.to_cell((hx, hy))
             pl.blocked[max(0, r - k):max(0, r + k + 1), max(0, c - k):max(0, c + k + 1)] = True
+        self.planner_standees = self.standee_points()
+        if self.planner_standees:
+            rad = self.standee_block_radius + self.inflation_radius
+            k = int(math.ceil(rad / pl.res))
+            dr, dc = np.mgrid[-k:k + 1, -k:k + 1]
+            disc = np.hypot(dr, dc) * pl.res <= rad
+            for sx, sy in self.planner_standees:
+                r, c = pl.to_cell((sx, sy))
+                r0, c0 = r - k, c - k
+                rr, cc = np.nonzero(disc)
+                rr, cc = rr + r0, cc + c0
+                ok = (rr >= 0) & (rr < pl.blocked.shape[0]) & (cc >= 0) & (cc < pl.blocked.shape[1])
+                pl.blocked[rr[ok], cc[ok]] = True
         return pl
+
+    def standee_points(self) -> tuple:
+        """Confirmed poster targets (map frame, rounded to 0.1 m) that A* keeps away from."""
+        if self.standee_block_radius <= 0:
+            return ()
+        with self.registry_lock:
+            pts = {(round(float(t.map_x), 1), round(float(t.map_y), 1)) for t in self.registry.targets
+                   if t.n_obs >= self.registry.min_obs and t.map_x is not None}
+        return tuple(sorted(pts))
+
+    def refresh_planner_standees(self):
+        """Rebuild the planner when the recognised standees changed (called with the 2 s report)."""
+        if self.last_map is None or self.planner is None or self.live_map:
+            return
+        if self.standee_points() != self.planner_standees:
+            self.on_map(self.last_map)
+            self.get_logger().info(f'A* map: {len(self.planner_standees)} standees blocked '
+                                   + ' '.join(f'({x:+.1f}, {y:+.1f})' for x, y in self.planner_standees))
 
     def build_zone_distances(self):
         """Driving-distance field from every zone, so the exit time budget is a lookup."""
@@ -1667,6 +1708,8 @@ class MissionNode(Node):
                 self.start_exit(f'all {self.num_targets} targets found')
             elif t > self.search_time_limit:
                 self.start_exit('search time limit')
+            elif self.stop_after_route and self.wp_index >= len(self.route):
+                return self.finish('route done (stop_after_route)')
             elif self.wp_index >= len(self.route) or self.extra_job is not None:
                 more = self.extra_search_async(t)
                 if more is None:
@@ -1976,7 +2019,7 @@ class MissionNode(Node):
         room, s = 0.0, 0.0
         while s < dist - 1e-6:
             s = min(dist, s + 0.1)
-            px, py, pyaw = arc_pose(x, y, yaw, self.turn_radius, wheel, -s)
+            px, py, pyaw = arc_pose(x, y, yaw, self.turn_radius / self.reverse_steer_frac, wheel, -s)
             if not self.rear_point_clear(px - self.car_rear_offset * math.cos(pyaw),
                                          py - self.car_rear_offset * math.sin(pyaw)):
                 break
@@ -1996,7 +2039,7 @@ class MissionNode(Node):
         self.get_logger().info(f'{why}: reversing up to {room:.1f} m, wheels {"left" if wheel > 0 else "right"}')
         self.steer_filter.reset()
         self.heading_pid.soft_reset()
-        self.send(-self.reverse_speed, wheel * self.avoid.max_steer)
+        self.send(-self.reverse_speed, wheel * self.avoid.max_steer * self.reverse_steer_frac)
         return True
 
     def continue_reverse(self, now: float, path, goal):
@@ -2015,7 +2058,7 @@ class MissionNode(Node):
         if why is None and moved > 0.05 and self.reverse_room(r['wheel'], 0.2) < 0.2:
             why = f'rear blocked after {moved:.1f} m'
         if why is None:
-            return self.send(-self.reverse_speed, r['wheel'] * self.avoid.max_steer)
+            return self.send(-self.reverse_speed, r['wheel'] * self.avoid.max_steer * self.reverse_steer_frac)
         self.get_logger().info(f'Reverse done: {why}')
         self.reversing = None
         self.wp_start += now - r['t0']    # manoeuvring doesn't count towards the waypoint timeout
@@ -2156,8 +2199,24 @@ class MissionNode(Node):
                                    + ' '.join(f'({x:+.2f}, {y:+.2f})' for x, y, *_ in b))
         self.boards_pub.publish(String(data=json.dumps(self.boards)))
 
+    @guarded
+    def publish_nav(self):
+        """/sar/nav (JSON, map frame): state, the waypoints still to drive, the current goal and its A* path."""
+        goal = self.current_goal()
+        path = self.current_path(goal) if goal is not None else None
+        if path is not None and len(path) > 80:
+            path = path[::int(math.ceil(len(path) / 80))] + [path[-1]]
+        r2 = lambda p: [round(float(p[0]), 2), round(float(p[1]), 2)]  # noqa: E731
+        self.nav_pub.publish(String(data=json.dumps(dict(
+            state=self.state, wp=self.wp_index, goal=r2(goal) if goal is not None else None,
+            route=[r2(self.arena.arena_to_odom(*w)) for w in self.route[self.wp_index:]],
+            path=[r2(p) for p in path] if path else []))))
+
     def publish_report(self):
         self.update_boards()
+        self.refresh_planner_standees()
+        if self.arena_anchored:
+            self.publish_nav()
         if self.t0 is None:
             if self.arena_anchored:
                 self.publish_markers([])  # not started (or drive: false): show the route on the map anyway

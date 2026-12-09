@@ -103,6 +103,7 @@ class Renderer:
         self.frame = None                    # (bgr, dets, t)
         self.targets: List[dict] = []
         self.boards: List[Sequence[float]] = []      # standees in the skyline map (x, y, facing, width, height)
+        self.nav: dict = {}                            # /sar/nav: state, waypoints, goal, A* path (map frame)
         self.expected: List[dict] = []
         self.counts = dict(frames_with_posters=0, detections=0)
 
@@ -161,6 +162,18 @@ class Renderer:
         # poster sightings
         for t, label, x, y in self.sightings:
             cv2.circle(m, self.px(x, y), 2, class_bgr(label), -1)
+        # where the mission is driving (/sar/nav): A* path to the goal, the waypoints after it, the goal
+        nav = self.nav or {}
+        if nav.get('path'):
+            cv2.polylines(m, [np.array([self.px(*p) for p in nav['path']], np.int32)], False, (200, 0, 200), 2)
+        rt = nav.get('route') or []
+        if len(rt) > 1:
+            cv2.polylines(m, [np.array([self.px(*p) for p in rt], np.int32)], False, (220, 160, 220), 1)
+        for i, p in enumerate(rt):
+            cv2.circle(m, self.px(*p), 6 if i == 0 else 4, (200, 0, 200), 2 if i == 0 else 1)
+        if nav.get('goal'):
+            gx, gy = self.px(*nav['goal'])
+            cv2.drawMarker(m, (gx, gy), (200, 0, 200), cv2.MARKER_CROSS, 16, 2)
         # trail
         if len(self.trail) > 1:
             cv2.polylines(m, [np.array([self.px(x, y) for x, y in self.trail], np.int32)], False, (200, 120, 0), 1)
@@ -248,7 +261,10 @@ class Renderer:
         for f in recent:
             kinds[f[1]] = kinds.get(f[1], 0) + 1
         found = sum(1 for e in self.expected if (nearest_target(e, self.targets) or (None, 99))[1] < 0.5)
-        line2 = (f"{amcl}   fixes in 10 s: {kinds or 'none'}   targets {len(self.targets)}   sightings "
+        nav = self.nav or {}
+        line2 = ((f"{nav.get('state', '')} wp {nav.get('wp', 0)}/{nav.get('wp', 0) + len(nav.get('route') or [])}   "
+                  if nav else '') +
+                 f"{amcl}   fixes in 10 s: {kinds or 'none'}   targets {len(self.targets)}   sightings "
                  f"{self.counts['detections']}" + (f"   expected found <0.5 m: {found}/{len(self.expected)}"
                                                     if self.expected else ''))
         cv2.putText(bar, line2, (8, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (220, 220, 220), 1, cv2.LINE_AA)
@@ -334,6 +350,7 @@ def main():
             self.create_subscription(String, '/sar/landmark_fix', self.on_fix, 20)
             self.create_subscription(String, '/sar/report', self.on_report, 5)
             self.create_subscription(String, '/sar/learned_boards', self.on_boards, 5)
+            self.create_subscription(String, '/sar/nav', self.on_nav, 5)
             self.create_subscription(PoseWithCovarianceStamped, '/amcl_pose', self.on_amcl,
                                      QoSProfile(depth=5, durability=DurabilityPolicy.TRANSIENT_LOCAL,
                                                 reliability=ReliabilityPolicy.RELIABLE))
@@ -430,6 +447,12 @@ def main():
                 return
             if self.rec is not None:
                 self.rec.targets(self.r.targets)
+
+        def on_nav(self, m):
+            try:
+                self.r.nav = json.loads(m.data)
+            except ValueError:
+                pass
 
         def on_boards(self, m):
             try:

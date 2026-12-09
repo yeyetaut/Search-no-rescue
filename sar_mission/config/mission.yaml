@@ -88,7 +88,8 @@ sar_mission:
     # ---------------- global planner on the pre-built map
     use_global_planner: true
     map_topic: /map
-    inflation_radius: 0.35       # car half-width + margin (m)
+    inflation_radius: 0.4        # car half-width + margin (m). 9 Dec: 0.4 (was 0.35; 0.5 closes the green-start corridor)
+    standee_block_radius: 0.2    # recognised standees (not in the map) block A* this far (+ inflation); 0 = off
     unknown_cost: 3.0            # A* cost of an unmapped cell (mapped free cell = 1)
     plan_resolution: 0.1
     replan_period: 1.0
@@ -126,6 +127,7 @@ sar_mission:
     # beat the exit-time points it costs (v2: a target = 6.67 pts; after 5 min the exit loses 1 pt per 30 s).
     # It logs 'Extra search: ... +x pts expected vs -y pts exit time'. The exit time budget above still wins.
     extra_search: true
+    stop_after_route: false      # drive tests: stop (DONE) when the route is done (no extra search, no exit)
     extra_search_chunk: 120.0    # s per stretch, then it decides again
     target_detect_prob: 0.8      # chance a target the camera sees gets reported (from range_test: lower = less
                                  #   trust that missed targets are on unseen ground)
@@ -210,7 +212,7 @@ sar_mission:
     turn_radius: 1.5             # m at full lock - MEASURED 1.4-1.7 at max_steer 0.2; re-measure at 0.3
     three_point_turns: true      # target inside the turning circle -> reverse with opposite lock, then go
     three_point_min_bearing_deg: 60.0  # ... only when the target is at least this far off the nose
-    max_reverse_dist: 1.2        # m per reverse
+    max_reverse_dist: 0.7        # m per reverse. 9 Dec: 0.7 (was 1.2): reverses were too long
     stuck_reverse_dist: 0.5      # m to back out when stuck
     blocked_reverse_after: 1.0   # s nose-to-wall ('blocked') before reversing at full lock towards the goal side
     max_blocked_reverses_per_waypoint: 4   # then the waypoint is skipped (after stuck_time)
@@ -238,8 +240,9 @@ sar_mission:
                                  #   (driving vs a gentle bump) and set it between; every stop logs its jolt
     hit_ahead: 0.35              # m camera -> marked obstacle
     hit_radius: 0.3
-    impact_reverse_dist: 0.8
+    impact_reverse_dist: 0.5     # 9 Dec: 0.5 (was 0.8)
     reverse_speed: 0.3           # m/s (car_control reverse PID tuned at 0.3: real 0.30-0.35)
+    reverse_steer_frac: 0.6      # reverse with 0.6 x max_steer (9 Dec: full lock went round in a circle)
     reverse_startup_s: 3.0       # ESC brake -> reverse delay (1.3-2.6 s measured) before reverse counts as late
     max_reverse_turns_per_waypoint: 3
     car_rear_offset: 0.45        # m from the camera back to the rear bumper - MEASURE
