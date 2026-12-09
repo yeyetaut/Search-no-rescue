@@ -315,6 +315,8 @@ class MissionNode(Node):
         self.hm = None
         self.amcl_reset = P('amcl_reset_from_ekf', True)        # EKF sure (< 0.15 m) and AMCL > 0.5 m off -> /initialpose
         self.amcl_reset_interval = P('amcl_reset_interval', 5.0)
+        # also reset on heading alone when AMCL's is this far from the EKF's (deg); 0 = position only (9 Dec)
+        self.amcl_reset_max_yaw = P('amcl_reset_max_yaw', 0.0)
         self.last_amcl_reset = 0.0
         self.lost_look_around = P('lost_look_around', True)
         self.lost_wait = P('lost_wait', 4.0)                     # s standing still for fixes, then
@@ -1505,13 +1507,16 @@ class MissionNode(Node):
                                        f'{math.degrees(p[2]):+.0f}, moved {math.dist(before[:2], p[:2]):.2f} m, sd '
                                        f'{lm.ekf.std()[0]:.2f} [{lm.state()}]')
                 self.log_lm()
-            reset = amcl_reset_needed(lm, amcl_pose) if self.amcl_reset else None
+            reset = amcl_reset_needed(lm, amcl_pose, max_yaw=math.radians(self.amcl_reset_max_yaw)
+                                      if self.amcl_reset_max_yaw > 0 else math.inf) if self.amcl_reset else None
             now = time.monotonic()
             if reset is not None and now - self.last_amcl_reset > self.amcl_reset_interval \
                     and self.initial_pose_pub is not None:
                 self.last_amcl_reset = now
                 self.get_logger().warn(f'LOCALISATION AMCL ({amcl_pose[0]:+.2f}, {amcl_pose[1]:+.2f}) is '
-                                       f'{math.dist(reset[:2], amcl_pose[:2]):.2f} m from the EKF, which is sure: '
+                                       f'{math.dist(reset[:2], amcl_pose[:2]):.2f} m and '
+                                       f'{abs(math.degrees(wrap_angle(reset[2] - amcl_pose[2]))):.0f} deg from the '
+                                       f'EKF, which is sure: '
                                        f'resetting AMCL to ({reset[0]:+.2f}, {reset[1]:+.2f}) yaw '
                                        f'{math.degrees(reset[2]):+.0f}')
                 self.publish_pose(self.initial_pose_pub, reset, 0.1, math.radians(5))

@@ -11,7 +11,7 @@ cv2 = pytest.importorskip('cv2')
 
 from sar_mission.depth_scan import FloorPlane  # noqa: E402
 from sar_mission.skyline import (WALL_H, HeightMap, expected, load_heightmap, observe, search,  # noqa: E402
-                                 skyline_ok, wall_sides)
+                                 SkylineObs, skyline_ok, wall_sides)
 from sar_mission.zone_landmarks import horizon_row  # noqa: E402
 
 DATA = os.path.join(os.path.dirname(__file__), 'data')
@@ -122,3 +122,27 @@ def test_target_facing_points_to_where_it_was_seen_from():
     for sx, sy in ((2.0, 0.2), (2.0, -0.2), (1.8, 0.0)):
         reg.add('SAFE', 0.9, 0.0, 0.0, 0.0, map_x=0.0, map_y=0.0, seen_from=(sx, sy))
     assert abs(reg.targets[0].facing()) < 0.05
+
+
+def test_observe_takes_the_wall_base_where_the_wood_floor_starts():
+    # 9 Dec: the real walls' shadowed, floor-tinted bottom band is not "wall-grey"; the base is where the wood starts
+    from sar_mission.skyline import horizon_row
+    img = np.full((360, 640, 3), 200, np.uint8)                          # grey wall
+    hz = int(round(horizon_row(K, FLOOR)))
+    img[hz + 10:hz + 30] = (120, 135, 150)                               # brownish shadow band on the wall
+    img[hz + 30:] = (40, 120, 200)                                       # wood floor (BGR, orange)
+    obs = observe(img, K, FLOOR, n_cols=20)
+    ok = np.isfinite(obs.row) & ~obs.up
+    assert ok.sum() >= 15
+    assert np.all(np.abs(obs.row[ok] - (hz + 29.5)) < 3)
+
+
+def test_search_stays_out_of_walls_and_reports_the_occluded_share():
+    hm = load_heightmap()
+    prior = (-2.9, 0.0, math.radians(-90))                               # 0.3 m from the left wall
+    obs = observe(np.zeros((360, 640, 3), np.uint8), K, FLOOR, n_cols=60)
+    up, row = expected(hm, np.array([prior]), obs.bearing, K, FLOOR)
+    obs = SkylineObs(obs.u, obs.bearing, up[0], row[0])
+    res = search(hm, obs, prior, K, FLOOR)
+    assert hm.heights(np.array([res['x']]), np.array([res['y']]))[0] <= 0.0
+    assert res['occl'] < 0.1 and skyline_ok(dict(res, occl=0.8))[0] is False

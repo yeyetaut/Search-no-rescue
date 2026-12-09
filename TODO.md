@@ -19,27 +19,49 @@ facing red. Report: `python3 tools/mapping/loc_report.py <session> --skyline --d
 | Posters | 1,758 detections into 23 targets (duplicates; no `posters_expected.json` to score them) |
 | Control loop | every 100–105 ms, worst < 0.3 s (CPU split works) |
 
-## 1. Skyline observation fails on real frames (top priority)
-- The expected line (red, from the map) sits on the real wall–floor junction, so the map and the pose are fine.
-- The observed line (green, `skyline.observe` / `wall_mask`) is 20–60 px up the wall, and jumps to the ceiling at
-  the far (glass) end.
-  - Cause: `wall_mask` wants bright grey pixels (`grey_sat 14`, `min_val 130`). The bottom 20–40 cm of the real wall
-    is shadowed and tinted by the wooden floor's reflection.
-  - The rendered walls in simulation were evenly lit, so this never showed up there.
-- Knock-on: observed above expected in every column, so `occluded()` excludes them all. The result is "no verdict"
-  (39/84 checks) or LOST (9). The LOST episodes were false alarms.
-- [ ] Retune the observation offline on the 170 saved frames and the fused poses. Ideas:
-  - detect the wooden floor (orange hue) from the bottom up instead of the white wall;
-  - a per-column brightness threshold relative to the upper wall;
-  - mark columns invalid where the floor runs to the far glass wall.
-- [ ] Target: match at the fused pose from 3 % to ~40 %, and skyline fixes accepted.
-- [ ] Until fixed: keep `pose_ekf: shadow`. In `drive` the false LOSTs would make the car stop and look around
-  about once a minute.
+## 1. Skyline observation on real frames (top priority)
+- The expected line (from the map) sits on the real wall–floor junction, so the map and the camera calibration
+  are fine.
+  - A pitch / height sweep on the frames confirmed it: ±1° or ±1.5 cm is worse.
+- Old problem: the observed line sat 20–60 px up the wall, because `wall_mask` (`grey_sat 14`, `min_val 130`) missed
+  the shadowed, floor-tinted bottom of the real walls. Every column then looked "occluded", giving false LOSTs.
+- **Done 9 Dec (offline, on the 170 frames of session 20261209_141514):**
+  - `observe()` now takes the wall base as where the **wooden floor** starts (`floor_mask`: orange, S ≥ 80). It
+    falls back to the end of the wall mask where no floor is seen.
+  - `wall_mask` thresholds are now 60 / 90.
+  - Result: verdicts on 145/170 frames (was 32). Median columns matching at the fused pose 0.30 (was 0.00).
+  - `search()` no longer tries poses inside walls or obstacles. It had found "fixes" outside the court, where
+    every column counts as occluded and costs little. All 6 fixes were 0.56 m / 12° off, on the edge of the search
+    box.
+  - `skyline_ok` now refuses results where > 50 % of the columns are explained away as unmapped things.
+  - Skyline LOST now needs < 5 % matching (was 15 %) for 5 checks in a row (was 3).
+- **Still weak:** at the fused pose the median match is 0.30; at 1 m / 15° off it is 0.16. That's not enough to
+  tell right from wrong reliably.
+  - On the recorded run the search now gives no fixes at all, rather than wrong ones.
+  - Mostly "not distinct" or "mostly occluded" (people, standees, cones in view).
+  - The 3 px tolerance is small next to the ~10 px scatter of real wall bases.
+- [ ] Next ideas:
+  - score only near walls (< ~3 m), where a pixel means less distance;
+  - use the wall corners (vertical edges) for heading;
+  - mask people (YOLO person class) as well as posters.
+- [ ] Until it gives fixes: keep `pose_ekf: shadow`.
+- [ ] Not tested on the car yet (deploy, then a hand-driven localisation run).
 
 ## 2. AMCL vs EKF heading
-- [ ] 14 AMCL resets, all from heading disagreements > 15°, mostly while turning. Check against the frames which
-  one was right.
-- [ ] Make the reset log line print the heading difference as well as the distance.
+- **Checked 9 Dec.** I drew both poses' predicted cones and walls on the camera frame nearest each of the 14
+  resets, and judged which matched the real cones:
+  - AMCL right 4×, EKF right 3×, unclear 4×. One was a position reset.
+  - So the heading resets were coin flips.
+  - Both were often ~10° off.
+- **Done:**
+  - AMCL is no longer reset on heading alone (`amcl_reset_max_yaw: 0`); position resets (> 0.5 m) stay.
+  - The reset log line prints the heading gap too.
+- **Report fix:** the "AMCL" copied into the dashboard records is the last `/amcl_pose` message.
+  - AMCL publishes only after enough movement, up to 6–12 s apart while turning.
+  - `loc_report.py` now compares at each AMCL update instead. Position p90 34 cm (was shown as 59 cm); the heading
+    gap p90 25° is real.
+- [ ] Why the EKF heading drifts from AMCL by 15–25°: gyro bias (drive 5 started at +0.59 deg/s), or
+  ZED odometry yaw while turning. Log the raw ZED yaw in the session record to tell.
 - [ ] At the start both poses ran outside the court along the left wall (x ≈ −3.7, wall at −3.19). Look at why.
 
 ## 3. Cones
