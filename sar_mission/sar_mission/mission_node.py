@@ -2034,7 +2034,9 @@ class MissionNode(Node):
             self.get_logger().warn(f'{why}, but no room to reverse ({room:.1f} m clear behind)',
                                    throttle_duration_sec=3.0)
             return False
+        zp = self.zed_pose
         self.reversing = dict(t0=now, start=tuple(self.pose[:2]), wheel=wheel, side=side, dist=room,
+                              zed_start=(zp[0], zp[1]) if zp is not None else None,
                               deadline=now + self.reverse_startup + 1.5 * room / max(0.1, self.reverse_speed))
         self.get_logger().info(f'{why}: reversing up to {room:.1f} m, wheels {"left" if wheel > 0 else "right"}')
         self.steer_filter.reset()
@@ -2045,7 +2047,13 @@ class MissionNode(Node):
     def continue_reverse(self, now: float, path, goal):
         r = self.reversing
         x, y, yaw = self.pose
-        moved = math.dist((x, y), r['start'])
+        # distance backed off from the raw ZED odometry when we have it (9 Dec): AMCL lags 0.3-0.5 m when the car
+        # starts moving, so a reverse judged on AMCL ran on (asked <= 0.7 m, reversed 1.2 m in drive 6)
+        zp = self.zed_pose
+        if zp is not None and r.get('zed_start') is not None:
+            moved = math.dist((zp[0], zp[1]), r['zed_start'])
+        else:
+            moved = math.dist((x, y), r['start'])
         why = None
         if moved >= r['dist']:
             why = f'reversed {moved:.1f} m'
