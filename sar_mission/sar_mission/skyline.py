@@ -18,7 +18,7 @@ arena (origin court centre, +x right, +y towards the front wall).
 
 import math
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional, Sequence, Tuple
 
 import numpy as np
@@ -35,15 +35,26 @@ class HeightMap:
     res: float
     x0: float                   # arena x of the grid's left edge
     y0: float                   # arena y of the grid's bottom edge
+    _pad: Optional[np.ndarray] = field(default=None, repr=False, compare=False)
 
     def heights(self, x: np.ndarray, y: np.ndarray) -> np.ndarray:
-        ix = np.floor((x - self.x0) / self.res).astype(np.int64)
-        iy = np.floor((y - self.y0) / self.res).astype(np.int64)
+        """Height at arena points; WALL_H outside the grid. 9 Dec: a WALL_H border and clipped indices instead of
+        an 'inside' mask (same values; the skyline search spent ~1/3 of its time here on the Jetson)."""
         ny, nx = self.H.shape
-        inside = (ix >= 0) & (ix < nx) & (iy >= 0) & (iy < ny)
-        out = np.full(np.shape(x), WALL_H, np.float32)
-        out[inside] = self.H[iy[inside], ix[inside]]
-        return out
+        if self._pad is None or self._pad.shape != (ny + 2, nx + 2):
+            self._pad = np.full((ny + 2, nx + 2), WALL_H, np.float32)
+            self._pad[1:-1, 1:-1] = self.H
+        # flat index into the padded grid, built in floating point (exact: whole numbers far below 2^24) so that
+        # only one array is converted to int (astype was the slowest step on the Jetson)
+        fx = np.floor((x - self.x0) / self.res)
+        np.clip(fx, -1, nx, out=fx)
+        fy = np.floor((y - self.y0) / self.res)
+        np.clip(fy, -1, ny, out=fy)
+        fy += 1
+        fy *= nx + 2
+        fy += fx
+        fy += 1
+        return np.take(self._pad.ravel(), fy.astype(np.intp))
 
 
 def add_boards(hm: HeightMap, boards: Sequence[Sequence[float]], thickness: float = 0.08) -> HeightMap:
@@ -212,12 +223,21 @@ def expected(hm: HeightMap, poses: np.ndarray, bearing: np.ndarray, K: Sequence[
     first_wall = np.where(is_wall.any(-1), is_wall.argmax(-1), len(R) - 1)       # (N, n)
     before = np.arange(len(R))[None, None, :] < first_wall[..., None]
     obj = before & (Hc > 0)
-    v_top = rows(np.where(obj, Hc, 0.0))
+    # 9 Dec (Jetson: 1.3 s a search): the image row only where a ray meets an object (few samples), and the floor
+    # row (the wall base) once for all poses - it doesn't depend on the pose. Same values as computing them all.
+    v_top = np.full(Hc.shape, np.inf, np.float32)
+    if obj.any():
+        _, ci, ri = np.nonzero(obj)
+        z = Hc[obj]
+        p1 = base[ci, ri, 1] + (z - floor.height) * n[1]
+        p2 = base[ci, ri, 2] + (z - floor.height) * n[2]
+        v_top[obj] = fy * p1 / np.maximum(p2, 1e-6) + cy
     tall = obj & (Hc > floor.height)
     up = tall.any(-1)
     row_up = np.where(tall, v_top, np.inf).min(-1)
     low = obj & ~tall
-    v_wall_base = np.take_along_axis(rows(np.zeros_like(Hc)), first_wall[..., None], -1)[..., 0]
+    rows0 = rows(np.zeros((1,) + base.shape[:2], np.float32))[0]                # (n, m)
+    v_wall_base = rows0[np.arange(len(bearing))[None, :], first_wall]
     row_low = np.minimum(np.where(low, v_top, np.inf).min(-1), v_wall_base)
     return up, np.where(up, row_up, row_low)
 
@@ -331,9 +351,13 @@ def _scores(hm: HeightMap, obs: SkylineObs, P: np.ndarray, K: Sequence[float], f
     """score() of each pose; inf for poses inside a wall or obstacle. 9 Dec real frames: without that the search
     ran out of the court, where every column looks 'occluded' and costs only occl_cost (fixes 0.56 m / 12 deg off,
     all on the edge of the search box)."""
-    s = np.concatenate([score(obs, *expected(hm, P[i:i + 64], obs.bearing, K, floor)) for i in range(0, len(P), 64)])
     inside = hm.heights(P[:, 0:1], P[:, 1:2])[:, 0] > 0.0
-    return np.where(inside, np.inf, s)
+    s = np.full(len(P), np.inf)
+    Q = P[~inside]                       # 9 Dec: poses inside walls aren't worth the rays (they score inf anyway)
+    if len(Q):
+        s[~inside] = np.concatenate([score(obs, *expected(hm, Q[i:i + 64], obs.bearing, K, floor))
+                                     for i in range(0, len(Q), 64)])
+    return s
 
 
 def wrap_arr(a: np.ndarray) -> np.ndarray:

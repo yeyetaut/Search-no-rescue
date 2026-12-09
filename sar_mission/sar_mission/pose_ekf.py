@@ -159,10 +159,11 @@ class PoseEKF:
         for i in angle_rows:
             nu[i] = wrap(nu[i])
         S = H @ self.P @ H.T + R
-        d2 = float(nu @ np.linalg.solve(S, nu))
+        S_inv = np.array([[1.0 / S[0, 0]]]) if S.shape == (1, 1) else np.linalg.inv(S)   # one inverse (9 Dec)
+        d2 = float(nu @ S_inv @ nu)
         if gate is not None and d2 > gate:
             return False, d2
-        K = self.P @ H.T @ np.linalg.inv(S)
+        K = self.P @ H.T @ S_inv
         self.s = self.s + K @ nu
         self.s[YAW] = wrap(self.s[YAW])
         I_KH = np.eye(N) - K @ H

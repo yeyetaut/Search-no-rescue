@@ -11,3 +11,7 @@
             od_enabled: false            # the ZED's own object detection costs CPU and isn't used
         pos_tracking:
             area_memory: false           # 3 Dec: status stayed SEARCHING and odom jumped up to 1 m; RTAB-Map does loop closure
+        sensors:
+            sensors_pub_rate: 100.0      # IMU Hz (wrapper default 200). 9 Dec: each IMU message costs the mission's
+                                         #   Python thread ~1.5 ms (rclpy Foxy), so 200 Hz took 30 % of a core.
+                                         #   100 Hz is plenty for the EKF's gyro and the impact jolt (0.03 s smoothing)

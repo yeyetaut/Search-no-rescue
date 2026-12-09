@@ -17,6 +17,8 @@
             od_enabled: false            # the ZED's own object detection costs CPU and isn't used
         pos_tracking:
             area_memory: false           # 3 Dec: status stayed SEARCHING and odom jumped up to 1 m; RTAB-Map does loop closure
+        sensors:
+            sensors_pub_rate: 100.0      # IMU Hz, as zed_mapping.yaml (9 Dec: 200 Hz cost the mission 30 % of a core)
         region_of_interest:
             automatic_roi: false
             manual_polygon: '[[0.0,0.0],[1.0,0.0],[1.0,0.7],[0.0,0.7]]'    # keep the top 70 %

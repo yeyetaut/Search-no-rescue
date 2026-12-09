@@ -31,6 +31,10 @@ import time
 import traceback
 from collections import deque
 
+# One OpenBLAS thread (9 Dec): our matrices are tiny, and OpenBLAS's worker threads spin against the other
+# processes on the Jetson (a 3x3 inv took 1.4 ms in the profiled run, 33 us single-threaded). Before numpy.
+os.environ.setdefault('OPENBLAS_NUM_THREADS', '1')
+
 import numpy as np
 import rclpy
 from ament_index_python.packages import get_package_share_directory
@@ -72,7 +76,9 @@ from sar_mission.landmark_fusion import (Fix, LandmarkFusion, amcl_reset_needed,
 from sar_mission.semantic_map import save_semantic_map
 from sar_mission.detectors import make_detector
 from sar_mission.perception_worker import PerceptionWorker, find_posters, make_designs
+from sar_mission.fast_log import FastLogMixin
 from sar_mission.loop_timing import LoopTiming
+from sar_mission.profiling import ThreadProfile
 from sar_mission.target_matcher import depth_at, pixel_to_camera
 from sar_mission.targets import TargetRegistry
 
@@ -130,7 +136,7 @@ def occupied_lookup(msg, threshold: int = 50):
         return 0 <= c < w and 0 <= r < h and bool(grid[r, c])
     return occupied
 
-class MissionNode(Node):
+class MissionNode(FastLogMixin, Node):
     cb_lock = threading.RLock()       # see locked(); one mission node per process
     def __init__(self):
         super().__init__('sar_mission')
@@ -383,12 +389,11 @@ class MissionNode(Node):
         # doesn't hold Python's GIL while the control loop wants to run. If it can't start (or dies 3 times),
         # detection runs in this process as before.
         self.detector, self.det_worker, self.det_worker_fails = None, None, 0
-        if P('detector_process', True):
-            self.start_det_worker()
-        if self.det_worker is None:
-            self.detector = make_detector(self.det_kind, **self.det_kw)
-        self.get_logger().info('Poster detector: ' + (f'{self.det_worker.description} [own process]'
-                                                      if self.det_worker else self.detector.describe()))
+        # 9 Dec: loaded in the background. The TensorRT detector takes ~20 s to load, and the floor calibration and
+        # AMCL used to wait for it (launch -> start pose 30-38 s). WAIT doesn't start the run before it is ready.
+        self.det_ready = threading.Event()
+        threading.Thread(target=self.load_detector, args=(P('detector_process', True),), daemon=True,
+                         name='detector_load').start()
         self.registry = TargetRegistry(P('target_merge_radius', 0.6), P('target_min_observations', 3),
                                        P('target_duplicate_radius', 0.4))
         self.registry_lock = threading.Lock()
@@ -434,6 +439,7 @@ class MissionNode(Node):
         self.three_point_turns = P('three_point_turns', True)  # needs allow_reverse
         self.three_point_min_bearing = math.radians(P('three_point_min_bearing_deg', 60.0))
         self.max_reverse_dist = P('max_reverse_dist', 1.2)    # m per reverse
+        self.reverse_coast = P('reverse_coast', 0.20)         # m the car rolls on after a reverse is stopped
         self.stuck_reverse_dist = P('stuck_reverse_dist', 0.5)
         # nose to a wall / obstacle ('blocked'): reverse at once, swinging towards the goal, instead of
         # waiting stuck_time and then backing out straight (the car sat at the front wall for 90 s, 3 Dec)
@@ -1264,7 +1270,10 @@ class MissionNode(Node):
     def perception_loop(self):
         """Background thread: recognise posters and look for the exit star on the newest frame."""
         last = None
+        prof = ThreadProfile('perception')
         while rclpy.ok():
+            if prof.active and prof.poll():
+                self.get_logger().info('perception thread profile saved')
             t_start = time.monotonic()
             msg = self.latest_rgb
             if msg is not None and msg is not last and (self.state in ('SEARCH', 'EXIT', 'EXIT_PENDING') or
@@ -1277,6 +1286,18 @@ class MissionNode(Node):
                 self.timing.add('posters', time.monotonic() - t_start)
             time.sleep(max(0.02, self.perception_period - (time.monotonic() - t_start)))
 
+    def load_detector(self, own_process: bool):
+        try:
+            if own_process:
+                self.start_det_worker()
+            if self.det_worker is None:
+                self.detector = make_detector(self.det_kind, **self.det_kw)
+            self.get_logger().info('Poster detector: ' + (f'{self.det_worker.description} [own process]'
+                                                          if self.det_worker else self.detector.describe()))
+            self.det_ready.set()
+        except Exception as e:  # noqa: BLE001 - no detector at all: say so loudly; the run can't find posters
+            self.get_logger().error(f'poster detector failed to load: {e!r} - the run will not start')
+
     def start_det_worker(self):
         try:
             self.det_worker = PerceptionWorker(self.det_kind, self.det_kw)
@@ -1288,6 +1309,8 @@ class MissionNode(Node):
     def find_posters(self, bgr):
         """-> (matches, {index: star on that SAFE poster}, stars in the whole frame): in the detector process, or here
         if there is none. A dead or stuck process is replaced (3 failures: detect here from then on)."""
+        if not self.det_ready.is_set():
+            return [], {}, []                  # still loading
         want_full = self.exit_color is None
         w = self.det_worker
         if w is not None:
@@ -1432,8 +1455,11 @@ class MissionNode(Node):
     def control_thread_loop(self):
         """control_thread: control_loop every 0.1 s on its own clock (a late tick doesn't make the next one late)."""
         period, nxt = 0.1, time.monotonic()
+        prof = ThreadProfile('control')
         while rclpy.ok() and not self.stopping:
             self.control_loop()
+            if prof.active and prof.poll():
+                self.get_logger().info('control thread profile saved')
             nxt += period
             d = nxt - time.monotonic()
             if d > 0:
@@ -1695,6 +1721,9 @@ class MissionNode(Node):
             if not self.drive:
                 self.get_logger().info('drive: false - localisation test, not starting the run',
                                        throttle_duration_sec=10.0)
+                return
+            if not self.det_ready.is_set():
+                self.get_logger().info('Waiting for the poster detector to load...', throttle_duration_sec=3.0)
                 return
             if self.pose is not None and self.scan is not None:
                 ax, ay, ayaw = self.anchor_pose
@@ -2080,7 +2109,8 @@ class MissionNode(Node):
         x, y, yaw = self.pose
         moved = math.dist(self.odom_xy(), r['start'])
         why = None
-        if moved >= r['dist']:
+        # stop early by the coast, so the car ends up `dist` back (never less than 0.1 m of commanded reverse)
+        if moved >= max(0.1, r['dist'] - self.reverse_coast):
             why = f'reversed {moved:.1f} m'
         elif now > r['deadline']:
             why = f'reverse timed out after {moved:.1f} m'
@@ -2360,6 +2390,13 @@ class MissionNode(Node):
 def main(args=None):
     rclpy.init(args=args)
     node = MissionNode()
+    prof = ThreadProfile('main')         # SAR_PROFILE_S=<s>: cProfile the ROS callbacks (profiling.py)
+    if prof.active:
+        def save_profile():
+            path = prof.poll()
+            if path:
+                node.get_logger().info(f'main thread profile saved: {path}')
+        node.create_timer(1.0, save_profile)
     try:
         rclpy.spin(node)
     except KeyboardInterrupt:

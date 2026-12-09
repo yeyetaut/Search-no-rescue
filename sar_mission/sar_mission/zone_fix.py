@@ -42,6 +42,10 @@ import os
 import threading
 import time
 
+# One OpenBLAS thread (9 Dec): our matrices are tiny, and OpenBLAS's worker threads spin against the other
+# processes on the Jetson (a 3x3 inv took 1.4 ms in the profiled run, 33 us single-threaded). Before numpy.
+os.environ.setdefault('OPENBLAS_NUM_THREADS', '1')
+
 import numpy as np
 import rclpy
 from cv_bridge import CvBridge
@@ -54,6 +58,8 @@ from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profi
 from sensor_msgs.msg import CameraInfo, Image
 from std_msgs.msg import String
 
+from sar_mission.fast_log import FastLogMixin
+from sar_mission.profiling import ThreadProfile
 from sar_mission.cone_landmarks import (cone_decision, cone_fix_std, cone_ok, detect_cones, load_cones, localise_from_cones,
                                         match_cones, pairs_consistent, pose_from_cones)
 from sar_mission.depth_scan import FloorPlane, load_floor
@@ -72,7 +78,7 @@ RESTART = [Transition.TRANSITION_DEACTIVATE, Transition.TRANSITION_CLEANUP, Tran
 REVIVE = [Transition.TRANSITION_CONFIGURE, Transition.TRANSITION_ACTIVATE]
 
 
-class ZoneFix(Node):
+class ZoneFix(FastLogMixin, Node):
     def __init__(self):
         super().__init__('zone_fix')
         P = lambda n, d: self.declare_parameter(n, d).value  # noqa: E731
@@ -214,8 +220,15 @@ class ZoneFix(Node):
         """Background: every skyline_period s, the newest frame -> observation + a pose search near the EKF."""
         from sar_mission.skyline import mask_columns, observe, search, skyline_ok
         log, last_stamp, last_search = self.get_logger(), None, 0.0
+        prof = ThreadProfile('zf_skyline')       # SAR_PROFILE_S (profiling.py)
+        nxt = time.monotonic()
         while rclpy.ok():
-            time.sleep(self.skyline_period)
+            if prof.active and prof.poll():
+                log.info('skyline thread profile saved')
+            # every skyline_period s from the START of the last round (9 Dec: it slept the full period after the
+            # work, so while lost - up to 3 searches - a round came every ~4 s instead of every 2 s)
+            nxt = max(nxt + self.skyline_period, time.monotonic() + 0.05)
+            time.sleep(nxt - time.monotonic())
             m, K = self.latest_msg, self.K
             if m is None or K is None:
                 continue
@@ -576,7 +589,11 @@ class ZoneFix(Node):
 
 def main():
     rclpy.init()
-    rclpy.spin(ZoneFix())
+    node = ZoneFix()
+    prof = ThreadProfile('zf_main')              # SAR_PROFILE_S: cProfile the ROS callbacks (profiling.py)
+    if prof.active:
+        node.create_timer(1.0, prof.poll)
+    rclpy.spin(node)
 
 
 if __name__ == '__main__':

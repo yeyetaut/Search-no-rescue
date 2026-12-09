@@ -306,7 +306,7 @@ def test_reverse_distance_and_stuck_progress_use_the_zed_odometry():
     assert M.odom_xy(n) == (0.0, 0.0)
     sent = []
     n = NS(zed_pose=(0.0, 0.0, 0.0), pose=(1.0, 1.0, 0.0), reversing=dict(t0=0.0, start=(0.0, 0.0), wheel=1, side=0,
-           dist=0.7, deadline=100.0), reverse_speed=0.3, avoid=NS(max_steer=0.3), reverse_steer_frac=0.6,
+           dist=0.7, deadline=100.0), reverse_speed=0.3, avoid=NS(max_steer=0.3), reverse_steer_frac=0.6, reverse_coast=0.2,
            get_logger=lambda: Log(), wp_start=0.0, progress_ref=None, steer_filter=NS(reset=lambda: None),
            heading_pid=NS(soft_reset=lambda: None), send=lambda v, s: sent.append((v, s)),
            reverse_room=lambda wheel, d: 1.0)
@@ -315,6 +315,9 @@ def test_reverse_distance_and_stuck_progress_use_the_zed_odometry():
     n.zed_pose = (-0.3, 0.0, 0.0)
     M.continue_reverse(n, 1.0, None, (0.0, 0.0))
     assert n.reversing is not None and sent[-1][0] < 0
-    n.zed_pose = (-0.72, 0.0, 0.0)                 # the wheels really went 0.72 m
+    n.zed_pose = (-0.45, 0.0, 0.0)
+    M.continue_reverse(n, 1.5, None, (0.0, 0.0))
+    assert n.reversing is not None
+    n.zed_pose = (-0.52, 0.0, 0.0)                 # 0.7 asked - 0.2 coast: stop here, the car rolls on to ~0.7
     M.continue_reverse(n, 2.0, None, (0.0, 0.0))
     assert n.reversing is None and sent[-1] == (0.0, 0.0)

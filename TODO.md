@@ -215,6 +215,46 @@ facing red. Report: `python3 tools/mapping/loc_report.py <session> --skyline --d
 - Car-only (not in git): `~/maps/start_goto.sh` (drive-test params: stop_after_route, amcl_reset_from_ekf false,
   impact_min_jolt 8, waypoint_radius 0.3) and car_control's reverse throttle in `car_control.launch.py`.
 
+## 7. CPU / GPU (9 Dec evening, car in the lab, all static)
+Tools (`tools/car/`): `bench_perf.py` (per-stage ms on live ZED frames), `bench_topics.py` (CPU to just receive
+each topic), `cpu_ab.sh <label> <zed yaml>` (whole static stack, Timing lines + top), `prof_run.sh` (same, with
+`SAR_PROFILE_S`: cProfile of the mission's main / control / perception threads, `sar_mission/profiling.py`).
+Both scripts put `~/sar_reports/floor_calib.json` back on exit: a static start off the court saves its own IMU floor
+over it (it happened once tonight; restored to the goto6 arena value, the lab one kept as `floor_calib.lab_*.json`).
+- **The code itself is fast:** depth → scan with all checks 17 ms a frame; YOLO 48 ms (letterbox 11, TensorRT 21,
+  full-frame stars 14). The GPU is mostly idle (GR3D 0–28 %): nothing to gain there.
+- **The cost was Python overhead in the mission process (one GIL):**
+  - Receiving a message in rclpy (Foxy) costs the receiving thread ~1.5 ms (IMU), 4 ms (odom), 13.5 ms (an
+    image). Raw (serialized) subscriptions and Fast DDS shared memory don't help: it's in the main thread.
+  - **rclpy's logger looks up its caller with `inspect` on every call, throttled or not: ~2.3 ms a call idle,
+    ~15 ms under load.** That was 70 % of the control loop's time, plus lock waits in the ROS thread.
+- **Done:**
+  - `fast_log.py`: `FastLogMixin` on MissionNode and ZoneFix. Same lines and throttling; a throttled call is
+    22 µs instead of 2,333 µs.
+  - ZED IMU 200 → 100 Hz (`sensors_pub_rate` in `zed_mapping*.yaml`): the mission received 190 IMU msgs/s.
+  - `OPENBLAS_NUM_THREADS=1` (mission, zone_fix): a 3×3 `inv` took 1.4 ms under load.
+  - EKF update: one inverse instead of solve + inv; `blind_fraction` on every other pixel.
+- **Result (same static stack, `cpu_ab.sh`):** mission process 190 % → 86 % CPU; depth processing 42–44 → 20–29 ms a
+  frame, 7.3–8.1 → 7.4–9.3 frames/s; control loop CPU 20 s → 4 s per 90 s; posters 122–153 → 109–124 ms.
+- Tried and dropped: images at 10 Hz (saves CPU but the mission then got only 4–6 depth frames/s).
+- `gsd-sharing` hidden from autostart (`~/.config/autostart/…Sharing.desktop`, Hidden=true) and stopped: polkitd
+  47 % → 25 %. The rest is GNOME itself; running the Jetson without the desktop would need sudo.
+- **Localising faster (same evening):**
+  - Skyline search (`skyline.py`): the wall-base row once for all poses, image rows only where a ray meets an
+    object, a padded height grid with one flat index, no rays for poses inside walls. Same results on 20 recorded
+    searches (max difference 0); on the car 1,258 → 652 ms a search alone, 1.8–2.4 → 0.6–1.0 s inside zone_fix.
+  - zone_fix's skyline thread runs every `skyline_period` from the start of a round (it slept 2 s after the work:
+    while lost, ~4 s a round). zone_fix CPU 64–71 % → 42 %.
+  - Start-up: the poster detector loads in the background (WAIT won't start the run before it is ready), and
+    `floor_calib_timeout` 10 → 4 s (the depth fit failed on the court at every start today; the IMU is used).
+    Launch → AMCL start pose 30–38 s → 15 s; → ready to run ~38 s → ~22 s (the detector is now the slowest part).
+  - zone_fix's main thread is 74 % idle: cone / mat checks could run faster than `period: 0.5`, but then 3
+    nearly identical frames would "agree" sooner. Try it in the arena (with a larger `agree_n`).
+- [ ] Not yet measured in a DRIVING run: compare the Timing line with drive 6 (control 101 ms, depth 5.6/s at
+  159 ms).
+- [ ] Left: the main thread still spends ~30 % of a core receiving messages (Foxy's floor). Next steps if needed:
+  depth → scan in its own process (like the poster detector); start-up floor RANSAC (150 ms a try, loops `np.cross`).
+
 ## Later
 - [ ] Switch to `pose_ekf: drive` once the skyline works; then a driving test (only after "go").
 - [ ] Team sync / PR for `feature/cone-landmarks` (not merged to main).
