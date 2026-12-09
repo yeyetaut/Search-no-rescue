@@ -104,9 +104,13 @@ def snap_along_ray(x: float, y: float, sx: float, sy: float, occupied: Callable[
             if r <= 0.2:
                 continue
             if occupied(sx + ux * r, sy + uy * r):
-                # the face: step back towards the car until free, then `offset` more
+                # the face: step back towards the car until free, then `offset` more. Not further back than
+                # max_shift from the reading: seen at a shallow angle, a point deep in a wall would slide far
+                # along it (the caller then moves it to the nearest free point instead)
                 while r > 0.2 and occupied(sx + ux * r, sy + uy * r):
                     r -= step / 2
+                    if r < d - max_shift:
+                        return None
                 r = max(0.2, r - offset)
                 best = (sx + ux * r, sy + uy * r)
                 break
@@ -116,32 +120,67 @@ def snap_along_ray(x: float, y: float, sx: float, sy: float, occupied: Callable[
     return None
 
 
+def nearest_free(x: float, y: float, occupied: Callable[[float, float], bool], max_dist: float = 1.0,
+                 step: float = 0.025, n_dirs: int = 24, margin: float = 0.05) -> Optional[Tuple[float, float]]:
+    """The nearest free point (`margin` clear of the face) to (x, y) within max_dist, or None. For a target that
+    ends up inside a wall, outside the court or inside an obstacle (a long depth reading that no face along the
+    line of sight caught): the poster is on the face nearest to where it was put."""
+    r = step
+    while r <= max_dist:
+        free = [2 * math.pi * k / n_dirs for k in range(n_dirs)
+                if not occupied(x + r * math.cos(2 * math.pi * k / n_dirs), y + r * math.sin(2 * math.pi * k / n_dirs))]
+        if free:
+            def entry(a):                      # where this direction leaves the obstacle, to ~2 mm
+                lo, hi = r - step, r
+                while hi - lo > 0.002:
+                    mid = (lo + hi) / 2
+                    lo, hi = (lo, mid) if not occupied(x + mid * math.cos(a), y + mid * math.sin(a)) else (mid, hi)
+                return hi
+            a = min(free, key=entry)
+            rr = entry(a) + margin
+            return x + rr * math.cos(a), y + rr * math.sin(a)
+        r += step
+    return None
+
+
 class TargetRegistry:
     def __init__(self, merge_radius: float = 0.6, min_obs: int = 3, duplicate_radius: float = 0.4,
-                 design_merge_radius: float = 1.5):
+                 design_merge_radius: float = 1.5, same_class_radius: float = 0.75):
         self.merge_radius = merge_radius
         self.min_obs = min_obs
         self.duplicate_radius = duplicate_radius
         self.design_merge_radius = design_merge_radius
+        # distinct(): a same-class target this close to a better-seen one is the same poster, its depth readings
+        # split into two clusters (9 Dec, 14:15 session: 20 distinct targets for ~12 standees, e.g. SAFE 202 / 22
+        # obs 0.62 m apart along the line of sight, THREAT 205 / 102 0.62 m, INJURED 48 / 17 0.43 m)
+        self.same_class_radius = same_class_radius
         self.targets: List[Target] = []
         # occupied(map_x, map_y) -> bool from the static map (walls + obstacles): reported positions are snapped
         # onto the face their poster stands against (snap_along_ray). None: no snapping.
         self.occupied: Optional[Callable[[float, float], bool]] = None
-        self.snap_max_shift = 0.5
+        self.snap_max_shift = 0.35   # 9 Dec simulation: 0.5 pulled standees < 0.5 m from a wall onto the wall
+        self.clamp_max = 1.0         # a target inside a wall / obstacle / off the court moves to the nearest free point
 
     def map_position(self, t: Target) -> Optional[Tuple[float, float]]:
-        """Its map position, snapped onto a wall / obstacle face along the mean line of sight when one is close."""
+        """Its map position, snapped onto a wall / obstacle face along the mean line of sight when one is close;
+        if it is still inside something (off the court, in a box), moved to the nearest free point."""
         if t.map_x is None or t.map_y is None:
             return None
-        if self.occupied is not None and t.map_seen_from:
-            sx = statistics.median(p[0] for p in t.map_seen_from)
-            sy = statistics.median(p[1] for p in t.map_seen_from)
-            try:
+        if self.occupied is None:
+            return t.map_x, t.map_y
+        try:
+            if t.map_seen_from:
+                sx = statistics.median(p[0] for p in t.map_seen_from)
+                sy = statistics.median(p[1] for p in t.map_seen_from)
                 s = snap_along_ray(t.map_x, t.map_y, sx, sy, self.occupied, self.snap_max_shift)
-            except Exception:  # noqa: BLE001 - a bad map lookup must not lose the target
-                s = None
-            if s is not None:
-                return s
+                if s is not None:
+                    return s
+            if self.occupied(t.map_x, t.map_y):
+                c = nearest_free(t.map_x, t.map_y, self.occupied, self.clamp_max)
+                if c is not None:
+                    return c
+        except Exception:  # noqa: BLE001 - a bad map lookup must not lose the target
+            pass
         return t.map_x, t.map_y
 
     def add(self, label: str, conf: float, x: float, y: float, t: float, poster: str = '',
@@ -206,7 +245,9 @@ class TargetRegistry:
             d = t.design
             if d and any(k.design == d for k in out):
                 continue
-            if any(math.hypot(t.x - k.x, t.y - k.y) < self.duplicate_radius and not (d and k.design and k.design != d)
+            if any(not (d and k.design and k.design != d) and (
+                    math.hypot(t.x - k.x, t.y - k.y) < self.duplicate_radius or
+                    (k.label == t.label and math.hypot(t.x - k.x, t.y - k.y) < self.same_class_radius))
                    for k in out):
                 continue
             out.append(t)

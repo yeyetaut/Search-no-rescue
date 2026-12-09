@@ -20,6 +20,7 @@ scan_obstacles.py), arena frame (origin court centre, +x right, +y towards the f
 AMCL map. Pure numpy/OpenCV, no ROS: zone_fix.py runs it on the frames it already gets.
 """
 
+import dataclasses
 import json
 import math
 import os
@@ -57,6 +58,7 @@ class ConeSighting:
     v_base: float
     height_px: float
     complete: bool              # tip and base both in the image, not touching its sides
+    depth_range: float = float('nan')   # distance from the ZED's stereo depth (with_depth()), nan if none
 
     @property
     def range(self) -> float:
@@ -187,6 +189,46 @@ def detect_cones(bgr: np.ndarray, K: Sequence[float], floor: FloorPlane, height:
     return out
 
 
+CONE_BODY_R = 0.13         # m, the cone body's radius just above the base plate (tapers to ~0 at the tip)
+
+
+def depth_range(s: ConeSighting, depth: np.ndarray, K: Sequence[float], floor: FloorPlane, scale: float = 1.0,
+                half_w: int = 2, min_px: int = 8) -> Optional[float]:
+    """The cone centre's distance on the floor from stereo depth, or None: the median depth along the cone's axis
+    20-60 % of the way up from its base (sharp, wide, above any mat), each point put on the floor plane, plus the
+    body's radius at that height (the depth is of the front surface). `scale` = depth width / rgb width."""
+    fx, cx, fy, cy = K[0], K[2], K[4], K[5]
+    span = s.v_base - s.v_top
+    v0, v1 = s.v_top + 0.4 * span, s.v_top + 0.8 * span
+    r0, r1 = int(round(v0 * scale)), int(round(v1 * scale)) + 1
+    c0, c1 = int(round(s.u * scale)) - half_w, int(round(s.u * scale)) + half_w + 1
+    h, w = depth.shape[:2]
+    if r0 < 0 or c0 < 0 or r1 > h or c1 > w or r1 <= r0:
+        return None
+    z = depth[r0:r1, c0:c1].astype(float)
+    rows = np.broadcast_to(((np.arange(r0, r1) + 0.5) / scale - 0.5)[:, None], z.shape)   # in rgb pixels
+    ok = np.isfinite(z) & (z > 0.2)
+    if ok.sum() < min_px:
+        return None
+    z, rows = z[ok], rows[ok]
+    pts = np.stack([(s.u - cx) / fx * z, (rows - cy) / fy * z, z], 1)
+    n = np.asarray(floor.normal, float)
+    up = pts @ n + floor.height                         # each point's height above the floor
+    horiz = np.linalg.norm(pts - (pts @ n)[:, None] * n[None, :], axis=1)
+    r_body = CONE_BODY_R * np.clip(1.0 - up / CONE_HEIGHT, 0.0, 1.0)
+    return float(np.median(horiz + r_body))
+
+
+def with_depth(s: ConeSighting, r_depth: Optional[float], max_rel: float = 0.35) -> ConeSighting:
+    """The sighting moved to the stereo distance (same bearing) if it is within max_rel of the image-row distance
+    (further off: the depth hit something else, e.g. a standee in front), else unchanged."""
+    r = s.range
+    if r_depth is None or not (r > 1e-6) or abs(r_depth - r) > max_rel * r:
+        return s
+    k = r_depth / r
+    return dataclasses.replace(s, fwd=s.fwd * k, left=s.left * k, depth_range=float(r_depth))
+
+
 def cone_ok(s: ConeSighting, max_range: float = 4.0, max_mismatch: float = 0.2, rel_mismatch: float = 0.12
             ) -> Tuple[bool, str]:
     """Good enough to locate the car from: whole cone in view, within max_range, and the tip and base distances
@@ -196,7 +238,7 @@ def cone_ok(s: ConeSighting, max_range: float = 4.0, max_mismatch: float = 0.2, 
     if s.range > max_range:
         return False, f'cone {s.range:.1f} m away (> {max_range:.1f})'
     tol = max(max_mismatch, rel_mismatch * s.range)
-    if not abs(s.range_top - s.range_base) <= tol:       # (nan fails too)
+    if not abs(s.range_top - s.range_base) <= tol and not math.isfinite(s.depth_range):   # (nan fails too)
         return False, f'tip says {s.range_top:.2f} m, base {s.range_base:.2f} m (red underneath it?)'
     return True, 'clean'
 
@@ -302,13 +344,17 @@ RANGE_SD_PER_M2 = 0.05     # m of range sd per m^2 of range: a cone's distance c
                            # 3.49 m; that fix pulled the EKF 0.6 m and drive 1 into a standee)
 
 
+DEPTH_SD_BASE, DEPTH_SD_FRAC = 0.03, 0.03
+
+
 def cone_fix_std(matches) -> Tuple[float, float]:
     """(position sd m, heading sd rad) of a cone fix from these (sighting, name, map xy) matches, growing with the
     range of the farthest cone: ~0.10 m / 2 deg up close (FIX_STD 'cones'), 0.61 m at 3.5 m. One cone: at least
     0.25 m, heading from the prior (15 deg). Two or more: the heading error is the far cone's range error over the
     cones' spacing."""
-    r = max(s.range for s, _, _ in matches)
-    rng = RANGE_SD_PER_M2 * r * r
+    # stereo depth (with_depth()): ~1-2 % at these ranges -> 0.03 m + 3 % instead of the image-row model
+    rng = max(DEPTH_SD_BASE + DEPTH_SD_FRAC * s.range if math.isfinite(getattr(s, "depth_range", math.nan))
+              else RANGE_SD_PER_M2 * s.range ** 2 for s, _, _ in matches)
     if len(matches) < 2:
         return math.hypot(0.25, rng), math.radians(15.0)
     xy = np.array([m[2] for m in matches], float)

@@ -26,7 +26,9 @@ amcl:
     # odometry noise. The ZED's visual-inertial heading is good over a turn (gyro), its position drifts more.
     # 7 Dec car test: with rotation noise 0.3 the estimate 'snapped' towards the near right wall when the car
     # turned to face the far left wall (few, coarse scan points there): trust the odometry heading more.
-    alpha1: 0.05                 # rotation noise from rotation
+    # 9 Dec: 0.05 -> 0.1. Measured on cone bearings: AMCL's heading was off by a median 4.5 deg after turns
+    # > 20 deg, 2 deg otherwise. Not more (the snapping above).
+    alpha1: 0.1                  # rotation noise from rotation
     alpha2: 0.05                 # rotation noise from translation
     alpha3: 0.2                  # translation noise from translation
     alpha4: 0.05                 # translation noise from rotation

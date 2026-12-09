@@ -60,8 +60,9 @@ from std_msgs.msg import String
 
 from sar_mission.fast_log import FastLogMixin
 from sar_mission.profiling import ThreadProfile
-from sar_mission.cone_landmarks import (cone_decision, cone_fix_std, cone_ok, detect_cones, load_cones, localise_from_cones,
-                                        match_cones, pairs_consistent, pose_from_cones)
+from sar_mission.cone_landmarks import (cone_decision, cone_fix_std, cone_ok, depth_range, detect_cones, load_cones,
+                                        localise_from_cones, match_cones, pairs_consistent, pose_from_cones,
+                                        with_depth)
 from sar_mission.depth_scan import FloorPlane, load_floor
 from sar_mission.landmark_fusion import Fix, fix_to_json, obs_to_json
 from sar_mission.zone_landmarks import (CentreEstimator, FixAgreement, analyse_frame, car_pose_from_sighting,
@@ -96,6 +97,13 @@ class ZoneFix(FastLogMixin, Node):
         self.use_cones = P('cones', True)
         self.cones = load_cones(P('cones_file', ''))
         self.cone_max_range = P('cone_max_range', 4.0)
+        # fuse: a fix from a cone further than cone_far_range is only used while the EKF is unsure (sd >
+        # cone_far_min_sd). 9 Dec drive 1: a 3.5 m cone read 0.65 m short at the start, where the pose was known.
+        self.cone_far_range, self.cone_far_min_sd = P('cone_far_range', 2.5), P('cone_far_min_sd', 0.3)
+        # cone distance from the ZED's stereo depth where it has one (cone_landmarks.depth_range); off until it is
+        # checked on the car (CPU: a depth image every frame, ~0.9 MB at 11 Hz)
+        self.cone_depth = P('cone_depth', False)
+        self.depth_msg = None
         self.agree_cone = FixAgreement(n=agree_n, window=agree_window, max_spread=agree_spread)   # (declared once)
         self.on_mat_disagree = P('on_mat_disagree', 0.9)      # m: an 'at the mat' fix is only good to ~half a mat
         self.on_mat_sd = P('on_mat_sd', 0.35)                 # m, that reset's position spread
@@ -122,6 +130,9 @@ class ZoneFix(FastLogMixin, Node):
         self.create_subscription(Image, P('rgb_topic', '/zed/zed_node/rgb/image_rect_color'), self.on_rgb,
                                  qos_profile_sensor_data)
         self.create_subscription(Odometry, P('odom_topic', '/zed/zed_node/odom'), self.on_odom, qos_profile_sensor_data)
+        if self.use_cones and self.cone_depth:
+            self.create_subscription(Image, P('depth_topic', '/zed/zed_node/depth/depth_registered'), self.on_depth,
+                                     qos_profile_sensor_data)
         self.create_subscription(PoseWithCovarianceStamped, '/amcl_pose', self.on_amcl,
                                  QoSProfile(depth=5, durability=DurabilityPolicy.TRANSIENT_LOCAL,
                                             reliability=ReliabilityPolicy.RELIABLE))
@@ -302,7 +313,26 @@ class ZoneFix(FastLogMixin, Node):
         elif on is None:
             self.agree_on.clear()
         if self.use_cones:
-            self.on_cones(detect_cones(bgr, self.K, self.floor), now)
+            cones = detect_cones(bgr, self.K, self.floor)
+            if cones and self.depth_msg is not None:
+                cones = self.cones_with_depth(cones, bgr.shape[1])
+            self.on_cones(cones, now)
+
+    def on_depth(self, m):
+        self.depth_msg = m                            # converted only when a cone is in view
+
+    def cones_with_depth(self, cones, img_w):
+        """Cone sightings moved to their stereo distance, where the depth image is from (about) the same moment."""
+        m = self.depth_msg
+        if abs(m.header.stamp.sec + m.header.stamp.nanosec * 1e-9 - self.img_stamp) > 0.15:
+            return cones
+        try:
+            depth = self.bridge.imgmsg_to_cv2(m, desired_encoding='passthrough')
+            scale = depth.shape[1] / img_w
+            return [with_depth(c, depth_range(c, depth, self.K, self.floor, scale)) for c in cones]
+        except Exception as e:  # noqa: BLE001 - a bad depth frame: keep the image-row distances
+            self.get_logger().warn(f'cone depth failed: {e}', throttle_duration_sec=10.0)
+            return cones
 
     def on_sighting(self, s, now) -> bool:   # (not "handle": that is rclpy Node's own attribute). True = clean
         self.seen[s.colour] = self.seen.get(s.colour, 0) + 1
@@ -377,8 +407,9 @@ class ZoneFix(FastLogMixin, Node):
         good, notes = [], []
         for s in sightings:
             ok, why = cone_ok(s, self.cone_max_range)
+            dr = f' stereo {s.depth_range:.2f}' if math.isfinite(s.depth_range) else ''
             notes.append(f'{s.range:.2f} m at {math.degrees(s.bearing):+.0f} deg '
-                         f'(tip {s.range_top:.2f} base {s.range_base:.2f}){"" if ok else ": " + why}')
+                         f'(tip {s.range_top:.2f} base {s.range_base:.2f}{dr}){"" if ok else ": " + why}')
             if ok:
                 good.append(s)
         seen = f'CONES {len(good)}/{len(sightings)} clean: ' + '; '.join(notes)
@@ -430,6 +461,13 @@ class ZoneFix(FastLogMixin, Node):
             log.info(seen + ' | no prior yet (EKF / AMCL)')
             return
         x0, y0, yaw0, sd, lost, hyps, src = pr
+        far = [s for s in good if s.range > self.cone_far_range and not math.isfinite(s.depth_range)]
+        if far and not lost and sd < self.cone_far_min_sd:
+            good = [s for s in good if s not in far]
+            if not good:
+                log.info(seen + f' | only cones > {self.cone_far_range:.1f} m and the EKF is sure (sd {sd:.2f} m):'
+                         ' not used')
+                return
         if len(good) >= 2:
             fits = []
             for prior in [(x0, y0, yaw0)] + [tuple(h[:3]) for h in hyps[:3]]:

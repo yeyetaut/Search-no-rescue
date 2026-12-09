@@ -74,12 +74,22 @@ Every ssh round trip over the phone hotspot is slow (2–20 s), and the user is 
 - Logs go in `~/maps/logs_<YYYYMMDD>/`.
 - Car-side helper tools live in `~/premap/`: copies of `tools/mapping/*`, `render_db.py`, `fix_odom_covariance.py`.
 
-- **Car code (8 Dec, 19:50):** `~/ros2_ws/src/sar_mission` = branch `feature/zone-mat-tape` (main + zone fixes), built.
-  The old overlay `~/amcl_ws` (Sakura's branch copy) is obsolete: don't source it. Backup of the previous code:
-  `~/sar_mission_backups/sar_mission_20261208_1948_before_main_9732`. The car rebooted at ~19:18 on 8 Dec: after a
-  reboot nothing runs (start the ZED etc. again).
+- **Car code (9 Dec night):** `~/ros2_ws/src/sar_mission` = `main` = `feature/cone-landmarks` (the latest commit;
+  check with `git log -1` here vs the backup names on the car). Backups before each install:
+  `~/sar_mission_backups/before_<commit or what>_<time>`.
+  - The old overlay `~/amcl_ws` (Sakura's branch copy) is obsolete: don't source it.
+  - After a reboot nothing runs (start the ZED etc. again).
+- **Defaults as of 9 Dec:**
+  - detector YOLO v5 TensorRT (`/home/nvidia/models/poster_v5_fp16_960.engine`); the matcher is the fallback.
+  - `pose_ekf: shadow` (the car drives on AMCL); `amcl_reset_from_ekf: false` in runs.
+  - `steer_trim −0.07` (the I term starts there); `impact_min_jolt 9`; AMCL `alpha1 0.1`.
+- **Car-only scripts (not in git):** `~/maps/start_goto.sh gx gy [sx sy syaw]` (drive to one goal and stop; drive
+  tests, needs "go"), `car_control.launch.py`'s reverse throttle (backup `.bak_20261209`).
 
 ## Maps and frames (as of 8 Dec 2026)
+- **AMCL map (used in runs):** `~/maps/court_ply.yaml` / `.pgm` from the arena scan, arena-centred (0, 0 = court
+  centre, +y = front wall). 9 Dec: unreachable pockets (hollow boxes, wall gaps) filled
+  (`tools/mapping/fill_map_holes.py`); originals kept as `court_ply.pgm.orig` (laptop `maps/` and car).
 - **Map files**
   - `~/maps/arena_premap_BEST.db` → `arena_premap_20261208_1352.db`: 3 laps, 680 nodes. Each change is logged
     in `logs_20261208/best_history.txt` (previous BEST: `arena_premap_20261207_1226_lc3.db`).
@@ -115,7 +125,12 @@ Every ssh round trip over the phone hotspot is slow (2–20 s), and the user is 
 - **Not yet tested:** yellow (best covered); lowering `Vis/MinInliers`; localising against the PLY scan instead.
 
 ## Laptop-side tools
-- **Tests:** `cd sar_mission && python3 -m pytest test -q` (239 pass on 8 Dec).
+- **Tests:** `cd sar_mission && python3 -m pytest test -q` (384 pass, 1 skipped on 9 Dec). The car runs
+  Python 3.8 and numpy 1.24: check syntax with `ast.parse(..., feature_version=(3, 8))`; pass data as JSON, not
+  pickles.
+- **Recorded runs** (laptop `maps/`): `loc_sessions/<date_time>/` (session.jsonl: frames, EKF / AMCL poses,
+  detections, fixes + `frames/*.jpg`) and `logs_20261209/` (the goto / loctest mission logs and car_control logs).
+  Use them for offline checks before asking for arena time.
 - **`tools/mapping/dump_points.py <db> <poses.txt> <out.npz> [res z_min z_max r_max]`:** run on the car after
   `rtabmap-export --poses --poses_format 11`. Use filters `0.05 -0.15 0.6 2.0` to drop floor marked as obstacle.
 - **`tools/mapping/overlay_drawing.py <npz> <drawing.png|scan.ply> <out_dir> [HH:MM:SS=zone …]`:** fits the
@@ -123,10 +138,11 @@ Every ssh round trip over the phone hotspot is slow (2–20 s), and the user is 
 - **Working data** goes in `~/Desktop/Term 7/Mobile Robotics/maps/` (outside the repo, git-ignored).
 
 ## Git
-- Repo: this folder, branch `docs/premap-2026-12-07` (PR #8). Commit or push **only when the user asks**.
+- Repo: this folder. Work on `feature/cone-landmarks` and mirror it to `main` (`git push origin
+  feature/cone-landmarks:main`; the team agreed, no PR). Commit or push **only when the user asks**.
 - Check `gh auth status` shows **yeyetaut** before pushing.
 - Don't commit:
-  - `tools/mapping/live_map.png`
+  - `tools/mapping/live_map.png`, `tools/mapping/loc_viz.jpg`, `tools/mapping/loc_viz.dl.jpg`
   - the stray folder `nvidia@10.180.232os2_ws/` (a mistyped scp target from 8 Dec 12:45 that holds an old copy
     of `sar_mission`; ask before deleting it)
   - map databases

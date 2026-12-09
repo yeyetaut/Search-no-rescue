@@ -16,7 +16,7 @@ sar_mission:
     yolo_model: /home/nvidia/models/poster_v5_fp16_960.engine
     amcl_reset_from_ekf: false
     amcl_reset_inside_obstacle: true
-    impact_min_jolt: 8.0
+    impact_min_jolt: 9.0
 EOT
 mkdir -p ~/maps/logs_$(date +%Y%m%d)
 echo "params: $Y; zone $ZONE yaw $YAW start (${START_X:-999.0}, ${START_Y:-999.0}) answer (${ANSWER_X:-0.0}, ${ANSWER_Y:-0.0}, ${ANSWER_YAW:-0.0})"

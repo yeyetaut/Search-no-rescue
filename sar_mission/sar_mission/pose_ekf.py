@@ -81,6 +81,11 @@ class EKFParams:
     init_pos_std: float = 1.0
     init_yaw_std: float = math.radians(30.0)
     init_bias_std: float = 0.02
+    # heading fixes vs the gyro bias (9 Dec: in the goal drives the bias ran to +1.3..+1.6 deg/s within seconds of
+    # starting, at a full-lock reverse, while standing tests learned -0.1; the EKF heading then ran 10-30 deg off)
+    max_bias: float = math.radians(0.5)  # rad/s: a real ZED2 gyro bias is below this
+    fix_turn_lag: float = 0.3         # s: a pose fix's heading std grows by |yaw rate| x this (AMCL's map -> odom lags
+                                      # 6-12 s while turning, so its heading is the ZED's, which slips in tight turns)
 
 
 @dataclass
@@ -153,8 +158,10 @@ class PoseEKF:
         self.t = t
 
     # ---------------------------------------------------------------- updates
-    def _update(self, z, h, H, R, gate: float = None, angle_rows: Sequence[int] = ()) -> Tuple[bool, float]:
-        """Standard EKF update; returns (applied, mahalanobis^2). Rows in angle_rows are wrapped."""
+    def _update(self, z, h, H, R, gate: float = None, angle_rows: Sequence[int] = (),
+                frozen: Sequence[int] = ()) -> Tuple[bool, float]:
+        """Standard EKF update; returns (applied, mahalanobis^2). Rows in angle_rows are wrapped. States in `frozen`
+        are left alone (their gain is zeroed; the Joseph form keeps P right for any gain)."""
         nu = np.asarray(z, float) - np.asarray(h, float)
         for i in angle_rows:
             nu[i] = wrap(nu[i])
@@ -164,8 +171,13 @@ class PoseEKF:
         if gate is not None and d2 > gate:
             return False, d2
         K = self.P @ H.T @ S_inv
+        if len(frozen):
+            K[list(frozen), :] = 0.0
         self.s = self.s + K @ nu
         self.s[YAW] = wrap(self.s[YAW])
+        mb = self.p.max_bias
+        if abs(self.s[B]) > mb:
+            self.s[B] = math.copysign(mb, self.s[B])
         I_KH = np.eye(N) - K @ H
         self.P = I_KH @ self.P @ I_KH.T + K @ R @ K.T         # Joseph form: stays symmetric, positive
         return True, d2
@@ -212,13 +224,25 @@ class PoseEKF:
             st.last_odom_ok = t
         return False
 
-    def update_pose(self, pose: Pose, pos_std: float = 0.0, yaw_std: float = 0.0) -> str:
-        """Absolute pose (RTAB-Map). Returns 'accepted', 'rejected' or 'forced'."""
-        p, st = self.p, self.stats
+    def turn_inflated(self, R: np.ndarray) -> np.ndarray:
+        """A pose fix's noise (x, y, yaw) with the heading std grown by |yaw rate| x fix_turn_lag."""
+        R = np.array(R, float)
+        R[2, 2] += (abs(float(self.s[W])) * self.p.fix_turn_lag) ** 2
+        return R
+
+    def pose_fix(self, z: Pose, R: np.ndarray, gate: float = None) -> Tuple[bool, float]:
+        """An absolute pose fix (map, landmarks): x, y and heading, never the gyro bias. A heading gap that keeps
+        growing between fixes and the gyro would otherwise be explained as bias (9 Dec: +1.6 deg/s in 10 s), and the
+        wrong bias then turns the heading. The bias is learned only standing still (update_odom's zero-rate update)."""
         H = np.zeros((3, N))
         H[0, X] = H[1, Y] = H[2, YAW] = 1.0
-        R = np.diag([max(pos_std, p.loc_pos_std) ** 2] * 2 + [max(yaw_std, p.loc_yaw_std) ** 2])
-        ok, _ = self._update(pose, self.s[[X, Y, YAW]], H, R, gate=p.loc_gate, angle_rows=(2,))
+        return self._update(z, self.s[[X, Y, YAW]], H, R, gate=gate, angle_rows=(2,), frozen=(B,))
+
+    def update_pose(self, pose: Pose, pos_std: float = 0.0, yaw_std: float = 0.0) -> str:
+        """Absolute pose (RTAB-Map / AMCL). Returns 'accepted', 'rejected' or 'forced'."""
+        p, st = self.p, self.stats
+        R = self.turn_inflated(np.diag([max(pos_std, p.loc_pos_std) ** 2] * 2 + [max(yaw_std, p.loc_yaw_std) ** 2]))
+        ok, _ = self.pose_fix(pose, R, gate=p.loc_gate)
         if ok:
             st.loc_ok += 1
             st.loc_pending = []
@@ -234,7 +258,7 @@ class PoseEKF:
             self.P[X, X] += 1.0
             self.P[Y, Y] += 1.0
             self.P[YAW, YAW] += math.radians(30.0) ** 2
-            self._update(pose, self.s[[X, Y, YAW]], H, R, angle_rows=(2,))
+            self.pose_fix(pose, R)
             st.loc_forced += 1
             pend.clear()
             return 'forced'

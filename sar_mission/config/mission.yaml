@@ -211,6 +211,10 @@ sar_mission:
     heading_kd: 0.0              # add to damp overshoot / zig-zag
     heading_i_limit: 0.3         # 3 Dec: I up to 0.09 - holding straight at 0.5 m/s needs ~0.07 right steer
     heading_i_zone: 0.15         # 3 Dec: integrate only within ~9 deg of the target (no turn wind-up; trim kept)
+    steer_trim: -0.07            # 9 Dec: the I term STARTS here (the steering straight needs, + = left) instead of
+                                 #   0, and is learned only while moving: every green start veered ~30 deg left in
+                                 #   ~2 s while the I term was still near 0 (it had wound up left while standing)
+    steer_log_period: 0.5        # s between 'steer_debug' log lines (heading error, P / I / D, steer sent); 0 = off
     heading_d_alpha: 0.5         # D-term low-pass (1 = unfiltered)
     steer_alpha: 0.4             # steering low-pass (1 = no smoothing)
     steer_deadband: 0.0         # was 0.04 (= ~7 servo units): swallowed the whole trim correction
@@ -224,6 +228,8 @@ sar_mission:
     max_reverse_dist: 0.7        # m per reverse. 9 Dec: 0.7 (was 1.2): reverses were too long
     stuck_reverse_dist: 0.5      # m to back out when stuck
     blocked_reverse_after: 1.0   # s nose-to-wall ('blocked') before reversing at full lock towards the goal side
+    blocked_clear_after: 0.5     # s not blocked before that timer restarts (9 Dec: clear <-> blocked flicker reset it)
+    scan_max_age: 0.8            # s: an older depth scan stops the car (was 0.5: 18 stale stops while YOLO ran)
     max_blocked_reverses_per_waypoint: 4   # then the waypoint is skipped (after stuck_time)
     virtual_walls: true          # add the court walls (court_size, arena frame) to the depth scan: a plain
                                  #   wall can give no depth at all (3 Dec), and the walls never move
@@ -244,9 +250,10 @@ sar_mission:
     impact_stopped_speed: 0.05   # m/s counts as stopped
     impact_time: 0.6             # s stopped while driving forward
     impact_max_steer_frac: 0.7   # ignore stops at > 70 % lock (the motor stalls at full lock, 3 Dec)
-    impact_min_jolt: 2.5         # m/s^2 on the ZED IMU needed for an impact (5 Dec; 0 = off). 4 Dec it 'hit' things it
-                                 #   never touched: stalls / a frozen pose. 2.5 is a GUESS: measure with jolt_watch
-                                 #   (driving vs a gentle bump) and set it between; every stop logs its jolt
+    impact_min_jolt: 9.0         # m/s^2 on the ZED IMU needed for an impact (5 Dec; 0 = off). 4 Dec it 'hit' things it
+                                 #   never touched: stalls / a frozen pose. 9 Dec: hard stops with nothing near
+                                 #   jolted 5.1-7.5 (5.1-5.7 were taken as impacts at 2.5); no real bump measured
+                                 #   yet. Every stop logs its jolt
     hit_ahead: 0.35              # m camera -> marked obstacle
     hit_radius: 0.3
     impact_reverse_dist: 0.5     # 9 Dec: 0.5 (was 0.8)
@@ -303,6 +310,11 @@ sar_mission:
     target_min_observations: 3
     target_duplicate_radius: 0.4 # answers: a confirmed target this close to a better-seen one (another class) is
                                  #   the same standee misread, so only the better-seen one is answered
+    target_same_class_radius: 0.75 # ... and a SAME-class one this close is the same poster (depth split it in two;
+                                 #   9 Dec 14:15 session replay: 20 -> 13 distinct targets for ~12 standees)
+    target_snap_max_shift: 0.35  # snap a poster along its line of sight onto a wall / box face at most this far
+                                 #   (0.5 pulled standees near a wall onto it in the 9 Dec simulation); one still
+                                 #   inside a wall / box / off the court moves to the nearest free point (<= 1 m)
 
     # ---------------- exit star (on the SAFE poster; detector from our HW4 star_exit_pkg)
     rgb_topic: /zed/zed_node/rgb/image_rect_color

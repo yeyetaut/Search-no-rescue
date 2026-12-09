@@ -147,3 +147,24 @@ def test_pose_fusion_feeds_followers():
     for i in range(1, 11):
         pf.on_odom(i * 0.1, (0.03 * i, 0.0, 0.0), None)
     assert other.pose[0] > 5.0 and abs(other.pose[0] - 5.0 - pf.ekf.pose[0]) < 0.05
+
+
+def test_a_run_of_agreeing_amcl_fixes_breaks_an_ekf_lockout():
+    """9 Dec goto3 / goto6: the EKF ran away and gated every AMCL fix for minutes. Agreeing AMCL fixes in a row over
+    >= 3 s now pull it back (widen + take the fix); scattered ones don't."""
+    f = LandmarkFusion(tracking_ekf())
+    t, res = 0.0, []
+    for _ in range(8):
+        t = drive(f, t, t + 1.0)
+        e = f.ekf.pose
+        res.append(f.fix(Fix(t, 'amcl', [(e[0], e[1] + 1.5, e[2])]), t))
+        if res[-1] == 'forced':
+            break
+    assert res[-1] == 'forced' and res[:-1] == ['gated'] * (len(res) - 1) and len(res) == 5
+    assert abs(f.ekf.pose[1] - 1.5) < 0.3 and not f.lost
+    g = LandmarkFusion(tracking_ekf())
+    t = 0.0
+    for i in range(10):
+        t = drive(g, t, t + 1.0)
+        e = g.ekf.pose
+        assert g.fix(Fix(t, 'amcl', [(e[0], e[1] + (1.5 if i % 2 else -1.5), e[2])]), t) != 'forced'

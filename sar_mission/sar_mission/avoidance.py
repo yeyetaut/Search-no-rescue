@@ -204,16 +204,21 @@ class HeadingPID:
     i_zone (rad): the integral only runs while |error| < i_zone, so a turn can't wind it up (that caused
     the overshoot); it then only learns the steering trim on near-straight driving, and soft_reset()
     keeps it across waypoints and pauses. i_zone = inf reproduces the old behaviour.
+    trim: the steering the car needs to drive straight (left +), the I term's starting value: the run starts with
+    it instead of learning it from 0 (9 Dec: every green start veered left ~30 deg in ~2 s; 3 Dec: straight needs
+    ~0.07 right).
     """
 
     def __init__(self, kp: float = 0.5, ki: float = 0.0, kd: float = 0.0, max_out: float = 0.2,
-                 i_limit: float = 0.5, d_alpha: float = 0.5, max_dt: float = 0.5, i_zone: float = math.inf):
+                 i_limit: float = 0.5, d_alpha: float = 0.5, max_dt: float = 0.5, i_zone: float = math.inf,
+                 trim: float = 0.0):
         self.kp, self.ki, self.kd, self.i_zone = kp, ki, kd, i_zone
         self.max_out, self.i_limit, self.d_alpha, self.max_dt = max_out, i_limit, d_alpha, max_dt
+        self.trim = trim
         self.reset()
 
     def reset(self):
-        self.integral = 0.0
+        self.integral = max(-self.i_limit, min(self.i_limit, self.trim / self.ki)) if self.ki > 0 else 0.0
         self.soft_reset()
 
     def soft_reset(self):
@@ -226,7 +231,8 @@ class HeadingPID:
         self.prev_t = None
         self.terms = (0.0, 0.0, 0.0)   # last (p, i, d) contributions, for debugging
 
-    def __call__(self, error: float, now: float) -> float:
+    def __call__(self, error: float, now: float, integrate: bool = True) -> float:
+        """integrate False (the car standing): the I term is held, not learned."""
         dt = None if self.prev_t is None else now - self.prev_t
         if dt is not None and not (0.0 < dt <= self.max_dt):
             self.soft_reset()          # stalled loop or clock jump: don't differentiate/integrate across it
@@ -238,7 +244,7 @@ class HeadingPID:
             new_int = max(-self.i_limit, min(self.i_limit, self.integral + error * dt))
             unclamped = p + self.ki * new_int + self.kd * self.d_filt
             saturated_same_way = abs(unclamped) > self.max_out and _sign(unclamped) == _sign(error)
-            if not saturated_same_way and abs(error) < self.i_zone:
+            if integrate and not saturated_same_way and abs(error) < self.i_zone:
                 self.integral = new_int
         i = self.ki * self.integral
         d = self.kd * self.d_filt

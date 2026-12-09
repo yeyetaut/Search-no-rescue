@@ -128,6 +128,12 @@ class LostParams:
     max_lost: float = 30.0            # s: give up and keep the best hypothesis
     no_lost_kinds: Tuple[str, ...] = ('amcl',)   # fixes that never count towards 'lost' (AMCL: when it is off,
                                       # it is reset from the EKF instead; when lost, it still offers a hypothesis)
+    # AMCL fixes never make the EKF 'lost', so an EKF that ran away gated them out for good (9 Dec goto3 / goto6:
+    # 58-125 deg off the raw pose for minutes, 70-90 AMCL fixes gated, never re-accepted). This many gated AMCL
+    # fixes in a row over at least amcl_reject_time s, agreeing with each other: widen the EKF and take the fix.
+    # (AMCL gave ~0.4 fixes/s while driving: 5 in a row is ~12 s of disagreement.)
+    amcl_reject_n: int = 5
+    amcl_reject_time: float = 3.0
     recover: str = 'hyps'             # 'hyps': multi-hypothesis recovery; 'force': the old way (pose_ekf's
                                       # loc_agree): widen the spread and take the latest fix as it is
 
@@ -153,6 +159,7 @@ class LandmarkFusion:
         self.lost_why = ''
         self.evidence = 0
         self.rejects: List[Pose] = []          # offsets of fixes gated out in a row
+        self.amcl_rejects: List[Tuple[float, Pose]] = []   # (time, offset) of AMCL fixes gated out in a row
         self.mismatch_run = 0
         self.log: List[str] = []
         self.stats = dict(fixes=0, accepted=0, gated=0, lost=0, recovered=0, gave_up=0)
@@ -205,7 +212,7 @@ class LandmarkFusion:
         if not cands:
             return 'stale'
         ps, ys = f.stds()
-        R = np.diag([ps ** 2, ps ** 2, ys ** 2])
+        R = self.ekf.turn_inflated(np.diag([ps ** 2, ps ** 2, ys ** 2]))   # 9 Dec: less heading weight while turning
         if self.lost:
             return self._fix_lost(cands, R, f.kind, now)
         # tracking: the candidate closest to the EKF (Mahalanobis), gated
@@ -214,11 +221,13 @@ class LandmarkFusion:
         if d2s[k] <= self.p.gate:
             self._apply(self.ekf, cands[k], R)
             self.rejects = []
+            if f.kind in self.p.no_lost_kinds:
+                self.amcl_rejects = []
             self.stats['accepted'] += 1
             return 'accepted'
         self.stats['gated'] += 1
         if f.kind in self.p.no_lost_kinds:
-            return 'gated'
+            return self._amcl_gated(cands[k], R, now)
         off = relative(self.ekf.pose, cands[k])
         if self.rejects and (math.hypot(off[0] - self.rejects[-1][0], off[1] - self.rejects[-1][1]) > self.p.agree_dist
                              or abs(wrap(off[2] - self.rejects[-1][2])) > self.p.agree_yaw):
@@ -234,6 +243,24 @@ class LandmarkFusion:
             self._go_lost(now, f'{len(self.rejects)} {f.kind} fixes in a row disagree with the EKF but agree '
                                f'with each other')
             return self._fix_lost(cands, R, f.kind, now)
+        return 'gated'
+
+    def _amcl_gated(self, z: Pose, R: np.ndarray, now: float) -> str:
+        """An AMCL fix gated out: count agreeing ones in a row; enough of them for long enough -> the EKF is the
+        one that is wrong: widen it and take the fix ('forced')."""
+        off = relative(self.ekf.pose, z)
+        rj = self.amcl_rejects
+        if rj and (math.hypot(off[0] - rj[-1][1][0], off[1] - rj[-1][1][1]) > self.p.agree_dist
+                   or abs(wrap(off[2] - rj[-1][1][2])) > self.p.agree_yaw):
+            rj.clear()
+        rj.append((now, off))
+        if len(rj) >= self.p.amcl_reject_n and now - rj[0][0] >= self.p.amcl_reject_time:
+            self.event(f'{len(rj)} AMCL fixes over {now - rj[0][0]:.1f} s agree with each other, not with the EKF '
+                       f'({math.hypot(off[0], off[1]):.2f} m, {math.degrees(off[2]):+.0f} deg)', now)
+            self._apply(self.ekf, z, R)
+            rj.clear()
+            self.stats['forced'] = self.stats.get('forced', 0) + 1
+            return 'forced'
         return 'gated'
 
     def skyline_mismatch(self, scorer: Callable[[np.ndarray], np.ndarray], t: float) -> str:
@@ -275,9 +302,7 @@ class LandmarkFusion:
 
     @staticmethod
     def _apply(e: PoseEKF, z: Pose, R: np.ndarray) -> float:
-        H = np.zeros((3, N))
-        H[0, X] = H[1, Y] = H[2, YAW] = 1.0
-        _, d2 = e._update(z, e.s[[X, Y, YAW]], H, R, angle_rows=(2,))
+        _, d2 = e.pose_fix(z, R)          # x, y, heading; not the gyro bias (9 Dec)
         return d2
 
     def _spawn(self, z: Pose, R: np.ndarray, logw: float, origin: str) -> Hypothesis:

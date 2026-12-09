@@ -40,10 +40,27 @@ facing red. Report: `python3 tools/mapping/loc_report.py <session> --skyline --d
   - On the recorded run the search now gives no fixes at all, rather than wrong ones.
   - Mostly "not distinct" or "mostly occluded" (people, standees, cones in view).
   - The 3 px tolerance is small next to the ~10 px scatter of real wall bases.
-- [ ] Next ideas:
-  - score only near walls (< ~3 m), where a pixel means less distance;
-  - use the wall corners (vertical edges) for heading;
-  - mask people (YOLO person class) as well as posters.
+- **Checked on all 10 sessions of 9 Dec (offline, 116 frames where the EKF and AMCL agree, search started 0.3 m /
+  8° off):** 1 fix in 464 tries, and it was wrong.
+  - 377 refused as "mostly explained away as unmapped things": at 14 cm camera height the clutter (people, shoes,
+    boxes, standees, cones) covers most of the wall base.
+  - At the reference pose, only 15 % of wall-base columns match within 3 px; the rest scatter ±30 px.
+  - Changing the occlusion rule doesn't rescue it: "flipped" 1 fix, "only standing-vs-wall" 7 fixes, 1 right.
+  - **Verdict: the skyline position search is not usable on real frames.** Keep it as a "lost" check at most.
+- **Tried: heading from a straight wall base** (scratchpad `wallline.py`):
+  - Method: the wall-base points go onto the floor, then a RANSAC line (≥ 1 m long, < 3.5 m away). The court walls
+    run along x / y, which gives the heading. Kept only if a tall map wall is right behind the line.
+  - Renders (true pose known): a line in about 20 % of frames; error median 0°, 83–86 % within 4°, 2–3 % over 10°.
+  - Real frames: a line in 62 of ~630 frames. It reads **+5.5° (median) more than the EKF/AMCL heading, even when
+    those two agree**. Camera roll ±3° doesn't explain it.
+  - **Explained (9 Dec night, from the runs): the wall line itself is biased, not the camera or AMCL.**
+    - Clean cone bearings vs the bearing predicted from AMCL's pose: median −0.2°, IQR ±2° (n 36), so AMCL's
+      heading is right. A camera yaw would cancel anyway (AMCL and the image both use `zed_camera_link`).
+    - The wall-line error grows as the wall gets close (−7.6° under 0.45 m, −2.6° beyond 1.2 m): a floor-plane /
+      projection error (≈ 2.2° of line angle per 1° of pitch), not a yaw offset.
+    - Not used. No arena check needed.
+- [ ] Not tried: masking people (YOLO person class). It won't save the position search: the clutter is mostly
+  not people.
 - [ ] Until it gives fixes: keep `pose_ekf: shadow`.
 - [ ] Not tested on the car yet (deploy, then a hand-driven localisation run).
 
@@ -60,9 +77,24 @@ facing red. Report: `python3 tools/mapping/loc_report.py <session> --skyline --d
   - AMCL publishes only after enough movement, up to 6–12 s apart while turning.
   - `loc_report.py` now compares at each AMCL update instead. Position p90 34 cm (was shown as 59 cm); the heading
     gap p90 25° is real.
-- [ ] Why the EKF heading drifts from AMCL by 15–25°: gyro bias (drive 5 started at +0.59 deg/s), or
-  ZED odometry yaw while turning. Log the raw ZED yaw in the session record to tell.
-- [ ] At the start both poses ran outside the court along the left wall (x ≈ −3.7, wall at −3.19). Look at why.
+- [x] Why the EKF heading drifts from AMCL by 15–25° (found 9 Dec night, from the goto logs):
+  - Standing runs learned a gyro bias of −0.1 deg/s and stayed within ±0.15. In every driving run (goto3/5/6) the bias
+    jumped to +1.3..+1.6 deg/s about 10 s in, at the first full-lock reverse: AMCL fixes 13–17° off the gyro heading,
+    all the same way (AMCL's heading between its updates is the ZED's, which slips in tight turns), were absorbed as
+    "gyro bias", and that bias then turned the EKF heading for the next 30–40 s.
+  - Fixed: pose fixes (AMCL, landmarks) no longer change the gyro bias (it is learned standing still only); the bias
+    is capped at ±0.5 deg/s; a fix's heading counts less while turning (std + |yaw rate| × 0.3 s).
+    Replay of that reverse: bias max 0.92 → 0.09 deg/s (true −0.10). `test/test_heading_bias.py`.
+  - AMCL's own heading (checked on cone bearings): median error 2° after small turns, 4.5° after turns > 20°. So
+    the 13–17° gaps were mostly the EKF's bias, not AMCL. `alpha1` 0.05 → **0.1** (`amcl.yaml`); not 0.15 (the
+    7 Dec snapping). [ ] Watch for snapping in the next run.
+- [x] "Both poses outside the left wall": not at the start (every session starts at x −2.82..−2.87). It came later:
+  - goto3 (150–200 s) and goto6 (end): the EKF ran 58–125° off the raw pose and gated every AMCL fix (70–90 in a
+    row); AMCL fixes never count towards "lost", so it never came back.
+  - Fixed (`landmark_fusion.py`, `_amcl_gated`): 5 gated AMCL fixes in a row over ≥ 3 s that agree with each other
+    widen the EKF and take the fix (logged as "forced").
+  - AMCL itself was 0.2–0.3 m outside only during the hand-drive to the glass back wall.
+  - The x −3.4..−3.9 values in zone_fix lines are rejected red-mat candidates ("cut off"), not poses.
 
 ## 3. Cones
 - [ ] Cone fixes are 30 cm median / 87 cm p90 off the EKF.
@@ -78,13 +110,22 @@ facing red. Report: `python3 tools/mapping/loc_report.py <session> --skyline --d
     hypot(0.10, 0.05·r²) for 2+ cones, or hypot(0.25, 0.05·r²) for 1 cone; the heading sd uses the same far-cone
     error over the cones' spacing. That is 0.11 m at 1 m and 0.61 m at 3.5 m. The drive-1 fix would now move the
     EKF ~6 cm instead of 0.6 m.
-  - Still to do: gate the first fixes after the start; prefer the stereo depth of the cone when it has one;
-    check the new sd on the car (the zone_fix log prints it).
+  - **Done 9 Dec night (offline):**
+    - A cone further than 2.5 m is not used while the EKF is sure (sd < 0.3 m) and not lost (`cone_far_range`,
+      `cone_far_min_sd`). That covers the start, where the pose is known.
+    - Stereo depth for the cone distance (`cone_depth: true`, off by default): the median depth on the cone's axis
+      20–60 % up, put on the floor, plus the body radius. Used only within 35 % of the image-row distance; then the
+      sd is 3 cm + 3 %. Synthetic test: within 3 cm at 2.5 and 3.4 m.
+    - [ ] On the car: turn on `cone_depth`, check zone_fix's CPU and the "stereo" distances in the CONES lines.
+  - [ ] Check the new sd on the car (the zone_fix log prints it).
   - Drive tests now run with `amcl_reset_from_ekf: false` (`~/maps/start_goto.sh`).
-- [ ] Reverse was refused ("0.0 m clear behind") right after that. Probably the wrong pose put the bumper near the
-  back wall; check `reverse_room` with the logged raw pose.
-- [ ] `stop_after_route`: a skipped (stuck) waypoint ends the run as "route done". Fine for tests, but say so in
-  the log.
+- [x] Reverse was refused ("0.0 m clear behind") right after that (checked 9 Dec night on the logged poses):
+  - At the green start (goto4, goto6 #2) it was right: the bumper was 8 cm from the back wall.
+  - Next to the HOSTAGE box (goto1, goto6 #1) it was the check: 0.1 m cells, ±3 cells, so it needed ~0.4 m, not
+    `rear_clearance` 0.25; the bumper was 0.48–0.68 m from the box, and AMCL lagging 0.1–0.2 m made it "0.0".
+    Fixed: `rear_point_clear` uses the static map's distance transform (`clearance_lookup`, 2.5 cm).
+- [x] `stop_after_route`: the end message now names the skipped waypoints ("route ended ... 1 of 1 waypoints
+  SKIPPED: 0 stuck"); the search route's end message too.
 
 ## 4. Posters
 - [ ] Fill in `~/maps/posters_expected.json` on the car. Arena frame, metres, from the court centre:
@@ -107,9 +148,13 @@ facing red. Report: `python3 tools/mapping/loc_report.py <session> --skyline --d
     along the median line of sight onto the nearest wall / obstacle face of the static map, 5 cm in front of it.
     The sightings are kept; the report adds `design` and `snapped` (m moved).
   - [ ] Check on the car: the poster log lines show the design; count targets vs standees.
-  - [ ] Not done from the plan: clamping posters outside the court; excluding snapped posters from the skyline's
-    learned standee boards.
-- [ ] 23 targets for ~12 standees: look at merging duplicates (e.g. 5 SAFE targets around (0, −3)).
+  - [x] Clamping (9 Dec night): a target still inside a wall / box / off the court after snapping moves to the
+    nearest free point (≤ 1 m). Snapping no longer slides a point deep in a wall far along it (shallow views): at
+    most `target_snap_max_shift` back, now 0.35 (was 0.5, from the simulation).
+  - [ ] Not done: excluding snapped posters from the skyline's learned standee boards (skyline isn't used).
+- [x] 23 targets for ~12 standees: same-class targets within 0.75 m count once (`target_same_class_radius`);
+  different designs are never merged. Replay of the 14:15 session's 1317 sightings: 20 → 13 distinct targets
+  (SAFE 202/22, THREAT 205/102, INJURED 48/17, SAFE 217/77/27 merged). The 3–4-sighting ones left are noise.
 - [x] **Snap recognised posters to the nearest obstacle or wall** in the map (user's request, 9 Dec).
   - On this session's 23 targets vs the arena scan height map (cells > 10 cm):
     - 11 already within 0.1 m;
@@ -166,12 +211,18 @@ facing red. Report: `python3 tools/mapping/loc_report.py <session> --skyline --d
   - recognised standees block A* (`standee_block_radius` 0.2);
   - reverse throttle ff 95, range 96–94 (`car_control.launch.py`, backup `.bak_20261209`). Reverses now work
     ("lined up after 0.5 m", "reversed 1.1 m").
-- [ ] Back-and-forth around the goal (overshot to (1.43, −1.61), came back, three-point turns). The goal radius is
-  0.3 m with a 1.5 m turning circle; try `waypoint_radius` 0.5, or slow down near the goal.
-- [ ] 12 × "Drive mode: blocked" and several "depth scan stale – stopping"; the control loop fell behind (266–280
-  ms) a few times. Find what blocked it (standees? floor-colour phantom obstacles at −50°?).
-- [ ] The jolt threshold for the real run: 2.5 gives false impacts on hard stops; 8 may miss soft bumps. Measure
-  real bumps vs stops.
+- [x] Back-and-forth around the goal (radius 0.3): within 0.8 m at 84 s, 0.5 m at 92.9 s, 0.3 m at 107 s. The run's
+  `waypoint_radius` 0.8 (mission.yaml) would have ended at 84 s; `start_goto.sh` already uses 0.5. No change.
+- [x] "blocked" / "stale" (checked 9 Dec night):
+  - Of 519 floor-check obstacles, 451 were within 0.2 m of a map wall / box and 13 on known standees: real. The
+    "phantom at −45…−50°" at the green start is the right wall, 0.4 m away.
+  - goto3 49–59 s: a real SAFE standee 0.8 m ahead; the mode flipped clear ↔ blocked 9× in 10 s and every clear
+    tick restarted the 1 s blocked timer, so the blocked reverse never came. Fixed: the timer restarts only after
+    0.5 s clear (`blocked_clear_after`).
+  - Stale: depth took up to 300–470 ms while YOLO ran: 18 stops at the 0.5 s limit. Now 0.8 s (`scan_max_age`).
+  - Control loop: every 100–108 ms, worst 130–300 ms; posters 90–330 ms (worst 615) in their own process.
+- [x] Jolt threshold: the 5 forward stops logged jolted 5.1–7.5 with nothing within 0.46 m: all false. Default
+  and `start_run.sh` now 9.0. [ ] Still no real bump measured: log one gentle bump on purpose (needs "go").
 - After drive 3 (user: "the reverse is too much and it's in a circle"):
   - `reverse_steer_frac` 0.6 (reverse at 0.6 × max_steer instead of full lock);
   - `max_reverse_dist` 1.2 → 0.7, `impact_reverse_dist` 0.8 → 0.5;
@@ -206,8 +257,13 @@ facing red. Report: `python3 tools/mapping/loc_report.py <session> --skyline --d
     - A cone fix at 92.5 s moved the EKF 0.21 m (sd 0.13); the car steers on AMCL, so it didn't steer from it.
     - While reversing, the EKF's gyro-bias estimate ran from +0.02 to +1.6 deg/s and the EKF ended 18° off the
       raw pose: a likely source of the 15–25° EKF heading drift (section 2).
-  - [ ] The veer itself is still unexplained: log the steering command and the pursuit target point, then
-    repeat a drive from the green start.
+  - [x] The veer (checked 9 Dec night, A* + PID rebuilt from the logs): every green start (drives 1, 2, 5, 6)
+    turned 27–35° left in ~2 s starting ~1 m out. AMCL and the gyro agree, so it really turned. The rebuilt PID
+    asked for +0.05..+0.07 LEFT while the car stood still for ~2 s (the I term wound up), then right (−0.08..−0.18)
+    while it kept turning left: a physical left pull the I term had not learned yet (straight needs ~0.07 right,
+    3 Dec), possibly with the front wheels leaving the mat at y 3.955.
+    Fixed: the I term starts at `steer_trim` −0.07 and is not learned while standing; a `steer_debug` log line
+    every 0.5 s (error, P / I / D, steer sent, speed). [ ] Check on the next drive from the green start.
   - [x] Reverse overshoot (asked ≤ 0.7 m, reversed 1.2 m): the distance was measured on AMCL's pose. Now it's on
     the ZED odometry (`odom_xy()`, also used by the stuck check).
 - After drive 6 the user drove by hand to the back (glass) wall. AMCL put the car at y −5.5, 0.6 m outside the

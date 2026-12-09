@@ -137,9 +137,27 @@ def occupied_lookup(msg, threshold: int = 50):
         return 0 <= c < w and 0 <= r < h and bool(grid[r, c])
     return occupied
 
+
+def clearance_lookup(msg, threshold: int = 50):
+    """clearance(x, y): metres from (x, y) to the nearest wall / obstacle cell on an OccupancyGrid message (holes
+    filled as occupied_lookup), 0 inside one; outside the grid 0. For the reverse check (9 Dec: the old 0.1 m cell
+    window needed ~0.4 m instead of rear_clearance 0.25 and refused reverses 0.5-0.7 m from the HOSTAGE box)."""
+    i = msg.info
+    w, h, res = i.width, i.height, i.resolution
+    ox, oy = i.origin.position.x, i.origin.position.y
+    import cv2
+    grid = fill_enclosed(np.asarray(msg.data, dtype=np.int16).reshape(h, w) >= threshold)
+    dist = cv2.distanceTransform((~grid).astype(np.uint8), cv2.DIST_L2, 5) * res
+
+    def clearance(x: float, y: float) -> float:
+        c, r = int((x - ox) / res), int((y - oy) / res)
+        return float(dist[r, c]) if 0 <= c < w and 0 <= r < h else 0.0
+    return clearance
+
 class MissionNode(FastLogMixin, Node):
     cb_lock = threading.RLock()       # see locked(); one mission node per process
     map_occupied = None               # occupied(x, y) on the static map, holes filled (on_map)
+    map_clearance = None              # clearance(x, y) in m on the static map (on_map)
     def __init__(self):
         super().__init__('sar_mission')
         P = self._param
@@ -403,7 +421,8 @@ class MissionNode(FastLogMixin, Node):
         self.registry_lock = threading.Lock()
         # report poster targets on the wall / obstacle face along the line of sight (static map only), <= this far
         self.target_snap = P('target_snap', True)
-        self.registry.snap_max_shift = P('target_snap_max_shift', 0.5)
+        self.registry.snap_max_shift = P('target_snap_max_shift', 0.35)
+        self.registry.same_class_radius = P('target_same_class_radius', 0.75)
         self.latch = ExitLatch(window=P('sign_vote_window', 10), required=P('sign_votes_needed', 5))
         # --- control
         self.avoid = AvoidParams(half_width=P('car_half_width', 0.30), clear_dist=P('clear_dist', 1.2),
@@ -430,7 +449,9 @@ class MissionNode(FastLogMixin, Node):
         self.heading_pid = HeadingPID(kp=P('heading_kp', self.avoid.steer_gain), ki=P('heading_ki', 0.0),
                                       kd=P('heading_kd', 0.0), max_out=self.avoid.max_steer,
                                       i_limit=P('heading_i_limit', 0.5), d_alpha=P('heading_d_alpha', 0.5),
-                                      i_zone=P('heading_i_zone', 0.15))
+                                      i_zone=P('heading_i_zone', 0.15), trim=P('steer_trim', 0.0))
+        self.steer_log_period = P('steer_log_period', 0.5)   # s between 'steer_debug' log lines (0 = off)
+        self.last_steer_log = 0.0
         self.add_on_set_parameters_callback(self.on_set_params)
         self.stuck_time = P('stuck_time', 5.0)
         self.allow_reverse = P('allow_reverse', False)
@@ -448,6 +469,13 @@ class MissionNode(FastLogMixin, Node):
         # nose to a wall / obstacle ('blocked'): reverse at once, swinging towards the goal, instead of
         # waiting stuck_time and then backing out straight (the car sat at the front wall for 90 s, 3 Dec)
         self.blocked_reverse_after = P('blocked_reverse_after', 1.0)    # s blocked before reversing
+        # 9 Dec goto3: the mode flipped clear <-> blocked 9x in 10 s in front of a standee, and every clear tick
+        # restarted the blocked timer, so the blocked reverse never came (the 5 s stuck check did instead)
+        self.blocked_clear_after = P('blocked_clear_after', 0.5)        # s not blocked before the timer restarts
+        self.last_blocked = 0.0
+        # depth scan older than this: stop. 9 Dec: depth took up to 300-470 ms while YOLO ran -> 18 stale stops
+        # at 0.5 s, each costing the ESC's 1-2.6 s restart
+        self.scan_max_age = P('scan_max_age', 0.8)
         self.max_blocked_reverses = P('max_blocked_reverses_per_waypoint', 4)
         # virtual court walls merged into the depth scan: a plain wall can give no depth at all (3 Dec)
         self.virtual_walls = P('virtual_walls', True)
@@ -680,6 +708,7 @@ class MissionNode(FastLogMixin, Node):
         self.last_map = msg
         if not self.live_map:
             self.map_occupied = occupied_lookup(msg)
+            self.map_clearance = clearance_lookup(msg)
             if self.target_snap:
                 self.registry.occupied = self.map_occupied
         self.planner = self.prepare_planner(GridPlanner(
@@ -1825,14 +1854,19 @@ class MissionNode(FastLogMixin, Node):
             elif t > self.search_time_limit:
                 self.start_exit('search time limit')
             elif self.stop_after_route and self.wp_index >= len(self.route):
-                return self.finish('route done (stop_after_route)')
+                sk = tuple(self.wp_skipped)
+                return self.finish('route done (stop_after_route)' if not sk else
+                                   f'route ended (stop_after_route) with {len(sk)} of {len(self.route)} waypoints '
+                                   'SKIPPED: ' + ', '.join(f'{i} {why}' for i, why in sk))
             elif self.wp_index >= len(self.route) or self.extra_job is not None:
                 more = self.extra_search_async(t)
                 if more is None:
                     self.get_logger().info('Route done: planning an extra search stretch...', throttle_duration_sec=3.0)
                     return self.send(0.0, 0.0)
                 if not more:
-                    self.start_exit('search route complete')
+                    sk = tuple(self.wp_skipped)
+                    self.start_exit('search route complete' + (f' ({len(sk)} waypoints skipped: ' + ', '.join(
+                        f'{i} {why}' for i, why in sk) + ')' if sk else ''))
         if self.state == 'EXIT_PENDING':
             self.start_exit('retry')
 
@@ -1951,7 +1985,7 @@ class MissionNode(FastLogMixin, Node):
 
     def follow_route(self):
         now = time.monotonic()
-        if self.scan is None or now - self.scan[2] > 0.5:
+        if self.scan is None or now - self.scan[2] > self.scan_max_age:
             self.get_logger().warn('Depth scan stale - stopping', throttle_duration_sec=2.0)
             return self.send(0.0, 0.0)
         if self.wp_index >= len(self.route):
@@ -1979,7 +2013,7 @@ class MissionNode(FastLogMixin, Node):
             return self.next_waypoint()
         if now - self.wp_start > self.wp_timeout and not final_exit:   # never 'skip' into the exit zone
             self.get_logger().warn(f'Waypoint {self.wp_index} ({gx}, {gy}) timed out - skipping')
-            return self.next_waypoint()
+            return self.next_waypoint(skipped='timed out')
 
         if self.reversing is not None:
             return self.continue_reverse(now, path, goal)
@@ -2016,12 +2050,22 @@ class MissionNode(FastLogMixin, Node):
         if mode == 'blocked':
             steer = 0.0
             self.heading_pid.soft_reset()
+            self.last_blocked = now
             if self.reverse_when_blocked(now, bearing, ranges, angles):
                 return
         else:
-            self.blocked_since = None
-            steer = self.steer_filter(self.heading_pid(heading, now), now)
+            if now - self.last_blocked > self.blocked_clear_after:
+                self.blocked_since = None
+            # the trim is learned only while moving (9 Dec: standing ~2 s at the start wound it up to the left)
+            steer = self.steer_filter(self.heading_pid(heading, now, integrate=self.speed_est > self.still_speed),
+                                      now)
             self.publish_steer_debug(heading, steer)
+            if self.steer_log_period > 0 and now - self.last_steer_log >= self.steer_log_period:
+                self.last_steer_log = now
+                p_, i_, d_ = self.heading_pid.terms
+                self.get_logger().info(
+                    f'steer_debug: mode {mode} heading err {math.degrees(heading):+.1f} deg, P {p_:+.3f} I {i_:+.3f} '
+                    f'D {d_:+.3f} -> steer {steer:+.3f}, v {v:.2f}, speed {self.speed_est:.2f} m/s')
         if self.handle_impact(now, v, steer, bearing, ranges, angles):
             return                        # ran into something unseen: stopped / backing off
         if self.check_stuck(now, v, steer, bearing, ranges, angles):
@@ -2121,6 +2165,8 @@ class MissionNode(FastLogMixin, Node):
         ax, ay, _ = self.arena.odom_to_arena(px, py)
         if not in_court(ax, ay, self.court_w, self.court_l, self.rear_clearance):
             return False
+        if self.map_clearance is not None:          # static map: the true distance, at the map's resolution
+            return self.map_clearance(px, py) >= self.rear_clearance
         pl = self.planner
         if pl is None:
             return True
@@ -2201,7 +2247,11 @@ class MissionNode(FastLogMixin, Node):
         self.progress_ref = None
         self.plan = None
 
-    def next_waypoint(self):
+    wp_skipped = ()          # (index, why) of the waypoints given up on (9 Dec: 'route done' hid a stuck one)
+
+    def next_waypoint(self, skipped: str = ''):
+        if skipped:
+            self.wp_skipped = tuple(self.wp_skipped) + ((self.wp_index, skipped),)
         if self.look_pause > 0:
             self.start_pause(time.monotonic())
         self.wp_index += 1
@@ -2236,7 +2286,7 @@ class MissionNode(FastLogMixin, Node):
                     self.send(0.0, 0.0)             # stop pushing (a bump costs a point); try again next tick
                 else:
                     self.get_logger().warn('Stuck (no progress) - skipping waypoint')
-                    self.next_waypoint()
+                    self.next_waypoint(skipped='stuck')
             return True
         return False
 
