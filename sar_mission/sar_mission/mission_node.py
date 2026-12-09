@@ -69,7 +69,7 @@ from sar_mission.depth_scan import (FloorCalibrator, FloorEndCheck, FloorPlane, 
                                     scan_columns, uniform_scan)
 from sar_mission.floor_colour import colour_floor_ranges, floor_mask, nose_on_floor
 from sar_mission.exit_star import ExitLatch
-from sar_mission.planner import GridPlanner, lookahead_point
+from sar_mission.planner import GridPlanner, fill_enclosed, inside_obstacle, lookahead_point, way_out
 from sar_mission.pose_ekf import EKFParams, PoseFusion, apply_correction, compose, correction
 from sar_mission.landmark_fusion import (Fix, LandmarkFusion, amcl_reset_needed, fix_from_json, obs_from_json,
                                          scorer_for, state_to_json)
@@ -125,11 +125,12 @@ def guarded(fn):
 
 
 def occupied_lookup(msg, threshold: int = 50):
-    """occupied(x, y) on an OccupancyGrid message (walls + obstacles; unknown and outside count as free)."""
+    """occupied(x, y) on an OccupancyGrid message (walls + obstacles; unknown and outside count as free). Free pockets
+    the car can't reach (hollow box outlines, gaps in a wall line) count as occupied: fill_enclosed()."""
     i = msg.info
     w, h, res = i.width, i.height, i.resolution
     ox, oy = i.origin.position.x, i.origin.position.y
-    grid = np.asarray(msg.data, dtype=np.int16).reshape(h, w) >= threshold
+    grid = fill_enclosed(np.asarray(msg.data, dtype=np.int16).reshape(h, w) >= threshold)
 
     def occupied(x: float, y: float) -> bool:
         c, r = int((x - ox) / res), int((y - oy) / res)
@@ -138,6 +139,7 @@ def occupied_lookup(msg, threshold: int = 50):
 
 class MissionNode(FastLogMixin, Node):
     cb_lock = threading.RLock()       # see locked(); one mission node per process
+    map_occupied = None               # occupied(x, y) on the static map, holes filled (on_map)
     def __init__(self):
         super().__init__('sar_mission')
         P = self._param
@@ -674,8 +676,10 @@ class MissionNode(FastLogMixin, Node):
         if i.width == 0 or i.height == 0:
             return                       # a live map can be empty for the first second
         self.last_map = msg
-        if self.target_snap and not self.live_map:
-            self.registry.occupied = occupied_lookup(msg)
+        if not self.live_map:
+            self.map_occupied = occupied_lookup(msg)
+            if self.target_snap:
+                self.registry.occupied = self.map_occupied
         self.planner = self.prepare_planner(GridPlanner(
             msg.data, i.width, i.height, i.resolution, (i.origin.position.x, i.origin.position.y),
             self.inflation_radius, self.plan_resolution, unknown_cost=self.unknown_cost))
@@ -1486,6 +1490,13 @@ class MissionNode(FastLogMixin, Node):
             return
         try:
             fix, note = fix_from_json(msg.data)
+            kept = [p for p in fix.poses if not self.pose_in_obstacle(p)]
+            if not kept:
+                self.get_logger().info(f'LANDMARK {fix.kind}{" " + note if note else ""}: every candidate is inside a '
+                                       f'wall or box on the map: not used', throttle_duration_sec=2.0)
+                return
+            if len(kept) < len(fix.poses):
+                fix = dataclasses.replace(fix, poses=kept)
             before = self.lm.pose()
             res = self.lm.fix(fix, self.fusion.ekf.t)
             after = self.lm.pose()
@@ -1543,7 +1554,17 @@ class MissionNode(FastLogMixin, Node):
         f, lm = self.fusion, self.lm
         if corr is not None and amcl_pose is not None:
             last, f.last_corr = f.last_corr, tuple(corr)
-            if last is None or math.dist(last[:2], corr[:2]) > 1e-3 or abs(wrap_angle(last[2] - corr[2])) > 1e-3:
+            inside = self.pose_in_obstacle(amcl_pose)
+            changed = last is None or math.dist(last[:2], corr[:2]) > 1e-3 or abs(wrap_angle(last[2] - corr[2])) > 1e-3
+            if changed and inside:
+                # 9 Dec: the car can't be in a box; AMCL scores poses only by where the scan lands, so it can drift
+                # into one (and in pose_ekf: shadow the car drives on it). Not a fix; AMCL is reset out of it below.
+                self.get_logger().warn(f'LOCALISATION AMCL ({amcl_pose[0]:+.2f}, {amcl_pose[1]:+.2f}) is inside a '
+                                       f'wall or box on the map: not used as a fix', throttle_duration_sec=2.0)
+                self.lm_result(what='fix', t=f.ekf.t, t_img=f.ekf.t, kind='amcl', note='inside an obstacle',
+                               poses=[amcl_pose], res='inside obstacle', before=lm.pose(), after=lm.pose(),
+                               std=lm.ekf.std()[0], state=lm.state())
+            elif changed:
                 before = lm.pose()
                 res = lm.fix(Fix(f.ekf.t, 'amcl', [tuple(amcl_pose)]), f.ekf.t)
                 p = lm.pose()
@@ -1554,16 +1575,21 @@ class MissionNode(FastLogMixin, Node):
                                        f'{math.degrees(p[2]):+.0f}, moved {math.dist(before[:2], p[:2]):.2f} m, sd '
                                        f'{lm.ekf.std()[0]:.2f} [{lm.state()}]')
                 self.log_lm()
-            reset = amcl_reset_needed(lm, amcl_pose, max_yaw=math.radians(self.amcl_reset_max_yaw)
-                                      if self.amcl_reset_max_yaw > 0 else math.inf) if self.amcl_reset else None
+            if not self.amcl_reset:
+                reset, why = None, ''
+            elif inside:
+                reset, why = self.out_of_obstacle(amcl_pose)
+            else:
+                reset = amcl_reset_needed(lm, amcl_pose, max_yaw=math.radians(self.amcl_reset_max_yaw)
+                                          if self.amcl_reset_max_yaw > 0 else math.inf)
+                why = '' if reset is None else (
+                    f'{math.dist(reset[:2], amcl_pose[:2]):.2f} m and '
+                    f'{abs(math.degrees(wrap_angle(reset[2] - amcl_pose[2]))):.0f} deg from the EKF, which is sure')
             now = time.monotonic()
             if reset is not None and now - self.last_amcl_reset > self.amcl_reset_interval \
                     and self.initial_pose_pub is not None:
                 self.last_amcl_reset = now
-                self.get_logger().warn(f'LOCALISATION AMCL ({amcl_pose[0]:+.2f}, {amcl_pose[1]:+.2f}) is '
-                                       f'{math.dist(reset[:2], amcl_pose[:2]):.2f} m and '
-                                       f'{abs(math.degrees(wrap_angle(reset[2] - amcl_pose[2]))):.0f} deg from the '
-                                       f'EKF, which is sure: '
+                self.get_logger().warn(f'LOCALISATION AMCL ({amcl_pose[0]:+.2f}, {amcl_pose[1]:+.2f}) is {why}: '
                                        f'resetting AMCL to ({reset[0]:+.2f}, {reset[1]:+.2f}) yaw '
                                        f'{math.degrees(reset[2]):+.0f}')
                 self.publish_pose(self.initial_pose_pub, reset, 0.1, math.radians(5))
@@ -1574,6 +1600,22 @@ class MissionNode(FastLogMixin, Node):
             self.fstate_pub.publish(String(data=state_to_json(lm, f.ekf.t)))
             sp, sy = lm.ekf.std()
             self.publish_pose(self.fused_pose_pub, lm.pose(), sp, sy)
+
+    def pose_in_obstacle(self, p) -> bool:
+        """p (map frame) is at least 5 cm inside a wall or box of the static map: the car can't be there."""
+        return self.map_occupied is not None and inside_obstacle(self.map_occupied, p[0], p[1])
+
+    def out_of_obstacle(self, amcl_pose):
+        """(pose to reset AMCL to, why) for an AMCL pose inside a wall or box: the EKF pose if the EKF is sure and on
+        free floor, else the nearest free point (AMCL's heading); (None, '') if there is no free point near."""
+        lm = self.lm
+        e = lm.ekf.pose
+        if not lm.lost and lm.ekf.std()[0] <= 0.15 and not self.pose_in_obstacle(e):
+            return tuple(e), 'inside a wall or box on the map (the EKF is sure)'
+        q = way_out(self.map_occupied, amcl_pose[0], amcl_pose[1])
+        if q is None:
+            return None, ''
+        return (q[0], q[1], amcl_pose[2]), 'inside a wall or box on the map'
 
     def publish_pose(self, pub, pose, pos_sd, yaw_sd):
         m = PoseWithCovarianceStamped()
@@ -1647,6 +1689,10 @@ class MissionNode(FastLogMixin, Node):
                         if f.ekf.initialised:
                             self.landmark_tick(corr, fix)
                         res = ''
+                    elif self.pose_in_obstacle(fix):
+                        res = ''
+                        self.get_logger().warn(f'EKF: map fix ({fix[0]:+.2f}, {fix[1]:+.2f}) is inside a wall or box '
+                                               f'on the map: not used', throttle_duration_sec=2.0)
                     else:
                         res = f.on_map_correction(corr, fix)
                     if res in ('rejected', 'forced'):

@@ -255,6 +255,27 @@ over it (it happened once tonight; restored to the goto6 arena value, the lab on
 - [ ] Left: the main thread still spends ~30 % of a core receiving messages (Foxy's floor). Next steps if needed:
   depth → scan in its own process (like the poster detector); start-up floor RANSAC (150 ms a try, loops `np.cross`).
 
+## 8. Map holes, poses inside boxes, snapping simulation (9 Dec night)
+- `court_ply.pgm` had 38 free pockets the car can't reach: 12 inside boxes (their outlines are hollow), gaps in the
+  wall lines, a 7.5 cm strip inside the right wall. AMCL could put the car inside a box, and with `pose_ekf: shadow`
+  the car drives on that pose (the team saw it get stuck at a box).
+  - Fixed: `fill_enclosed()` (planner.py) fills them when the mission loads the map; the map file is filled too
+    (`tools/mapping/fill_map_holes.py`, original kept as `court_ply.pgm.orig`, laptop and car).
+  - An AMCL pose >= 5 cm inside a wall or box is not a fix; AMCL is reset out (to the EKF if sure, else the nearest
+    free point). zone_fix candidates inside a box are dropped. Not seen in a run yet: look for
+    "inside a wall or box" in the log.
+  - The skyline height map has no pockets inside boxes; its only one is the right-wall strip: left as is.
+- Snapping simulation (Blender scan + 12 A3 posters on boxes / walls / standees, 424-frame drive, the mission's own
+  maths and registry, depth and AMCL errors added; scripts in the session scratchpad, not in the repo):
+  - Helps most with a consistent depth error: depth 10 % long or short, wall / box posters 0.16-0.21 -> 0.10-0.12 m
+    median. With random errors only it barely matters (averaged out). A perfect reading ends 4-6 cm out (`offset`).
+  - Box pile: the poster rests on its bulge ~0.24 m in front of the map outline, so it snaps ~0.18 m into the pile.
+  - A standee < 0.5 m in front of a wall is pulled onto the wall when depth reads long (Blue Star: within 0.5 m
+    100 -> 84 %). `target_snap_max_shift` 0.35 would reduce it (and help walls less).
+  - Shallow views (~25 deg to a wall, from 2 m): a reading behind the wall slides ~0.45 m along it. Two fallbacks
+    tried (snap straight onto the face; no snap) both made small boxes worse: not kept.
+  - The feature matcher at 640x360 reads posters only up to ~0.9 m; YOLO doesn't work on the flat renders.
+
 ## Later
 - [ ] Switch to `pose_ekf: drive` once the skyline works; then a driving test (only after "go").
 - [ ] Team sync / PR for `feature/cone-landmarks` (not merged to main).

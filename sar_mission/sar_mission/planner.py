@@ -14,6 +14,42 @@ import numpy as np
 Point = Tuple[float, float]
 
 
+def fill_enclosed(occupied: np.ndarray) -> np.ndarray:
+    """`occupied` (bool grid) with every free pocket the car can't reach from the main floor area filled in: the inside
+    of a box whose map outline is hollow, single-cell gaps in a wall line. The main floor area is the largest
+    4-connected free region. 9 Dec: court_ply had 39 such pockets, 12 of them inside boxes; a pose or a poster
+    position that lands in one is inside the box."""
+    free = (~occupied).astype(np.uint8)
+    n, lab, st, _ = cv2.connectedComponentsWithStats(free, connectivity=4)
+    if n <= 2:
+        return occupied.copy()
+    main = 1 + int(np.argmax(st[1:, cv2.CC_STAT_AREA]))
+    return lab != main
+
+
+def inside_obstacle(occupied, x: float, y: float, depth: float = 0.05) -> bool:
+    """(x, y) is at least `depth` m inside a wall or obstacle: occupied there and `depth` m away on all four sides.
+    A pose that close to a face may just be the car touching it, so that doesn't count."""
+    return all(occupied(x + dx, y + dy) for dx, dy in ((0.0, 0.0), (depth, 0.0), (-depth, 0.0), (0.0, depth),
+                                                       (0.0, -depth)))
+
+
+def way_out(occupied, x: float, y: float, max_dist: float = 0.8, step: float = 0.025, clearance: float = 0.05,
+            n_dirs: int = 16) -> Optional[Point]:
+    """The nearest point outside the obstacle (x, y) is in, `clearance` m clear of its face, or None within max_dist."""
+    r = step
+    while r <= max_dist + 1e-9:
+        for k in range(n_dirs):
+            a = 2 * math.pi * k / n_dirs
+            px, py = x + r * math.cos(a), y + r * math.sin(a)
+            if not occupied(px, py):
+                qx, qy = px + clearance * math.cos(a), py + clearance * math.sin(a)
+                if not occupied(qx, qy):
+                    return qx, qy
+        r += step
+    return None
+
+
 class GridPlanner:
     def __init__(self, data: Sequence[int], width: int, height: int, resolution: float, origin: Point,
                  inflation_radius: float = 0.35, plan_resolution: float = 0.1,
