@@ -135,6 +135,25 @@ facing red. Report: `python3 tools/mapping/loc_report.py <session> --skyline --d
   - `max_reverse_dist` 1.2 → 0.7, `impact_reverse_dist` 0.8 → 0.5;
   - car_control `rev_throttle_fast` back to 95 (keeps the stronger 95 start).
 - [ ] Untested on the car: the gentler reverse above.
+- Drive 4: the car never moved (motor power was off); "stuck" after 5 s, run over.
+- Drive 5: the car moved 1.4 m, but "stuck (no progress)" at 7 s. Progress was judged on AMCL, which lagged
+  0.3–0.5 m behind at the start (the ESC also takes 1–2.6 s to start). Drive 1 was the same.
+  → `check_stuck` now measures progress on the raw ZED odometry (`zed_pose`).
+- Drive 6 (with that fix): failed at the start again.
+  - It veered left (heading −90° → −63° in 7 s) towards the HOSTAGE standee at about (−2.0, 3.0).
+  - Then "avoid" → "blocked" → reversed 1.2 m (asked for ≤ 0.7) → blocked again → no room to reverse in the
+    corner → stuck → DONE at 22 s.
+  - The log shows the right wall (0.8 m at −44…−50°, floor-colour / floor-end checks) and then the standee
+    (0.35 m at +25…+34°).
+  - The green-start corridor is tight: wall 0.38 m to the right, standee ~0.8 m ahead-left. The reactive
+    avoidance uses `car_half_width` 0.30, while the real half width is ~0.13.
+  - [ ] Next test: start clear of that corridor. Move the standee for the test, or start at another pose /
+    heading (`start_goto.sh gx gy sx sy syaw`).
+  - [ ] Look at why the avoidance steers left (towards the standee) rather than straight down the planned path.
+  - [ ] Check `car_half_width` / `clear_dist` vs the real car.
+  - [ ] Reverse overshoot: asked ≤ 0.7 m, reversed 1.2 m.
+- After drive 6 the user drove by hand to the back (glass) wall. AMCL put the car at y −5.5, 0.6 m outside the
+  court (wall at −4.86). AMCL is weakest at the glass end.
 - Car-only (not in git): `~/maps/start_goto.sh` (drive-test params: stop_after_route, amcl_reset_from_ekf false,
   impact_min_jolt 8, waypoint_radius 0.3) and car_control's reverse throttle in `car_control.launch.py`.
 

@@ -2086,7 +2086,10 @@ class MissionNode(Node):
         self.replan()
 
     def check_stuck(self, now, v, steer, bearing=0.0, ranges=None, angles=None) -> bool:
-        x, y, _ = self.pose
+        # progress from the raw ZED odometry when we have it (9 Dec drive tests): it moves as soon as the car does,
+        # while AMCL's pose lagged 0.3-0.5 m behind at the start and the car was called stuck 7 s in, mid-drive
+        zp = getattr(self, 'zed_pose', None)
+        x, y = (zp[0], zp[1]) if zp is not None else self.pose[:2]
         if self.progress_ref is None or math.hypot(x - self.progress_ref[1], y - self.progress_ref[2]) > 0.15:
             self.progress_ref = (now, x, y)
             return False

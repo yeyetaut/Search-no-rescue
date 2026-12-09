@@ -6,7 +6,9 @@ Rules (v2 scoring sheet, 27 Nov 2026): a 7 × 10 m squash court with four 1.5 m 
 (SAFE / INJURED / HOSTAGE / THREAT) with their positions, reads the exit star colour and drives into that zone.
 Full time points for an exit within 5 minutes.
 
-**Start here:** the next visit to the car is [`docs/next-car-session/`](docs/next-car-session/README.md).
+**Start here (9 Dec 2026):** [`docs/handover-2026-12-09/`](docs/handover-2026-12-09/README.md): where things
+stand, how to run the car, today's test results; open work in [`TODO.md`](TODO.md).
+Older checklist: [`docs/next-car-session/`](docs/next-car-session/README.md).
 How to build and run is in [`sar_mission/README.md`](sar_mission/README.md).
 
 | Folder | What |

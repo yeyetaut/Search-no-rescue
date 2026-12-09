@@ -1,0 +1,6 @@
+# localisation test + poster recognition (8 Dec): params_file for png_map.launch.py
+sar_mission:
+  ros__parameters:
+    perception_in_wait: true
+    detector: yolo
+    yolo_model: /home/nvidia/models/poster_v5_fp16_960.engine
