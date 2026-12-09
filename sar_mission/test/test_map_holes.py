@@ -131,3 +131,37 @@ def test_zone_fix_candidates_inside_a_box_are_dropped():
     assert not n.results and any('every candidate is inside' in m for _, m in n.log.lines)
     M.on_landmark_fix(n, NS(data=fix_to_json(Fix(t, 'cones', [(2.0, 2.0, 0.0), (1.0, 1.0, 0.0)]), 'cone_b')))
     assert n.results[-1]['poses'] == [(1.0, 1.0, 0.0)]
+
+
+@pytest.mark.parametrize('from_ekf,inside_switch,want', [(False, True, 1), (True, False, 0), (False, False, 0)])
+def test_box_reset_has_its_own_switch(from_ekf, inside_switch, want):
+    """Goal drives run with amcl_reset_from_ekf false; the reset out of a box must still happen (9 Dec)."""
+    n = bare_lm('shadow')
+    n.amcl_reset, n.amcl_reset_inside = from_ekf, inside_switch
+    n.map_occupied = mn.occupied_lookup(grid_msg(court_with_hollow_box()))
+    n.results = []
+    n.lm_result = lambda **k: n.results.append(k)
+    M.update_pose_from_tf(n)
+    drive(n, 1.0)
+    n.fusion.ekf.P[:3, :3] = np.diag([0.5 ** 2, 0.5 ** 2, math.radians(10) ** 2])
+    M.landmark_tick(n, (1.0, 1.0, 0.0), (2.0, 2.2, 0.3))
+    assert len(n.initial_pose_pub.msgs) == want
+
+
+def test_a_missing_yolo_model_falls_back_to_the_matcher():
+    import os
+    import threading
+    from test_ekf_wiring import Log
+    n = M.__new__(M)
+    log = Log()
+    n.get_logger = lambda: log
+    n.det_ready = threading.Event()
+    n.det_worker, n.det_worker_fails, n.detector = None, 0, None
+    n.det_kind = 'yolo'
+    pkg = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    n.det_kw = dict(targets_dir=os.path.join(pkg, 'targets'), min_score=0.45, yolo_model='/nonexistent/poster.engine',
+                    yolo_conf=0.5, yolo_imgsz=960, yolo_class_map=[''], yolo_device='', yolo_class_names=[''])
+    M.load_detector(n, own_process=False)
+    assert n.det_ready.is_set() and n.det_kind == 'matcher'
+    assert 'feature matcher' in n.detector.describe()
+    assert any(k == 'error' and 'FALLING BACK' in m for k, m in log.lines)

@@ -336,6 +336,8 @@ class MissionNode(FastLogMixin, Node):
         self.hm = None
         self.amcl_reset = P('amcl_reset_from_ekf', True)        # EKF sure (< 0.15 m) and AMCL > 0.5 m off -> /initialpose
         self.amcl_reset_interval = P('amcl_reset_interval', 5.0)
+        # AMCL's pose inside a wall or box: reset it out of it (not tied to amcl_reset_from_ekf; 9 Dec)
+        self.amcl_reset_inside = P('amcl_reset_inside_obstacle', True)
         # also reset on heading alone when AMCL's is this far from the EKF's (deg); 0 = position only (9 Dec)
         self.amcl_reset_max_yaw = P('amcl_reset_max_yaw', 0.0)
         self.last_amcl_reset = 0.0
@@ -381,7 +383,7 @@ class MissionNode(FastLogMixin, Node):
         self.perception_in_wait = P('perception_in_wait', False)
         # detector 'matcher': feature matching on the reference JPGs; 'yolo': trained model (detectors.py)
         targets_dir = P('targets_dir', '') or os.path.join(get_package_share_directory('sar_mission'), 'targets')
-        self.det_kind = P('detector', 'matcher')
+        self.det_kind = P('detector', 'yolo')
         self.det_kw = dict(
             targets_dir=targets_dir, min_score=P('min_match_score', 0.45),
             yolo_model=os.path.expanduser(P('yolo_model', '')), yolo_conf=P('yolo_conf', 0.5),
@@ -1300,7 +1302,20 @@ class MissionNode(FastLogMixin, Node):
                                                           if self.det_worker else self.detector.describe()))
             self.det_ready.set()
         except Exception as e:  # noqa: BLE001 - no detector at all: say so loudly; the run can't find posters
-            self.get_logger().error(f'poster detector failed to load: {e!r} - the run will not start')
+            if self.det_kind == 'matcher':
+                self.get_logger().error(f'poster detector failed to load: {e!r} - the run will not start')
+                return
+            # 9 Dec: YOLO is the default; a missing / broken model must not stop the run: the matcher still finds
+            # posters, at short range (~1 m)
+            self.get_logger().error(f'poster detector {self.det_kind} failed to load: {e!r} - FALLING BACK to the '
+                                    f'feature matcher (posters only up to ~1 m)')
+            self.det_kind, self.det_worker = 'matcher', None
+            try:
+                self.detector = make_detector('matcher', **self.det_kw)
+                self.get_logger().info('Poster detector: ' + self.detector.describe())
+                self.det_ready.set()
+            except Exception as e2:  # noqa: BLE001
+                self.get_logger().error(f'the matcher failed to load too: {e2!r} - the run will not start')
 
     def start_det_worker(self):
         try:
@@ -1575,10 +1590,10 @@ class MissionNode(FastLogMixin, Node):
                                        f'{math.degrees(p[2]):+.0f}, moved {math.dist(before[:2], p[:2]):.2f} m, sd '
                                        f'{lm.ekf.std()[0]:.2f} [{lm.state()}]')
                 self.log_lm()
-            if not self.amcl_reset:
+            if inside:
+                reset, why = self.out_of_obstacle(amcl_pose) if self.amcl_reset_inside else (None, '')
+            elif not self.amcl_reset:
                 reset, why = None, ''
-            elif inside:
-                reset, why = self.out_of_obstacle(amcl_pose)
             else:
                 reset = amcl_reset_needed(lm, amcl_pose, max_yaw=math.radians(self.amcl_reset_max_yaw)
                                           if self.amcl_reset_max_yaw > 0 else math.inf)

@@ -59,6 +59,7 @@ Every ssh round trip over the phone hotspot is slow (2–20 s), and the user is 
 | ZED2 | `~/maps/start_zed.sh` | `config/zed_mapping.yaml`; depth ~11 Hz, odom ~14 Hz |
 | mapping | `~/maps/start_map_remap3.sh <db> [fresh_db]` | `live_slam`, `odom_source:=ekf closure_max_error:=8` |
 | localisation | `~/maps/start_loc.sh <db copy> ["x y z r p yaw"]` | `live_slam localization:=true`, no mission node |
+| **competition run** | `~/maps/start_run.sh <zone> [yaw_deg]` | drives! Needs "go". As the goal drives: AMCL + fusion + YOLO v5; env START_X/START_Y, ANSWER_X/Y/YAW |
 | AMCL (scan map) | `~/maps/start_amcl_main.sh [x y yaw_deg off\|log\|reset]` | `png_map.launch.py` on `~/maps/court_ply.yaml`, mission node in WAIT (`drive:=false`), `zone_fix`; AMCL respawns, `zone_fix` revives it |
 | pose EKF (standalone) | `~/maps/start_ekf.sh` | `/ekf/odom` (ZED + gyro); the mission node runs the same filter itself (`pose_ekf: shadow`) with AMCL's corrections as gated fixes |
 | live map | `~/premap/live_view.py <launch log>` with `LIVE_ODOM=/ekf/odom` | writes `~/maps/live_map.png`; Mac: `tools/mapping/pull_map.sh <ip>` + `live_map.html` |

@@ -110,7 +110,7 @@ facing red. Report: `python3 tools/mapping/loc_report.py <session> --skyline --d
   - [ ] Not done from the plan: clamping posters outside the court; excluding snapped posters from the skyline's
     learned standee boards.
 - [ ] 23 targets for ~12 standees: look at merging duplicates (e.g. 5 SAFE targets around (0, −3)).
-- [ ] **Snap recognised posters to the nearest obstacle or wall** in the map (user's request, 9 Dec).
+- [x] **Snap recognised posters to the nearest obstacle or wall** in the map (user's request, 9 Dec).
   - On this session's 23 targets vs the arena scan height map (cells > 10 cm):
     - 11 already within 0.1 m;
     - 7 at 0.15–0.5 m;
@@ -127,7 +127,7 @@ facing red. Report: `python3 tools/mapping/loc_report.py <session> --skyline --d
   - Interaction: a poster snapped to a wall or mapped obstacle must NOT also become a learned standee board in the
     skyline map, since it's already in it.
   - Then merge targets of the same class that snap to the same face (should fix some duplicates).
-- [ ] **One target per poster design** (user, 9 Dec: every poster has a unique design; today the same poster
+- [x] **One target per poster design** (user, 9 Dec: every poster has a unique design; today the same poster
   became several targets).
   - Now: YOLO gives only the class (4 classes), and SAFE also gets the star colour. Targets merge by class and
     position only (`targets.py`, merge_radius 0.6 m), so a pose or depth error of > 0.6 m makes a new target.
@@ -278,4 +278,4 @@ over it (it happened once tonight; restored to the goto6 arena value, the lab on
 
 ## Later
 - [ ] Switch to `pose_ekf: drive` once the skyline works; then a driving test (only after "go").
-- [ ] Team sync / PR for `feature/cone-landmarks` (not merged to main).
+- [x] Team sync: `main` = `feature/cone-landmarks` (fast-forwarded on 9 Dec at the user's request, no PR).
