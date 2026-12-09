@@ -415,7 +415,7 @@ class MissionNode(Node):
         # (the arc's radius grows ~1/frac); 1.0 = full lock as before
         self.reverse_steer_frac = min(1.0, max(0.1, P('reverse_steer_frac', 1.0)))
         self.reverse_speed = P('reverse_speed', 0.3)          # m/s (car_control reverse PID tuned at 0.3)
-        self.reverse_coast = P('reverse_coast', 0.27)         # m the car rolls on after a reverse is stopped
+        self.reverse_coast = P('reverse_coast', 0.20)         # m the car rolls on after a reverse is stopped
         self.three_point_turns = P('three_point_turns', True)  # needs allow_reverse
         self.three_point_min_bearing = math.radians(P('three_point_min_bearing_deg', 60.0))
         self.max_reverse_dist = P('max_reverse_dist', 1.2)    # m per reverse

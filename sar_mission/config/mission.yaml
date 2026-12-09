@@ -245,7 +245,7 @@ sar_mission:
     impact_reverse_dist: 0.5     # 9 Dec: 0.5 (was 0.8)
     reverse_speed: 0.3           # m/s (car_control reverse PID tuned at 0.3: real 0.30-0.35)
     reverse_steer_frac: 0.6      # reverse with 0.6 x max_steer (9 Dec: full lock went round in a circle)
-    reverse_coast: 0.27          # m the car rolls on after a reverse stop: stop this much early (9 Dec, taped with the
+    reverse_coast: 0.20          # m the car rolls on after a reverse stop: stop this much early (9 Dec, taped with the
                                  #   ZED tracking well: asked 0.5 -> 0.80 m, asked 0.7 -> 1.00 m, straight or at 0.6 lock).
                                  #   0 = old behaviour. With a bare wall in view the ZED misreads and this can't help
     reverse_startup_s: 3.0       # ESC brake -> reverse delay (1.3-2.6 s measured) before reverse counts as late
