@@ -296,3 +296,25 @@ def test_amcl_pose_is_chained_in_3d():
     R = R1 @ mn.quat_to_matrix(quat(2.6))
     assert got and got[0][:2] == pytest.approx(want[:2], abs=1e-9)
     assert got[0][2] == pytest.approx(math.atan2(R[1, 0], R[0, 0]), abs=1e-9)
+
+
+def test_reverse_distance_and_stuck_progress_use_the_zed_odometry():
+    """9 Dec drives: on AMCL's (late, stepwise) pose a 0.7 m reverse became 1.2 m and a moving car was 'stuck'."""
+    n = NS(zed_pose=(5.0, 5.0, 0.0), pose=(0.0, 0.0, 0.0))
+    assert M.odom_xy(n) == (5.0, 5.0)
+    n.zed_pose = None
+    assert M.odom_xy(n) == (0.0, 0.0)
+    sent = []
+    n = NS(zed_pose=(0.0, 0.0, 0.0), pose=(1.0, 1.0, 0.0), reversing=dict(t0=0.0, start=(0.0, 0.0), wheel=1, side=0,
+           dist=0.7, deadline=100.0), reverse_speed=0.3, avoid=NS(max_steer=0.3), reverse_steer_frac=0.6,
+           get_logger=lambda: Log(), wp_start=0.0, progress_ref=None, steer_filter=NS(reset=lambda: None),
+           heading_pid=NS(soft_reset=lambda: None), send=lambda v, s: sent.append((v, s)),
+           reverse_room=lambda wheel, d: 1.0)
+    n.odom_xy = lambda: M.odom_xy(n)
+    n.pose = (5.0, 5.0, 0.0)                       # AMCL jumped far: must not end the reverse
+    n.zed_pose = (-0.3, 0.0, 0.0)
+    M.continue_reverse(n, 1.0, None, (0.0, 0.0))
+    assert n.reversing is not None and sent[-1][0] < 0
+    n.zed_pose = (-0.72, 0.0, 0.0)                 # the wheels really went 0.72 m
+    M.continue_reverse(n, 2.0, None, (0.0, 0.0))
+    assert n.reversing is None and sent[-1] == (0.0, 0.0)

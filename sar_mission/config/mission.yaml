@@ -182,7 +182,10 @@ sar_mission:
     floor_refit: true            # re-fit the floor while stopped (look pauses): a saved/level plane is replaced
                                  #   after 3 agreeing fits; a fitted one is nudged by fits within 3 deg / 3 cm
     floor_refit_period: 1.0      # s between re-fits
-    car_half_width: 0.30
+    car_half_width: 0.20         # body half width (~0.13) + margin, for the reactive avoidance. Was 0.30: 9 Dec
+                                 #   simulated drive-6 start (green, wall 0.38 m to the side): with 0.30 a 0.15 m start
+                                 #   pose error put the virtual wall inside the corridor ('blocked' at once) and +5 deg
+                                 #   heading error ended 'blocked'; 0.20 reached the goal in all but the +10 deg case
     clear_dist: 1.2
     stop_dist: 0.45
     avoid_along_arcs: true       # 5 Dec: measure the room along each heading on the full-lock arc (turn_radius) the

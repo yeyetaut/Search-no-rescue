@@ -54,7 +54,7 @@ from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profi
 from sensor_msgs.msg import CameraInfo, Image
 from std_msgs.msg import String
 
-from sar_mission.cone_landmarks import (cone_decision, cone_ok, detect_cones, load_cones, localise_from_cones,
+from sar_mission.cone_landmarks import (cone_decision, cone_fix_std, cone_ok, detect_cones, load_cones, localise_from_cones,
                                         match_cones, pairs_consistent, pose_from_cones)
 from sar_mission.depth_scan import FloorPlane, load_floor
 from sar_mission.landmark_fusion import Fix, fix_to_json, obs_to_json
@@ -424,16 +424,18 @@ class ZoneFix(Node):
                 if r and not any(math.dist(r[:2], q[:2]) < 0.1 for q in fits):
                     fits.append(r)
             if fits:
-                self.publish_fix('cones', [f[:3] for f in fits], note=', '.join(n for _, n, _ in fits[0][4]))
+                ps, ys = cone_fix_std(fits[0][4])          # 9 Dec: trust far cones less (range error ~ r^2)
+                self.publish_fix('cones', [f[:3] for f in fits], ps, ys, note=', '.join(n for _, n, _ in fits[0][4]))
                 log.info(seen + f' [prior: {src}] | ' + ' or '.join(
                     f"{', '.join(n for _, n, _ in f[4])}: ({f[0]:+.2f}, {f[1]:+.2f}) yaw {math.degrees(f[2]):+.0f} "
-                    f"rms {f[3]:.2f}" for f in fits) + ' -> EKF')
+                    f"rms {f[3]:.2f}" for f in fits) + f' -> EKF (sd {ps:.2f} m, {math.degrees(ys):.0f} deg)')
                 return
             log.info(seen + ' | spacing matches no part of the map: not used')
             return
         if lost:
             cands = [pose_from_cones([(good[0], n, xy)], yaw0)[:3] for n, xy in self.cones.items()]
-            self.publish_fix('cone', cands, note='any cone (lost)')
+            ps, ys = cone_fix_std([(good[0], '', (0.0, 0.0))])
+            self.publish_fix('cone', cands, ps, ys, note='any cone (lost)')
             log.info(seen + f' [prior: {src}] | lost: {len(cands)} candidates -> EKF')
             return
         m = match_cones(good, (x0, y0, yaw0), self.cones, pos_sd=max(0.3, min(sd, 1.0)))
@@ -441,8 +443,9 @@ class ZoneFix(Node):
             log.info(seen + f' | no mapped cone where the EKF ({x0:+.2f}, {y0:+.2f}) puts it')
             return
         x, y, yaw, _, _ = pose_from_cones(m[:1], yaw0)
-        self.publish_fix('cone', [(x, y, yaw)], note=m[0][1])
-        log.info(seen + f' [prior: {src}] | {m[0][1]}: ({x:+.2f}, {y:+.2f}) -> EKF')
+        ps, ys = cone_fix_std(m[:1])
+        self.publish_fix('cone', [(x, y, yaw)], ps, ys, note=m[0][1])
+        log.info(seen + f' [prior: {src}] | {m[0][1]}: ({x:+.2f}, {y:+.2f}) -> EKF (sd {ps:.2f} m)')
 
     def act(self, action, agreed, what, fix_sd, yaw_sd, now):
         """Carry out a reset / restart decision (mode reset only, rate-limited, not during a restart)."""

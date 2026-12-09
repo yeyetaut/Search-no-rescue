@@ -297,6 +297,25 @@ def localise_from_cones(sightings: Sequence[ConeSighting], cones: Dict[str, Tupl
     return None if best is None else best[1:]
 
 
+RANGE_SD_PER_M2 = 0.05     # m of range sd per m^2 of range: a cone's distance comes from its image row, and a
+                           # pitch error of ~0.4 deg moves it by ~0.05 r^2 m (9 Dec: cone_l read 0.65 m short at
+                           # 3.49 m; that fix pulled the EKF 0.6 m and drive 1 into a standee)
+
+
+def cone_fix_std(matches) -> Tuple[float, float]:
+    """(position sd m, heading sd rad) of a cone fix from these (sighting, name, map xy) matches, growing with the
+    range of the farthest cone: ~0.10 m / 2 deg up close (FIX_STD 'cones'), 0.61 m at 3.5 m. One cone: at least
+    0.25 m, heading from the prior (15 deg). Two or more: the heading error is the far cone's range error over the
+    cones' spacing."""
+    r = max(s.range for s, _, _ in matches)
+    rng = RANGE_SD_PER_M2 * r * r
+    if len(matches) < 2:
+        return math.hypot(0.25, rng), math.radians(15.0)
+    xy = np.array([m[2] for m in matches], float)
+    sep = max(float(np.max(np.hypot(*(xy[:, None, :] - xy[None, :, :]).transpose(2, 0, 1)))), 0.5)
+    return math.hypot(0.10, rng), max(math.radians(2.0), math.atan2(rng, sep))
+
+
 def cone_decision(amcl_xy: Tuple[float, float], amcl_sd: float, fix_xy: Tuple[float, float], n_cones: int,
                   rms: float, max_sd: float = 0.6, max_disagree: float = 0.5, max_lost_sd: float = 1.5,
                   max_rms: float = 0.25) -> Tuple[str, str]:

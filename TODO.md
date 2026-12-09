@@ -74,10 +74,12 @@ facing red. Report: `python3 tools/mapping/loc_report.py <session> --skyline --d
     horizon, so 0.5° of pitch error gives ~25 % range error.
   - The fix was accepted at the start (EKF sd 0.24) and moved the EKF 0.6 m. The "sure" EKF then reset AMCL 0.5 m
     forward, and the car steered from the wrong pose into the HOSTAGE standee.
-  - To do:
-    - range-dependent cone sd (∝ d², or only use cones < ~2 m);
-    - gate the first fixes;
-    - prefer the stereo depth of the cone when it has one.
+  - **Done 9 Dec (offline):** `cone_fix_std()` makes cone fixes less trusted with range. Position sd is
+    hypot(0.10, 0.05·r²) for 2+ cones, or hypot(0.25, 0.05·r²) for 1 cone; the heading sd uses the same far-cone
+    error over the cones' spacing. That is 0.11 m at 1 m and 0.61 m at 3.5 m. The drive-1 fix would now move the
+    EKF ~6 cm instead of 0.6 m.
+  - Still to do: gate the first fixes after the start; prefer the stereo depth of the cone when it has one;
+    check the new sd on the car (the zone_fix log prints it).
   - Drive tests now run with `amcl_reset_from_ekf: false` (`~/maps/start_goto.sh`).
 - [ ] Reverse was refused ("0.0 m clear behind") right after that. Probably the wrong pose put the bumper near the
   back wall; check `reverse_room` with the logged raw pose.
@@ -89,6 +91,24 @@ facing red. Report: `python3 tools/mapping/loc_report.py <session> --skyline --d
   - x across the 6.38 m width;
   - y towards the front wall;
   - entries like `{"class": "SAFE", "x": .., "y": ..}`.
+- [x] **Done 9 Dec (offline), not tested on the car:** design ID and snapping, below.
+  - `poster_designs.py`: YOLO boxes of HOSTAGE / INJURED / THREAT get their design (template match against the
+    references, in the detector process). SAFE designs come from the star colour, as before.
+    - On the 63 recorded boxes it named 7 of the 20 non-SAFE boxes ≥ 40 px tall, all correct by eye. The rest
+      (oblique, blurred, cut off) stay unnamed rather than guessed.
+    - SAFE "no sign" is never named: a missed star isn't proof of no star.
+    - Designs named after a bare class get a " 1" ('Threat' → 'Threat 1').
+  - `targets.py`: one target per design.
+    - A named sighting merges into its design's target within 1.5 m (`design_merge_radius`), and never into
+      another design's target.
+    - `distinct()` drops a second target of a design and keeps close targets of different designs.
+    - Unnamed sightings merge by class and position as before.
+  - Snapping (`snap_along_ray`, `target_snap`, `target_snap_max_shift` 0.5): reported and answer positions move
+    along the median line of sight onto the nearest wall / obstacle face of the static map, 5 cm in front of it.
+    The sightings are kept; the report adds `design` and `snapped` (m moved).
+  - [ ] Check on the car: the poster log lines show the design; count targets vs standees.
+  - [ ] Not done from the plan: clamping posters outside the court; excluding snapped posters from the skyline's
+    learned standee boards.
 - [ ] 23 targets for ~12 standees: look at merging duplicates (e.g. 5 SAFE targets around (0, −3)).
 - [ ] **Snap recognised posters to the nearest obstacle or wall** in the map (user's request, 9 Dec).
   - On this session's 23 targets vs the arena scan height map (cells > 10 cm):
@@ -171,9 +191,25 @@ facing red. Report: `python3 tools/mapping/loc_report.py <session> --skyline --d
     avoidance uses `car_half_width` 0.30, while the real half width is ~0.13.
   - [ ] Next test: start clear of that corridor. Move the standee for the test, or start at another pose /
     heading (`start_goto.sh gx gy sx sy syaw`).
-  - [ ] Look at why the avoidance steers left (towards the standee) rather than straight down the planned path.
-  - [ ] Check `car_half_width` / `clear_dist` vs the real car.
-  - [ ] Reverse overshoot: asked ≤ 0.7 m, reversed 1.2 m.
+  - Offline, 9 Dec:
+    - The A* path was fine: straight down x −2.74, then diagonal, 0.74 m from the standee.
+    - A simulation of the start (kinematic car + `choose_command` + the court map + the standee + virtual walls)
+      did NOT reproduce the veer. It did show `car_half_width` 0.30 is too wide for this corridor: with a 0.15 m
+      start-pose error toward the wall, the virtual wall falls inside the corridor and the car is 'blocked' at
+      t = 0; a +5° heading error ended 'blocked' too.
+    - **Changed `car_half_width` 0.30 → 0.20.** That reached the goal in 6 of 7 simulated pose-error cases (not
+      +10° heading).
+  - `goto6.log` (car `~/maps/logs_20261209/`), read 9 Dec:
+    - The veer happened in **"Drive mode: clear"** (91.7–95.1 s), i.e. path following, not the avoidance. AMCL
+      went (−2.82, 4.33, −90°) → (−2.64, 3.53, −78°). "avoid" only at 95.1, "blocked" at 95.8.
+    - From the start the floor-colour / floor-end checks saw a phantom 0.8 m at −44…−50° (the right wall area).
+    - A cone fix at 92.5 s moved the EKF 0.21 m (sd 0.13); the car steers on AMCL, so it didn't steer from it.
+    - While reversing, the EKF's gyro-bias estimate ran from +0.02 to +1.6 deg/s and the EKF ended 18° off the
+      raw pose: a likely source of the 15–25° EKF heading drift (section 2).
+  - [ ] The veer itself is still unexplained: log the steering command and the pursuit target point, then
+    repeat a drive from the green start.
+  - [x] Reverse overshoot (asked ≤ 0.7 m, reversed 1.2 m): the distance was measured on AMCL's pose. Now it's on
+    the ZED odometry (`odom_xy()`, also used by the stuck check).
 - After drive 6 the user drove by hand to the back (glass) wall. AMCL put the car at y −5.5, 0.6 m outside the
   court (wall at −4.86). AMCL is weakest at the glass end.
 - Car-only (not in git): `~/maps/start_goto.sh` (drive-test params: stop_after_route, amcl_reset_from_ekf false,

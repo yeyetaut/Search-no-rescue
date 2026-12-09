@@ -71,7 +71,7 @@ from sar_mission.landmark_fusion import (Fix, LandmarkFusion, amcl_reset_needed,
                                          scorer_for, state_to_json)
 from sar_mission.semantic_map import save_semantic_map
 from sar_mission.detectors import make_detector
-from sar_mission.perception_worker import PerceptionWorker, find_posters
+from sar_mission.perception_worker import PerceptionWorker, find_posters, make_designs
 from sar_mission.loop_timing import LoopTiming
 from sar_mission.target_matcher import depth_at, pixel_to_camera
 from sar_mission.targets import TargetRegistry
@@ -116,6 +116,19 @@ def guarded(fn):
             return None
     return wrapper
 
+
+
+def occupied_lookup(msg, threshold: int = 50):
+    """occupied(x, y) on an OccupancyGrid message (walls + obstacles; unknown and outside count as free)."""
+    i = msg.info
+    w, h, res = i.width, i.height, i.resolution
+    ox, oy = i.origin.position.x, i.origin.position.y
+    grid = np.asarray(msg.data, dtype=np.int16).reshape(h, w) >= threshold
+
+    def occupied(x: float, y: float) -> bool:
+        c, r = int((x - ox) / res), int((y - oy) / res)
+        return 0 <= c < w and 0 <= r < h and bool(grid[r, c])
+    return occupied
 
 class MissionNode(Node):
     cb_lock = threading.RLock()       # see locked(); one mission node per process
@@ -379,6 +392,9 @@ class MissionNode(Node):
         self.registry = TargetRegistry(P('target_merge_radius', 0.6), P('target_min_observations', 3),
                                        P('target_duplicate_radius', 0.4))
         self.registry_lock = threading.Lock()
+        # report poster targets on the wall / obstacle face along the line of sight (static map only), <= this far
+        self.target_snap = P('target_snap', True)
+        self.registry.snap_max_shift = P('target_snap_max_shift', 0.5)
         self.latch = ExitLatch(window=P('sign_vote_window', 10), required=P('sign_votes_needed', 5))
         # --- control
         self.avoid = AvoidParams(half_width=P('car_half_width', 0.30), clear_dist=P('clear_dist', 1.2),
@@ -652,6 +668,8 @@ class MissionNode(Node):
         if i.width == 0 or i.height == 0:
             return                       # a live map can be empty for the first second
         self.last_map = msg
+        if self.target_snap and not self.live_map:
+            self.registry.occupied = occupied_lookup(msg)
         self.planner = self.prepare_planner(GridPlanner(
             msg.data, i.width, i.height, i.resolution, (i.origin.position.x, i.origin.position.y),
             self.inflation_radius, self.plan_resolution, unknown_cost=self.unknown_cost))
@@ -1286,7 +1304,9 @@ class MissionNode(Node):
                 if self.det_worker is None:
                     self.detector = make_detector(self.det_kind, **self.det_kw)
                 return [], {}, []
-        return find_posters(self.detector, bgr, want_full)
+        if not hasattr(self, 'designs'):
+            self.designs = make_designs(self.det_kind, self.det_kw)
+        return find_posters(self.detector, bgr, want_full, self.designs)
 
     def process_frame(self, msg: Image):
         bgr = self.bridge.imgmsg_to_cv2(msg, desired_encoding='bgr8')
@@ -1358,7 +1378,8 @@ class MissionNode(Node):
             with self.registry_lock:
                 tg = self.registry.add(m.label, conf, ax, ay, self.elapsed(), poster=poster_name,
                                        map_x=float(pos[0]), map_y=float(pos[1]),
-                                       seen_from=self.arena.odom_to_arena(pose[0], pose[1])[:2])
+                                       seen_from=self.arena.odom_to_arena(pose[0], pose[1])[:2],
+                                       map_seen_from=(float(pose[0]), float(pose[1])))
             row['note'], row['target'] = 'added', tg.id
             self.get_logger().info(
                 f'poster "{poster_name}" -> {m.label} (dist={z:.2f} m, map=({pos[0]:.2f}, {pos[1]:.2f}), '
@@ -2039,7 +2060,7 @@ class MissionNode(Node):
             self.get_logger().warn(f'{why}, but no room to reverse ({room:.1f} m clear behind)',
                                    throttle_duration_sec=3.0)
             return False
-        self.reversing = dict(t0=now, start=tuple(self.pose[:2]), wheel=wheel, side=side, dist=room,
+        self.reversing = dict(t0=now, start=self.odom_xy(), wheel=wheel, side=side, dist=room,
                               deadline=now + self.reverse_startup + 1.5 * room / max(0.1, self.reverse_speed))
         self.get_logger().info(f'{why}: reversing up to {room:.1f} m, wheels {"left" if wheel > 0 else "right"}')
         self.steer_filter.reset()
@@ -2047,10 +2068,17 @@ class MissionNode(Node):
         self.send(-self.reverse_speed, wheel * self.avoid.max_steer * self.reverse_steer_frac)
         return True
 
+    def odom_xy(self) -> tuple:
+        """Position for measuring how far the car moved: the raw ZED odometry when there is one (smooth, no lag),
+        else the pose. 9 Dec drives: on AMCL's pose a 0.7 m reverse became 1.2 m (AMCL updates late, in steps) and a
+        moving car was called stuck."""
+        zp = getattr(self, 'zed_pose', None)
+        return (zp[0], zp[1]) if zp is not None else tuple(self.pose[:2])
+
     def continue_reverse(self, now: float, path, goal):
         r = self.reversing
         x, y, yaw = self.pose
-        moved = math.dist((x, y), r['start'])
+        moved = math.dist(self.odom_xy(), r['start'])
         why = None
         if moved >= r['dist']:
             why = f'reversed {moved:.1f} m'
@@ -2093,8 +2121,7 @@ class MissionNode(Node):
     def check_stuck(self, now, v, steer, bearing=0.0, ranges=None, angles=None) -> bool:
         # progress from the raw ZED odometry when we have it (9 Dec drive tests): it moves as soon as the car does,
         # while AMCL's pose lagged 0.3-0.5 m behind at the start and the car was called stuck 7 s in, mid-drive
-        zp = getattr(self, 'zed_pose', None)
-        x, y = (zp[0], zp[1]) if zp is not None else self.pose[:2]
+        x, y = self.odom_xy()
         if self.progress_ref is None or math.hypot(x - self.progress_ref[1], y - self.progress_ref[2]) > 0.15:
             self.progress_ref = (now, x, y)
             return False

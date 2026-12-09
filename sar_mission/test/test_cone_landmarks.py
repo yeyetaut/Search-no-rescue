@@ -165,3 +165,16 @@ def test_three_cones_are_unambiguous():
     seen = view(truth, [DEFAULT_CONES['cone_br'], DEFAULT_CONES['cone_r'], DEFAULT_CONES['cone_fl']])
     x, y, yaw, rms, m = localise_from_cones(seen, DEFAULT_CONES, (2.5, 0.0, 0.0))          # prior way off
     assert math.hypot(x - truth[0], y - truth[1]) < 1e-6 and abs(yaw - truth[2]) < 1e-6
+
+
+def test_cone_fix_std_grows_with_range():
+    import math as _m
+    from types import SimpleNamespace as _NS
+    from sar_mission.cone_landmarks import cone_fix_std
+    near = [(_NS(range=1.0), 'a', (0.0, 0.0)), (_NS(range=1.2), 'b', (2.0, 0.0))]
+    far = [(_NS(range=1.0), 'a', (0.0, 0.0)), (_NS(range=3.5), 'b', (2.0, 0.0))]
+    (pn, yn), (pf, yf) = cone_fix_std(near), cone_fix_std(far)
+    assert pn < 0.15 and _m.degrees(yn) < 3
+    assert 0.5 < pf < 0.8 and _m.degrees(yf) > 10                 # 9 Dec: 0.65 m short at 3.49 m
+    p1, y1 = cone_fix_std(far[1:])
+    assert p1 > pf and _m.isclose(_m.degrees(y1), 15)

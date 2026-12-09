@@ -9,19 +9,28 @@ find_posters() is the per-frame analysis, used by the worker and by the in-proce
 """
 
 import multiprocessing as mp
+import os
 from typing import Dict, Tuple
 
 import numpy as np
 
 
-def find_posters(detector, bgr: np.ndarray, want_full_stars: bool) -> Tuple[list, Dict[int, object], list]:
-    """-> (matches, {index of a SAFE match: its star}, stars anywhere in the frame (only if want_full_stars))."""
+def find_posters(detector, bgr: np.ndarray, want_full_stars: bool, designs=None) -> Tuple[list, Dict[int, object], list]:
+    """-> (matches, {index of a SAFE match: its star}, stars anywhere in the frame (only if want_full_stars)).
+    designs (poster_designs.DesignMatcher): YOLO boxes of the other classes get their design as their name
+    ('Threat 2') when it is clear; otherwise they keep the class name."""
+    import dataclasses
     from sar_mission.detectors import Detection
     from sar_mission.exit_star import detect_star_in_box, detect_star_on_poster, detect_stars
     matches = detector.detect(bgr)
     stars = {}
     for i, m in enumerate(matches):
         if m.label != 'SAFE':
+            if designs is not None and isinstance(m, Detection):
+                q = m.quad
+                d = designs.identify(bgr, (q[0][0], q[0][1], q[2][0], q[2][1]), m.label)
+                if d:
+                    matches[i] = dataclasses.replace(m, name=d)
             continue
         if isinstance(m, Detection):      # YOLO: upright box, star at its top-right
             q = m.quad
@@ -33,6 +42,18 @@ def find_posters(detector, bgr: np.ndarray, want_full_stars: bool) -> Tuple[list
     return matches, stars, (detect_stars(bgr) if want_full_stars else [])
 
 
+def make_designs(kind: str, kwargs: dict):
+    """The design matcher for a YOLO detector (the feature matcher names the design itself), or None."""
+    tdir = kwargs.get('targets_dir', '')
+    if kind == 'matcher' or not tdir or not os.path.isdir(tdir):
+        return None
+    try:
+        from sar_mission.poster_designs import DesignMatcher
+        return DesignMatcher(tdir)
+    except Exception:  # noqa: BLE001 - without it targets are merged by class and distance, as before
+        return None
+
+
 def _serve(conn, kind: str, kwargs: dict):
     """Child process: build the detector, then answer (bgr, want_full_stars) requests until the pipe closes."""
     import signal
@@ -40,10 +61,11 @@ def _serve(conn, kind: str, kwargs: dict):
     try:
         from sar_mission.detectors import make_detector
         det = make_detector(kind, **kwargs)
+        designs = make_designs(kind, kwargs)
         # Warm up before 'ready': on the car (9 Dec) the first TensorRT inference took > 5 s, so the first real
         # frame timed out and the worker was restarted (posters ~30 s late).
         try:
-            find_posters(det, np.zeros((360, 640, 3), np.uint8), True)
+            find_posters(det, np.zeros((360, 640, 3), np.uint8), True, designs)
         except Exception:  # noqa: BLE001 - a failing warm-up shows up again on the first real frame
             pass
         conn.send(('ready', det.describe()))
@@ -58,7 +80,7 @@ def _serve(conn, kind: str, kwargs: dict):
         if req is None:
             return
         try:
-            conn.send(('ok',) + find_posters(det, *req))
+            conn.send(('ok',) + find_posters(det, *req, designs=designs))
         except Exception as e:  # noqa: BLE001 - one bad frame: tell the parent, keep serving
             conn.send(('error', repr(e)))
 
