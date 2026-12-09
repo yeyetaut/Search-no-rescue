@@ -108,9 +108,11 @@ class LostParams:
     reject_n: int = 3                 # gated-out fixes in a row that agree -> lost
     agree_dist: float = 0.35          # m, and
     agree_yaw: float = math.radians(12.0)   # rad: "agree with each other"
-    mismatch_frac: float = 0.15       # skyline columns matching at the EKF pose (skyline.inlier_fraction) below
-    mismatch_n: int = 3               # this, in this many skyline frames in a row -> lost. 8 Dec drive renders:
-                                      # at the true pose p10 0.12, median 0.40; 1 m off median 0.05
+    mismatch_frac: float = 0.05       # skyline columns matching at the EKF pose (skyline.inlier_fraction) below
+    mismatch_n: int = 5               # this, in this many skyline frames in a row -> lost. 8 Dec drive renders:
+                                      # at the true pose p10 0.12, median 0.40; 1 m off median 0.05. 9 Dec real
+                                      # frames (floor-first observe): fused pose median 0.30, p10 0.07; 1 m / 15 deg
+                                      # off median 0.16: weak, so only a near-total mismatch for a while counts
     event_pos_std: float = 0.6        # m and
     event_yaw_std: float = math.radians(25.0)   # added spread after a jump / bump
     gate: float = 16.27               # chi^2 3 dof 99.9 %: tracking fixes
@@ -358,8 +360,11 @@ class LandmarkFusion:
 
 
 def amcl_reset_needed(fusion: LandmarkFusion, amcl: Pose, max_std: float = 0.15, max_dist: float = 0.5,
-                      max_yaw: float = math.radians(15.0)) -> Optional[Pose]:
-    """The pose to reset AMCL to, or None: only when the EKF is tracking and sure, and AMCL is far from it."""
+                      max_yaw: float = math.inf) -> Optional[Pose]:
+    """The pose to reset AMCL to, or None: only when the EKF is tracking and sure, and AMCL is far from it.
+    Heading alone doesn't reset by default (max_yaw inf): in the 9 Dec localisation test all 14 resets were from
+    15-25 deg heading gaps, and on the camera frames AMCL's heading was the better one about as often as the EKF's
+    (cone positions: AMCL 4, EKF 3, unclear 4), so those resets were coin flips."""
     if fusion.lost or fusion.ekf.std()[0] > max_std:
         return None
     e = fusion.ekf.pose

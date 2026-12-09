@@ -108,20 +108,28 @@ def fixes_section(recs, out):
     out.append(f'AMCL reset from the EKF: {len(resets)} time(s)')
 
 
-def amcl_section(st, out):
+def amcl_section(st, recs, out):
+    """Fused pose vs AMCL, each /amcl_pose message against the fused pose at that message's own time. (The 'amcl'
+    copied into the state records is the LAST message, which AMCL publishes only after the car has moved or turned
+    enough, sometimes 6-12 s apart while turning. 9 Dec loc test: position p90 59 cm that way, 34 cm at the
+    updates; the heading gap is real either way, p90 25 deg.)"""
+    am = [r for r in recs if r['type'] == 'amcl' and r.get('stamp')]
+    ts = np.array([float(r['t']) for r in st])
     d, dy = [], []
-    for r in st:
-        a = r.get('amcl')
-        if a:
-            d.append(math.dist(r['pose'][:2], a[:2]))
-            dy.append(abs(math.degrees(wrap(r['pose'][2] - a[2]))))
+    for r in am:
+        k = int(np.searchsorted(ts, float(r['stamp'])))
+        if k == 0 or k >= len(ts) or ts[k] - ts[k - 1] > 1.5:
+            continue
+        p = st[k - 1]['pose'] if float(r['stamp']) - ts[k - 1] < ts[k] - float(r['stamp']) else st[k]['pose']
+        d.append(math.dist(p[:2], r['pose'][:2]))
+        dy.append(abs(math.degrees(wrap(p[2] - r['pose'][2]))))
     if not d:
         out.append('No AMCL poses recorded')
         return
     d = np.array(d)
-    out.append(f'Fused pose vs AMCL: median {np.median(d) * 100:.0f} cm, p90 {pct(d, 90) * 100:.0f} cm, max '
-               f'{d.max() * 100:.0f} cm; > 0.5 m {np.mean(d > 0.5):.0%} of the time; heading median '
-               f'{np.median(dy):.1f} deg, p90 {pct(dy, 90):.1f} deg')
+    out.append(f'Fused pose vs AMCL (at each of {len(d)} AMCL updates): median {np.median(d) * 100:.0f} cm, p90 '
+               f'{pct(d, 90) * 100:.0f} cm, max {d.max() * 100:.0f} cm; > 0.5 m {np.mean(d > 0.5):.0%} of them; heading '
+               f'median {np.median(dy):.1f} deg, p90 {pct(dy, 90):.1f} deg')
 
 
 def skyline_checks(recs, out):
@@ -282,7 +290,7 @@ def report(session, expected_file='', replay=False, draw=False, out_png=True):
     out = []
     st = states_section(recs, out)
     if len(st) >= 2:
-        amcl_section(st, out)
+        amcl_section(st, recs, out)
     fixes_section(recs, out)
     skyline_checks(recs, out)
     targets = posters_section(recs, expected, out) or []

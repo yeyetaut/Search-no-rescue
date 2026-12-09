@@ -79,8 +79,9 @@ def test_skyline_mismatch_run_means_lost_and_scores_pick_the_hypothesis():
         d = np.hypot(P[:, 0] - truth[0], P[:, 1] - truth[1]) + np.abs(P[:, 2] - truth[2])
         return np.clip(0.5 - 0.6 * d, 0.02, 1.0)
 
-    states = [f.skyline_mismatch(scorer, t + i) for i in range(3)]
-    assert states[-1] == 'lost' and f.lost
+    n = f.p.mismatch_n
+    states = [f.skyline_mismatch(scorer, t + i) for i in range(n)]
+    assert states[-2] != 'lost' and states[-1] == 'lost' and f.lost
     # two candidate poses from an ambiguous fix (one true, one 2 m away)
     f.fix(Fix(t + 3, 'cones', [tuple(truth), (truth[0] - 2.0, truth[1], truth[2])]), t + 3)
     f.skyline_mismatch(scorer, t + 4)
@@ -107,6 +108,8 @@ def test_amcl_reset_only_when_sure_and_far():
     f = LandmarkFusion(tracking_ekf((0.0, 0.0, 0.0), pos_std=0.05))
     assert amcl_reset_needed(f, (0.1, 0.0, 0.0)) is None                       # close: leave AMCL alone
     assert amcl_reset_needed(f, (1.0, 0.0, 0.0)) is not None                   # far and the EKF is sure
+    assert amcl_reset_needed(f, (0.0, 0.0, 0.5)) is None                       # heading alone: not by default
+    assert amcl_reset_needed(f, (0.0, 0.0, 0.5), max_yaw=math.radians(15)) is not None
     f.ekf.P[X, X] = 0.5 ** 2
     assert amcl_reset_needed(f, (1.0, 0.0, 0.0)) is None                       # the EKF is unsure itself
 

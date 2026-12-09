@@ -93,10 +93,12 @@ class SkylineObs:
         return int(np.isfinite(self.row).sum())
 
 
-def wall_mask(bgr: np.ndarray, horizon: float = None, grey_sat: int = 14, min_val: int = 130) -> np.ndarray:
+def wall_mask(bgr: np.ndarray, horizon: float = None, grey_sat: int = 60, min_val: int = 90) -> np.ndarray:
     """bool mask of wall pixels: near-grey and bright, or the wall's own tint, learnt from the band 15-90 rows above
     the horizon (wall, in this court, except where obstacles stand; the scan's walls render bluish-white).
-    Wood floor, cardboard, cones and mats differ in saturation or hue."""
+    Wood floor, cardboard, cones and mats differ in saturation or hue.
+    9 Dec (170 real frames): grey_sat 14 / min_val 130 missed the bottom of the real walls (shadowed, tinted by the
+    floor: S 10-25, V 125-150), so the observed line sat 20-60 px up the wall; 60 / 90 keeps the whole wall."""
     import cv2
     hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV).astype(np.int16)
     h_img = bgr.shape[0]
@@ -117,6 +119,14 @@ def wall_mask(bgr: np.ndarray, horizon: float = None, grey_sat: int = 14, min_va
     return m.astype(bool)
 
 
+def floor_mask(bgr: np.ndarray, s_min: int = 80, h_lo: int = 5, h_hi: int = 32, v_min: int = 60) -> np.ndarray:
+    """bool mask of the court's wooden floor: orange-yellow and saturated (real frames, 9 Dec: H 12-22, S 100-190;
+    the walls are S < 25). s_min 80 matched best (45-80 tried)."""
+    import cv2
+    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+    return (hsv[..., 1] >= s_min) & (hsv[..., 0] >= h_lo) & (hsv[..., 0] <= h_hi) & (hsv[..., 2] >= v_min)
+
+
 def _first_run(seq: np.ndarray, value: bool, run: int = 3) -> Optional[int]:
     """Index of the first place where `run` consecutive entries equal `value`, or None."""
     hit = seq == value
@@ -128,10 +138,13 @@ def _first_run(seq: np.ndarray, value: bool, run: int = 3) -> Optional[int]:
 
 
 def observe(bgr: np.ndarray, K: Sequence[float], floor: FloorPlane, n_cols: int = 48, edge: int = 6,
-            wall: np.ndarray = None) -> SkylineObs:
-    """Per column: does something stand through the horizon, and the row of its top / of the wall's base."""
+            wall: np.ndarray = None, floor_px: np.ndarray = None) -> SkylineObs:
+    """Per column: does something stand through the horizon, and the row of its top / of the wall's base.
+    The wall's base is where the wooden floor starts going down from the horizon (9 Dec: the end of the wall mask
+    ran 20-60 px high on real frames); where no floor is found (renders, mats), where the wall mask ends."""
     h_img, w_img = bgr.shape[:2]
     wall = wall_mask(bgr, horizon_row(K, floor)) if wall is None else wall
+    floor_px = floor_mask(bgr) if floor_px is None else floor_px
     u = np.linspace(edge, w_img - 1 - edge, n_cols)
     up = np.zeros(n_cols, bool)
     row = np.full(n_cols, np.nan)
@@ -151,7 +164,9 @@ def observe(bgr: np.ndarray, K: Sequence[float], floor: FloorPlane, n_cols: int 
             if i is not None and hzi - i > 0:
                 row[j] = hzi - i + 0.5                   # the object's top edge (between the rows)
         else:
-            i = _first_run(col[hzi:], False)             # going down: where the wall ends
+            i = _first_run(floor_px[hzi:, int(round(uj))], True)   # going down: where the floor starts
+            if i is None:
+                i = _first_run(col[hzi:], False)         # no floor seen: where the wall ends
             if i is not None:
                 row[j] = hzi + i - 0.5
     return SkylineObs(u, bearing, up, row)
@@ -293,20 +308,32 @@ def search(hm: HeightMap, obs: SkylineObs, prior: Tuple[float, float, float], K:
     X, Y, A = np.meshgrid(_grid(prior[0], span, coarse[0]), _grid(prior[1], span, coarse[0]),
                           _grid(prior[2], yaw_span, coarse[1]), indexing='ij')
     P = np.stack([X.ravel(), Y.ravel(), A.ravel()], 1)
-    s = np.concatenate([score(obs, *expected(hm, P[i:i + 64], obs.bearing, K, floor)) for i in range(0, len(P), 64)])
+    s = _scores(hm, obs, P, K, floor)
+    if not np.isfinite(s).any():
+        return None
     b = P[int(np.argmin(s))]
     far = (np.hypot(P[:, 0] - b[0], P[:, 1] - b[1]) > away) | (np.abs(wrap_arr(P[:, 2] - b[2])) > math.radians(5))
     runner = float(s[far].min()) if far.any() else float('inf')
     X, Y, A = np.meshgrid(_grid(b[0], coarse[0] / 2, fine[0]), _grid(b[1], coarse[0] / 2, fine[0]),
                           _grid(b[2], coarse[1] / 2, fine[1]), indexing='ij')
     P = np.stack([X.ravel(), Y.ravel(), A.ravel()], 1)
-    s = np.concatenate([score(obs, *expected(hm, P[i:i + 64], obs.bearing, K, floor)) for i in range(0, len(P), 64)])
+    s = _scores(hm, obs, P, K, floor)
     k = int(np.argmin(s))
     best = (float(P[k, 0]), float(P[k, 1]), float(P[k, 2]))
     ok = np.isfinite(obs.row)
     sides = wall_sides(hm, best, obs.bearing)[ok & ~obs.up]
+    occl = occluded(obs, *expected(hm, np.array([best]), obs.bearing, K, floor), ok)
     return dict(x=best[0], y=best[1], yaw=wrap(best[2]), score=float(s[k]), runner_up=runner, n_cols=obs.n_valid,
-                n_up=int((ok & obs.up).sum()), n_walls=int(len(set(sides.tolist()))))
+                n_up=int((ok & obs.up).sum()), n_walls=int(len(set(sides.tolist()))), occl=float(occl.mean()))
+
+
+def _scores(hm: HeightMap, obs: SkylineObs, P: np.ndarray, K: Sequence[float], floor: FloorPlane) -> np.ndarray:
+    """score() of each pose; inf for poses inside a wall or obstacle. 9 Dec real frames: without that the search
+    ran out of the court, where every column looks 'occluded' and costs only occl_cost (fixes 0.56 m / 12 deg off,
+    all on the edge of the search box)."""
+    s = np.concatenate([score(obs, *expected(hm, P[i:i + 64], obs.bearing, K, floor)) for i in range(0, len(P), 64)])
+    inside = hm.heights(P[:, 0:1], P[:, 1:2])[:, 0] > 0.0
+    return np.where(inside, np.inf, s)
 
 
 def wrap_arr(a: np.ndarray) -> np.ndarray:
@@ -314,7 +341,7 @@ def wrap_arr(a: np.ndarray) -> np.ndarray:
 
 
 def skyline_ok(res: Optional[dict], max_score: float = 4.5, min_margin: float = 0.7, min_cols: int = 30,
-               min_up: int = 5) -> Tuple[bool, str]:
+               min_up: int = 5, max_occluded: float = 0.5) -> Tuple[bool, str]:
     """Is a search result good enough to correct AMCL with: from enough columns, not just one blank wall, a close
     match (mean <= max_score px), and clearly better than any pose 0.3 m / 5 deg away (by min_margin px).
     Thresholds from the 8 Dec synthetic test (renders of the arena scan at 120 random poses, search from 0.35 m /
@@ -326,6 +353,8 @@ def skyline_ok(res: Optional[dict], max_score: float = 4.5, min_margin: float = 
         return False, f"only {res['n_cols']} usable columns"
     if res.get('n_up', min_up) < min_up and res.get('n_walls', 2) < 2:
         return False, 'one blank wall only: the position along it is unknown'
+    if res.get('occl', 0.0) > max_occluded:
+        return False, f"mostly explained away as unmapped things ({res['occl']:.0%} of the columns)"
     if res['score'] > max_score:
         return False, f"best match {res['score']:.1f} px off (> {max_score:.1f})"
     if res['runner_up'] - res['score'] < min_margin:
