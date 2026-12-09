@@ -40,6 +40,12 @@ def _serve(conn, kind: str, kwargs: dict):
     try:
         from sar_mission.detectors import make_detector
         det = make_detector(kind, **kwargs)
+        # Warm up before 'ready': on the car (9 Dec) the first TensorRT inference took > 5 s, so the first real
+        # frame timed out and the worker was restarted (posters ~30 s late).
+        try:
+            find_posters(det, np.zeros((360, 640, 3), np.uint8), True)
+        except Exception:  # noqa: BLE001 - a failing warm-up shows up again on the first real frame
+            pass
         conn.send(('ready', det.describe()))
     except Exception as e:  # noqa: BLE001 - report any start-up failure to the parent
         conn.send(('error', repr(e)))
