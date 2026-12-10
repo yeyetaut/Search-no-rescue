@@ -291,9 +291,11 @@ sar_mission:
     max_shuffles_per_waypoint: 8     # wedged (reverse + forward escape refused): short reverses either way
     shuffle_dist: 0.2
     shuffle_min_room: 0.1             # shuffle needs only this much room behind (map)
+    shuffle_rear_clearance: 0.12      # ... with the bumper this far from walls / boxes (normal reverses 0.25). 10 Dec
+                                      # smooth_yellow: bumper 0.28 m from a box, nose on a standee: 0.25 refused all
     stuck_skip_min_move: 0.3          # a second stuck-skip needs the car to have moved this far ...
     wedged_skip_interval: 20.0        # ... or this long since the last one (run 5: 7 skips in 20 s)
-    car_rear_offset: 0.45        # m from the camera back to the rear bumper - MEASURE
+    car_rear_offset: 0.30        # m from the camera back to the rear bumper (measured ~30 cm, 10 Dec)
     rear_clearance: 0.25         # no wall / map obstacle this close to the bumper while reversing (no rear camera)
 
     # ---------------- coping with a blurry / noisy camera

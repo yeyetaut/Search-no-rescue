@@ -586,6 +586,10 @@ class MissionNode(FastLogMixin, Node):
         self.max_shuffles = P('max_shuffles_per_waypoint', 8)
         self.shuffle_dist = P('shuffle_dist', 0.2)
         self.shuffle_min_room = P('shuffle_min_room', 0.1)
+        # 10 Dec smooth_yellow_140034: wedged nose-on to a standee with the bumper 0.28 m from a box: rear_clearance
+        # 0.25 refused even 0.1 m, so the shuffle never moved (held, then skipped 3 waypoints). 0.1-0.2 m moves
+        # need less margin.
+        self.shuffle_rear_clearance = P('shuffle_rear_clearance', 0.12)
         self.stuck_skip_min_move = P('stuck_skip_min_move', 0.3)
         self.wedged_skip_interval = P('wedged_skip_interval', 20.0)
         self.last_stuck_skip = None   # (t, x, y) odom at the last stuck-skip
@@ -2343,41 +2347,46 @@ class MissionNode(FastLogMixin, Node):
         self.send(0.0, 0.0)
 
     # ------------------------------------------------------------------ reversing (no rear camera)
-    def rear_point_clear(self, px: float, py: float) -> bool:
-        """Bumper position (odom/map) away from the court walls and from obstacles on the pre-built map."""
+    def rear_point_clear(self, px: float, py: float, clearance: float = None) -> bool:
+        """Bumper position (odom/map) away from the court walls and from obstacles on the pre-built map, by
+        `clearance` (default rear_clearance)."""
+        cl = self.rear_clearance if clearance is None else clearance
         ax, ay, _ = self.arena.odom_to_arena(px, py)
-        if not in_court(ax, ay, self.court_w, self.court_l, self.rear_clearance):
+        if not in_court(ax, ay, self.court_w, self.court_l, cl):
             return False
         if self.map_clearance is not None:          # static map: the true distance, at the map's resolution
-            return self.map_clearance(px, py) >= self.rear_clearance
+            return self.map_clearance(px, py) >= cl
         pl = self.planner
         if pl is None:
             return True
         r, c = pl.to_cell((px, py))
-        k = max(1, int(math.ceil(self.rear_clearance / pl.res)))
+        k = max(1, int(math.ceil(cl / pl.res)))
         win = pl.occupied[max(0, r - k):max(0, r + k + 1), max(0, c - k):max(0, c + k + 1)]
         return not win.any()
 
-    def reverse_room(self, wheel: int, dist: float) -> float:
-        """How far (m, up to dist) the car can reverse at full lock `wheel` with the bumper staying clear."""
+    def reverse_room(self, wheel: int, dist: float, clearance: float = None) -> float:
+        """How far (m, up to dist) the car can reverse at full lock `wheel` with the bumper staying clear (by
+        `clearance`, default rear_clearance)."""
         x, y, yaw = self.pose
         room, s = 0.0, 0.0
         while s < dist - 1e-6:
             s = min(dist, s + 0.1)
             px, py, pyaw = arc_pose(x, y, yaw, self.turn_radius / self.reverse_steer_frac, wheel, -s)
             if not self.rear_point_clear(px - self.car_rear_offset * math.cos(pyaw),
-                                         py - self.car_rear_offset * math.sin(pyaw)):
+                                         py - self.car_rear_offset * math.sin(pyaw), clearance):
                 break
             room = s
         return room
 
     def start_reverse(self, now: float, wheel: int, side: int, dist: float, why: str, blind: bool = False,
-                      min_room: float = 0.3) -> bool:
+                      min_room: float = 0.3, clearance: float = None) -> bool:
         """Reverse at full lock `wheel` (+1 left) for up to dist m; side != 0 = 3-point turn towards that
         side (ends early once a forward turn reaches the target). False if there's no room behind.
         blind: skip the map's room check (the pose is untrusted; see blind_reverse_allowed).
-        min_room: the least room worth reversing (0.3; the wedged shuffle goes down to shuffle_min_room)."""
-        room = dist if blind else self.reverse_room(wheel, dist)
+        min_room: the least room worth reversing (0.3; the wedged shuffle goes down to shuffle_min_room).
+        clearance: bumper clearance for the room check (default rear_clearance; the shuffle uses less)."""
+        room = dist if blind else (self.reverse_room(wheel, dist) if clearance is None else
+                                   self.reverse_room(wheel, dist, clearance))
         if room < min_room - 1e-6:
             self.get_logger().warn(f'{why}, but no room to reverse ({room:.1f} m clear behind)',
                                    throttle_duration_sec=3.0)
@@ -2625,7 +2634,8 @@ class MissionNode(FastLogMixin, Node):
                 self.forward_escapes += 1
             elif self.allow_reverse and self.shuffles < self.max_shuffles and any(
                     self.start_reverse(now, w, 0, self.shuffle_dist, 'Stuck, wedged: shuffle',
-                                       min_room=self.shuffle_min_room) for w in (wheel, -wheel)):
+                                       min_room=self.shuffle_min_room, clearance=self.shuffle_rear_clearance)
+                    for w in (wheel, -wheel)):
                 # 10 Dec run 5: wedged between the left wall and a box, both the 0.3 m reverse and the forward
                 # escape were refused and 7 waypoints were skipped in 20 s without the car moving. Short reverses
                 # (whatever room there is, >= shuffle_min_room) + the next forward arc turn it a few degrees each

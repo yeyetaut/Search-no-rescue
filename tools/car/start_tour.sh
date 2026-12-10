@@ -9,13 +9,21 @@ source /opt/ros/foxy/setup.bash; source ~/ros2_ws/install/setup.bash; source ~/t
 # STOP with the whole launch: kill -INT -<pgid> (setsid process group), never single nodes.
 TOUR=${1:-green}; ZONE=${2:-green}; YAW=${3:-999.0}
 Y=$HOME/maps/tour_params.yaml
-OUT=$(python3 - "$TOUR" <<'EOP'
+# Env TOUR_FILE = another yaml. A file with nodes: + route: (step list: node, heading; e.g. route_yellow.yaml, 10 Dec)
+#   is driven step by step with each step's own heading, and the tour argument is ignored. A file whose tours have
+#   stops: (smooth_tours.yaml) drives that tour's stops with their headings; A* plans between them (no reversing legs).
+OUT=$(python3 - "$TOUR" "${TOUR_FILE:-$HOME/maps/short_tours.yaml}" <<'EOP'
 import sys, yaml
-t = yaml.safe_load(open('/home/nvidia/maps/short_tours.yaml'))
-vp = t['vantage_points']
-names = t['tours'][sys.argv[1]]
-print(', '.join(f"{vp[n]['x'] - 3.19:.3f}, {vp[n]['y'] - 4.86:.3f}" for n in names))
-print(', '.join(f"{float(vp[n].get('heading', 999.0)):.1f}" for n in names))
+t = yaml.safe_load(open(sys.argv[2]))
+if 'route' in t:
+    pts = [(t['nodes'][s['node']], s.get('heading', 999.0)) for s in t['route']]
+elif isinstance(t['tours'][sys.argv[1]], dict):   # smooth_tours.yaml: stops with headings (its reverse path is not followed)
+    pts = [(s, s.get('heading', 999.0)) for s in t['tours'][sys.argv[1]]['stops']]
+else:
+    vp = t['vantage_points']
+    pts = [(vp[n], vp[n].get('heading', 999.0)) for n in t['tours'][sys.argv[1]]]
+print(', '.join(f"{p['x'] - 3.19:.3f}, {p['y'] - 4.86:.3f}" for p, _ in pts))
+print(', '.join(f"{float(h):.1f}" for _, h in pts))
 EOP
 ) || exit 1
 ROUTE=$(echo "$OUT" | sed -n 1p); HEADS=$(echo "$OUT" | sed -n 2p)

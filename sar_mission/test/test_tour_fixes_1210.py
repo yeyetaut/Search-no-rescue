@@ -39,7 +39,7 @@ def driving_node(ranges=None, room=1.0):
     n.last_stuck_skip, n.stuck_skip_min_move, n.wedged_skip_interval = None, 0.3, 20.0
     n.reverse_startup, n.reverse_speed, n.reverse_coast, n.reverse_max_step = 3.0, 0.3, 0.0, 0.25
     n.allow_reverse = True
-    n.reverse_room = lambda wheel, d: min(d, room)
+    n.reverse_room = lambda wheel, d, clearance=None: min(d, room)
     n.wp_start, n.progress_ref, n.wp_index = 0.0, None, 0
     n.steer_filter, n.heading_pid = NS(reset=lambda: None), NS(soft_reset=lambda: None)
     n.sent, n.advanced = [], []
@@ -224,3 +224,20 @@ def test_reached_waypoint_is_not_moved_while_turning_or_dwelling_on_it():
     n.aligning = dict(target=0.0)
     M.relocate_route_waypoints(n)
     assert n.route[0] == r1                                             # turning to its heading: left alone
+
+
+def test_shuffle_reverses_with_less_bumper_clearance():
+    """10 Dec smooth_yellow_140034: nose on a standee, bumper 0.28 m from a box. rear_clearance 0.25 allowed no
+    reverse at all; the shuffle's own clearance (0.12) lets it back up 0.1-0.2 m."""
+    import math as _m
+    from test_map_holes import court_with_hollow_box, grid_msg
+    from sar_mission import mission_node as mn
+    clear = mn.clearance_lookup(grid_msg(court_with_hollow_box()))   # box face at y 1.7
+    n = M.__new__(M)
+    n.map_clearance, n.rear_clearance, n.planner = clear, 0.25, None
+    n.court_w, n.court_l = 10.0, 10.0
+    n.arena = NS(odom_to_arena=lambda x, y: (0.0, 0.0, 0.0))
+    n.turn_radius, n.reverse_steer_frac, n.car_rear_offset = 1.5, 0.6, 0.45
+    n.pose = (2.0, 1.42 - 0.45 + 0.0, -_m.pi / 2)        # facing -y, bumper at y 1.42: 0.28 m from the box
+    assert M.reverse_room(n, 1, 0.2) == 0.0               # normal clearance: not even 0.1 m
+    assert M.reverse_room(n, 1, 0.2, 0.12) >= 0.1         # shuffle clearance: some room
