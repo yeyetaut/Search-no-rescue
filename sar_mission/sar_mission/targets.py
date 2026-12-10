@@ -231,19 +231,24 @@ class TargetRegistry:
             out.append(row)
         return sorted(out, key=lambda r: r['first_seen_s'])
 
-    def distinct(self, min_obs: Optional[int] = None) -> List[Target]:
+    def distinct(self, min_obs: Optional[int] = None, keep_far_designs: bool = False) -> List[Target]:
         """Targets seen at least min_obs times (default: the confirmation count), most observations first, one
         per standee: a target closer than duplicate_radius to a better-seen one is the same standee read as
         another class (targets of different classes are never merged in add()), so it is dropped rather than
-        reported as a second answer. Designs: a second target of a design already kept is the same poster (each
-        design is in the arena once) and is dropped; two targets of different designs are kept however close."""
+        reported as a second answer. Designs: a second target of a design already kept is dropped (each design is
+        in the arena once), unless keep_far_designs and it is farther than design_merge_radius: for the answer file
+        (10 Dec: YOLO named at least two standees 6 m apart 'Threat 3' in four runs, and the 'each design once' rule
+        dropped a real THREAT; an extra answer costs nothing, a missing one does). NOT for 'all targets found'
+        (that would end the search early on a wrongly named extra). Different designs are kept however close."""
         min_obs = self.min_obs if min_obs is None else min_obs
         out: List[Target] = []
         for t in sorted(self.targets, key=lambda t: -t.n_obs):
             if t.n_obs < min_obs:
                 continue
             d = t.design
-            if d and any(k.design == d for k in out):
+            if d and any(k.design == d and not (keep_far_designs and
+                                                math.hypot(t.x - k.x, t.y - k.y) >= self.design_merge_radius)
+                         for k in out):
                 continue
             if any(not (d and k.design and k.design != d) and (
                     math.hypot(t.x - k.x, t.y - k.y) < self.duplicate_radius or
@@ -259,7 +264,7 @@ class TargetRegistry:
         fill: if fewer than max_n are confirmed, add targets seen fewer times (down to once) in the free slots,
         most seen first - a wrong entry costs nothing, a right one scores."""
         rows = []
-        chosen = self.distinct(1 if fill else None)
+        chosen = self.distinct(1 if fill else None, keep_far_designs=True)
         if fill:                                   # confirmed ones first, then the rest by observations
             chosen.sort(key=lambda t: (t.n_obs < self.min_obs, -t.n_obs))
         for t in chosen:

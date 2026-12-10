@@ -63,8 +63,24 @@ def test_distinct_drops_a_second_target_of_the_same_design_and_keeps_close_diffe
     r.add('SAFE', 0.8, 0.0, 0.0, 0.1, poster='SAFE (BLUE Star)')
     r.add('SAFE', 0.8, 3.0, 0.0, 1.0, poster='SAFE (BLUE Star)')       # beyond design_merge_radius: new target
     r.add('THREAT', 0.8, 0.2, 0.0, 2.0, poster='Threat 2')             # 0.2 m from it, but another design
-    ds = r.distinct()
-    assert [t.design for t in ds].count('SAFE (BLUE Star)') == 1 and any(t.design == 'Threat 2' for t in ds)
+    ds = r.distinct()                                                    # strict: one per design
+    assert [t.design for t in ds].count('SAFE (BLUE Star)') == 1
+    ds = r.distinct(keep_far_designs=True)                               # answers: the one 3 m away is kept (10 Dec)
+    assert [t.design for t in ds].count('SAFE (BLUE Star)') == 2 and any(t.design == 'Threat 2' for t in ds)
+
+
+def test_distinct_keeps_same_design_far_apart():
+    """10 Dec: YOLO called two standees 6 m apart 'Threat 3'; both are answers."""
+    r = TargetRegistry(min_obs=1)
+    for i in range(5):
+        r.add('THREAT', 0.9, 3.6, -1.8, float(i), poster='Threat 3', map_x=3.6, map_y=-1.8)
+    for i in range(3):
+        r.add('THREAT', 0.9, -1.6, 2.5, 10.0 + i, poster='Threat 3', map_x=-1.6, map_y=2.5)
+    r.add('THREAT', 0.9, -1.0, 2.5, 20.0, poster='Threat 3', map_x=-1.0, map_y=2.5)   # 0.6 m away: same poster
+    assert len(r.distinct()) == 1                                        # 'all found' count stays strict
+    ds = r.distinct(keep_far_designs=True)
+    assert len(ds) == 2 and all(t.design == 'Threat 3' for t in ds)
+    assert len(r.answers(lambda x, y: (x, y))) == 2                      # both in the answer file
 
 
 def test_snap_along_the_line_of_sight_onto_the_wall():

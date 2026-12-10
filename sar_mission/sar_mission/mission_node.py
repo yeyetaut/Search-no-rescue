@@ -2001,8 +2001,11 @@ class MissionNode(FastLogMixin, Node):
         if self.state == 'SEARCH':
             with self.registry_lock:
                 all_found = len(self.registry.distinct()) >= self.num_targets   # one per standee
-            # before ~5 min an earlier exit earns nothing more, and more searching may find a missed target
-            if self.early_exit and all_found and self.exit_color and t + (self.exit_need or 0.0) >= self.early_exit_after:
+            # before ~5 min an earlier exit earns nothing more, and more searching may find a missed target.
+            # Not with stop_after_route (tours / goal drives): the route is the test (10 Dec run 6: duplicate targets
+            # counted as 'all 12 found' at t=252 s and cut the tour 2 waypoints short)
+            if (self.early_exit and not self.stop_after_route and all_found and self.exit_color
+                    and t + (self.exit_need or 0.0) >= self.early_exit_after):
                 self.start_exit(f'all {self.num_targets} targets found')
             elif t > self.search_time_limit:
                 self.start_exit('search time limit')
