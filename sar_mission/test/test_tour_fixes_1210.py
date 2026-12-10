@@ -29,7 +29,7 @@ def driving_node(ranges=None, room=1.0):
     n.scan = (r, ANG, 0.0)
     n.hit_points, n.virtual_walls = [], False
     n.avoid = AvoidParams(half_width=0.2, max_steer=0.3, speed=0.5, turn_radius=1.5)
-    n.turn_radius, n.reverse_steer_frac = 1.5, 0.6
+    n.turn_radius, n.reverse_steer_frac, n.reverse_turn_radius = 1.5, 0.6, 2.5   # 2.5 = the old turn_radius/frac
     n.wp_heading_tol, n.wp_heading_timeout, n.wp_dwell = math.radians(15), 60.0, 0.0
     n.pause_until = n.last_pause = 0.0
     n.align_fwd_dist = n.align_rev_dist = 0.35
@@ -57,7 +57,7 @@ def simulate(n, ticks=600, dt=0.1):
         v, s = n.sent[-1]
         if v and s:
             side = 1 if s > 0 else -1
-            rad = n.turn_radius if v > 0 else n.turn_radius / n.reverse_steer_frac
+            rad = n.turn_radius if v > 0 else n.reverse_turn_radius
             n.pose = arc_pose(*n.pose, rad, side, math.copysign(0.3 * dt, v))
     return None
 
@@ -237,7 +237,7 @@ def test_shuffle_reverses_with_less_bumper_clearance():
     n.map_clearance, n.rear_clearance, n.planner = clear, 0.25, None
     n.court_w, n.court_l = 10.0, 10.0
     n.arena = NS(odom_to_arena=lambda x, y: (0.0, 0.0, 0.0))
-    n.turn_radius, n.reverse_steer_frac, n.car_rear_offset = 1.5, 0.6, 0.45
+    n.turn_radius, n.reverse_steer_frac, n.car_rear_offset, n.reverse_turn_radius = 1.5, 0.6, 0.45, 2.5
     n.pose = (2.0, 1.42 - 0.45 + 0.0, -_m.pi / 2)        # facing -y, bumper at y 1.42: 0.28 m from the box
     assert M.reverse_room(n, 1, 0.2) == 0.0               # normal clearance: not even 0.1 m
     assert M.reverse_room(n, 1, 0.2, 0.12) >= 0.1         # shuffle clearance: some room

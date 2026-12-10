@@ -11,26 +11,42 @@ TOUR=${1:-green}; ZONE=${2:-green}; YAW=${3:-999.0}
 Y=$HOME/maps/tour_params.yaml
 # Env TOUR_FILE = another yaml. A file with nodes: + route: (step list: node, heading; e.g. route_yellow.yaml, 10 Dec)
 #   is driven step by step with each step's own heading, and the tour argument is ignored. A file whose tours have
-#   stops: (smooth_tours.yaml) drives that tour's stops with their headings; A* plans between them (no reversing legs).
+#   stops: (smooth_tours.yaml) follows that tour's planned path (forwards + reversing legs, pure pursuit), stopping at
+#   its stops; env PATH_FOLLOW=0 = drive to the stops with A* instead (no reversing legs).
 OUT=$(python3 - "$TOUR" "${TOUR_FILE:-$HOME/maps/short_tours.yaml}" <<'EOP'
-import sys, yaml
+import math, os, sys, yaml
 t = yaml.safe_load(open(sys.argv[2]))
+cpath = '0.0'
 if 'route' in t:
     pts = [(t['nodes'][s['node']], s.get('heading', 999.0)) for s in t['route']]
-elif isinstance(t['tours'][sys.argv[1]], dict):   # smooth_tours.yaml: stops with headings (its reverse path is not followed)
-    pts = [(s, s.get('heading', 999.0)) for s in t['tours'][sys.argv[1]]['stops']]
+elif isinstance(t['tours'][sys.argv[1]], dict):   # smooth_tours.yaml: stops with headings (+ its path, see below)
+    tour = t['tours'][sys.argv[1]]
+    pts = [(s, s.get('heading', 999.0)) for s in tour['stops']]
+    if os.environ.get('PATH_FOLLOW', '1') != '0' and tour.get('path'):
+        path = tour['path']
+        idx, k = [], 0
+        for s in tour['stops']:   # the stop's point on the path: path_index if given, else the next nearest one
+            if 'path_index' in s:
+                k = int(s['path_index'])
+            else:
+                k = min(range(k, len(path)), key=lambda j: math.hypot(path[j][0] - s['x'], path[j][1] - s['y']))
+            idx.append(k)
+        cpath = ', '.join(f"{q[0] - 3.19:.3f}, {q[1] - 4.86:.3f}, {float(q[2]):.1f}, {1.0 if j in idx else 0.0:.1f}"
+                          for j, q in enumerate(path))
 else:
     vp = t['vantage_points']
     pts = [(vp[n], vp[n].get('heading', 999.0)) for n in t['tours'][sys.argv[1]]]
 print(', '.join(f"{p['x'] - 3.19:.3f}, {p['y'] - 4.86:.3f}" for p, _ in pts))
 print(', '.join(f"{float(h):.1f}" for _, h in pts))
+print(cpath)
 EOP
 ) || exit 1
-ROUTE=$(echo "$OUT" | sed -n 1p); HEADS=$(echo "$OUT" | sed -n 2p)
+ROUTE=$(echo "$OUT" | sed -n 1p); HEADS=$(echo "$OUT" | sed -n 2p); CPATH=$(echo "$OUT" | sed -n 3p)
 [ "${HEADINGS:-1}" = 0 ] && HEADS=999.0
 DWELL=${DWELL:-1.5}
 mkdir -p ~/maps/logs_$(date +%Y%m%d)
 echo "tour $TOUR from $ZONE yaw $YAW: [$ROUTE] headings [$HEADS] dwell $DWELL s"
+[ "$CPATH" != 0.0 ] && echo "following the planned path: $(echo "$CPATH" | tr ',' '\n' | wc -l | awk '{print int($1/4)}') points (PATH_FOLLOW=0 = stops only)"
 cat > $Y <<EOT
 sar_mission:
   ros__parameters:
@@ -39,6 +55,7 @@ sar_mission:
     yolo_model: /home/nvidia/models/poster_v5_fp16_960.engine
     custom_route: [$ROUTE]
     custom_route_headings: [$HEADS]
+    custom_path: [$CPATH]
     waypoint_dwell_s: $DWELL
     stop_after_route: true
     extra_search: false

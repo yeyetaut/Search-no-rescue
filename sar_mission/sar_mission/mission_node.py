@@ -69,6 +69,8 @@ from sar_mission.depth_scan import (FloorCalibrator, FloorEndCheck, FloorPlane, 
                                     refine_floor_plane, save_floor,
                                     scan_columns, uniform_scan)
 from sar_mission.floor_colour import colour_floor_ranges, floor_mask, nose_on_floor
+from sar_mission.path_follow import (lookahead_target, load_path, nearest_on, passed_point, pursuit_curvature,
+                                     segments, steer_fraction)
 from sar_mission.exit_star import ExitLatch
 from sar_mission.planner import GridPlanner, court_bounded, fill_enclosed, inside_obstacle, lookahead_point, way_out
 from sar_mission.pose_ekf import EKFParams, PoseFusion, apply_correction, compose, correction
@@ -510,6 +512,9 @@ class MissionNode(FastLogMixin, Node):
         self.allow_reverse = P('allow_reverse', False)
         # --- turning circle / 3-point turns (car-like steering can't reach a target inside its circle)
         self.turn_radius = P('turn_radius', 1.5)              # m at max_steer - MEASURE (3 Dec: ~1.5 at 0.2)
+        # radius when reversing at reverse_steer_frac of lock. 10 Dec, fitted to 45 reverses in the day's logs: ~1.3 m
+        # (the code assumed turn_radius / reverse_steer_frac = 2.5 m)
+        self.reverse_turn_radius = P('reverse_turn_radius', 1.3)
         # 9 Dec drive test: reversing at full lock went round in a circle. Reverse with this fraction of max_steer
         # (the arc's radius grows ~1/frac); 1.0 = full lock as before
         self.reverse_steer_frac = min(1.0, max(0.1, P('reverse_steer_frac', 1.0)))
@@ -577,6 +582,30 @@ class MissionNode(FastLogMixin, Node):
         # then stand still this long facing the heading (posters, zone_fix / cone landmarks get still frames); only
         # waypoints with a heading dwell. Replaces the look pause there.
         self.wp_dwell = P('waypoint_dwell_s', 1.5)
+        # path following (10 Dec: smooth tours planned with the turning radius). custom_path = flat
+        # [x, y, heading_deg, stop, ...] in the arena frame, stop = 1 on one point per custom_route waypoint (in order).
+        # Pure pursuit along it, forwards and in reverse (cusps where the direction changes). A blocked / stuck /
+        # off-path leg falls back to A* to that leg's waypoint, and the path resumes from there.
+        self.path_pts = load_path(list(P('custom_path', [0.0])))
+        self.path_segs = segments(self.path_pts) if self.path_pts else []
+        self.path_stop_idx = [i for i, p in enumerate(self.path_pts) if p[3] > 0]
+        self.path_mode = bool(self.path_pts) and len(self.path_stop_idx) == len(self.route)
+        if self.path_pts and not self.path_mode:
+            self.get_logger().warn(f'custom_path has {len(self.path_stop_idx)} stops but custom_route has '
+                                   f'{len(self.route)} waypoints: path following off')
+        self.path_lookahead = P('path_lookahead', 0.45)                 # m, pure pursuit forwards
+        self.path_lookahead_rev = P('path_lookahead_reverse', 0.35)     # m, in reverse
+        self.path_max_offset = P('path_max_offset', 0.6)                # m off the path -> A* for this leg
+        self.path_start_offset = P('path_start_offset', 1.0)            # m allowed until the car first joins the path
+        self.path_stop_tol = P('path_stop_tol', 0.25)                   # m: at a stop
+        self.path_stop_range = P('path_stop_range', 0.35)               # m: depth obstacle this close ahead = blocked
+        self.path_blocked_time = P('path_blocked_time', 1.5)            # s blocked -> A* for this leg
+        self.path_stuck_time = P('path_stuck_time', 5.0)                # s not moving -> A* (+ reverse_startup)
+        self.path_speed = P('path_speed', 0.5)                          # cmd forwards (reverse: reverse_speed)
+        self.path_cusp_pause = P('path_cusp_pause', 0.5)                # s still at a direction change
+        self.path_trim = P('steer_trim', 0.0)
+        self.path_i, self.path_seg, self.path_st, self.path_resume = 0, 0, {}, False
+        self.path_odom_key, self.path_odom, self.path_log_t = None, [], 0.0
         # forward escape (10 Dec run 2, after C1): blocked ahead ('blocked' = best heading < escape_dist) and no room
         # behind -> creep forward at full lock towards the side with room instead of standing still until the
         # waypoint is skipped (2 waypoints skipped in 7 s, pinned by a cone 0.3 m ahead and the wall behind)
@@ -2172,6 +2201,8 @@ class MissionNode(FastLogMixin, Node):
         if self.scan is None or now - self.scan[2] > self.scan_max_age:
             self.get_logger().warn('Depth scan stale - stopping', throttle_duration_sec=2.0)
             return self.send(0.0, 0.0)
+        if self.path_mode and self.state == 'SEARCH' and self.wp_index < len(self.route):
+            return self.follow_path(now)
         if self.wp_index >= len(self.route):
             if self.state == 'EXIT':
                 return self.finish('reached exit zone')
@@ -2376,7 +2407,7 @@ class MissionNode(FastLogMixin, Node):
         room, s = 0.0, 0.0
         while s < dist - 1e-6:
             s = min(dist, s + 0.1)
-            px, py, pyaw = arc_pose(x, y, yaw, self.turn_radius / self.reverse_steer_frac, wheel, -s)
+            px, py, pyaw = arc_pose(x, y, yaw, self.reverse_turn_radius, wheel, -s)
             if not self.rear_point_clear(px - self.car_rear_offset * math.cos(pyaw),
                                          py - self.car_rear_offset * math.sin(pyaw), clearance):
                 break
@@ -2555,7 +2586,7 @@ class MissionNode(FastLogMixin, Node):
             ranges, angles = self.scan_with_walls()
             # just enough arc to turn the rest of the way (forward radius turn_radius, reverse turn_radius/frac)
             fwd = max(0.15, min(self.align_fwd_dist, self.turn_radius * abs(err)))
-            rev = max(0.3, min(self.align_rev_dist, self.turn_radius / self.reverse_steer_frac * abs(err)))
+            rev = max(0.3, min(self.align_rev_dist, self.reverse_turn_radius * abs(err)))
             why = f'Turning to the waypoint heading ({math.degrees(err):+.0f} deg to go)'
             # alternate (a K-turn stays near the waypoint); forward first, and forward only for the last bit
             if (a['last'] != 'fwd' or abs(err) < math.radians(30)) and \
@@ -2578,6 +2609,123 @@ class MissionNode(FastLogMixin, Node):
             return self.send(0.0, 0.0)
         self.aligning = None
         return self.next_waypoint()
+
+    # ------------------------------------------------------------------ path following (custom_path)
+    def seg_of(self, i: int) -> int:
+        """Index of the path segment that point i starts / lies in (at a cusp: the segment leaving it)."""
+        for n, (s0, s1, _) in enumerate(self.path_segs):
+            if s0 <= i < s1:
+                return n
+        return len(self.path_segs) - 1
+
+    def path_points_odom(self):
+        a = self.arena
+        key = (a.ox, a.oy, a.sx, a.sy, a._c, a._s)
+        if key != self.path_odom_key:
+            self.path_odom = [a.arena_to_odom(p[0], p[1]) for p in self.path_pts]
+            self.path_odom_key = key
+        return self.path_odom
+
+    def path_obstacle_ahead(self):
+        """Nearest depth return (m, along the car) in the car's corridor ahead; None = nothing."""
+        r, a = np.asarray(self.scan[0], dtype=float), np.asarray(self.scan[1], dtype=float)
+        if r.size == 0:
+            return None
+        along, side = r * np.cos(a), r * np.sin(a)
+        m = np.isfinite(r) & (r > 0.05) & (along > 0) & (np.abs(side) < self.avoid.half_width)
+        return float(along[m].min()) if m.any() else None
+
+    def path_fallback(self, why: str):
+        self.get_logger().warn(f'Path: {why} - driving to waypoint {self.wp_index} with A* instead; the path '
+                               f'resumes there')
+        self.path_mode, self.path_resume, self.path_st = False, True, {}
+        self.reset_goal_state()
+        self.replan()
+        self.send(0.0, 0.0)
+
+    def follow_path(self, now: float):
+        """One control tick along custom_path (pure pursuit, forwards / reverse, dwell at stops)."""
+        st = self.path_st
+        x, y, yaw = self.pose
+        pos = (x, y)
+        pts = self.path_points_odom()
+        stop_i = self.path_stop_idx[self.wp_index]
+        if 'dwell_until' in st:
+            if now < st['dwell_until']:
+                return self.send(0.0, 0.0)
+            self.path_st = {}
+            self.path_i = stop_i
+            old_dir = self.path_segs[self.path_seg][2]
+            self.path_seg = self.seg_of(stop_i)
+            if self.path_segs[self.path_seg][2] != old_dir:      # the stop is a cusp (the dwell was the pause)
+                self.get_logger().info(f'Path: cusp at point {stop_i}, now '
+                                       f'{"forward" if self.path_segs[self.path_seg][2] > 0 else "reversing"}')
+            self.next_waypoint()
+            return self.send(0.0, 0.0)
+        if now < st.get('cusp_until', 0.0):
+            return self.send(0.0, 0.0)
+        s0, s1, d = self.path_segs[self.path_seg]
+        i, off = nearest_on(pts, pos, max(self.path_i, s0), min(s1, max(self.path_i, s0) + 12))
+        self.path_i = i
+        if st.get('joining', True) and off <= self.path_max_offset:
+            st['joining'] = False
+        limit = self.path_start_offset if st.get('joining', True) else self.path_max_offset
+        if off > limit:
+            return self.path_fallback(f'{off:.2f} m off the path')
+        if now - self.wp_start > self.wp_timeout:
+            return self.path_fallback(f'waypoint {self.wp_index} timed out')
+        # the stop: close to it, or driven past it within its segment (or its segment already left behind)
+        if stop_i < s0 or (stop_i <= s1 and (
+                (math.dist(pts[stop_i], pos) < self.path_stop_tol and i >= stop_i - 2)
+                or (i >= stop_i and passed_point(pos, yaw, d, pts[stop_i])))):
+            _, _, ayaw = self.arena_pose()
+            self.get_logger().info(
+                f'Reached waypoint {self.wp_index} on the path (point {stop_i}, '
+                f'{math.dist(pts[stop_i], pos):.2f} m off, facing {math.degrees(ayaw):+.0f} deg, planned '
+                f'{math.degrees(self.path_pts[stop_i][2]):+.0f})')
+            self.get_logger().info(f'dwell at waypoint {self.wp_index} ({self.wp_dwell:.1f} s, facing '
+                                   f'{math.degrees(ayaw):+.0f} deg)')
+            self.path_st = {'dwell_until': now + max(0.0, self.wp_dwell)}
+            return self.send(0.0, 0.0)
+        # end of this segment: on to the next (a cusp = stop, change direction)
+        if i >= s1 - 1 and (math.dist(pts[s1], pos) < 0.15 or passed_point(pos, yaw, d, pts[s1])):
+            if self.path_seg + 1 >= len(self.path_segs):
+                return self.path_fallback('path ended before the waypoint')
+            self.path_seg += 1
+            self.path_i = s1
+            nd = self.path_segs[self.path_seg][2]
+            st.pop('still_since', None)
+            st.pop('blocked_since', None)
+            if nd != d:
+                st['cusp_until'] = now + self.path_cusp_pause + (self.reverse_startup * 0.5 if nd < 0 else 0.0)
+                self.get_logger().info(f'Path: cusp at point {s1}, now {"forward" if nd > 0 else "reversing"}')
+            return self.send(0.0, 0.0)
+        if d > 0:
+            ahead = self.path_obstacle_ahead()
+            if ahead is not None and ahead < self.path_stop_range:
+                st.setdefault('blocked_since', now)
+                st.pop('still_since', None)
+                if now - st['blocked_since'] > self.path_blocked_time:
+                    return self.path_fallback(f'blocked {ahead:.2f} m ahead')
+                return self.send(0.0, 0.0)
+        st.pop('blocked_since', None)
+        if self.speed_est < self.still_speed:
+            st.setdefault('still_since', now)
+            if now - st['still_since'] > self.path_stuck_time + (self.reverse_startup if d < 0 else 0.0):
+                return self.path_fallback('not moving')
+        else:
+            st.pop('still_since', None)
+        tgt, _ = lookahead_target(pts, pos, i, s1, self.path_lookahead if d > 0 else self.path_lookahead_rev)
+        k = pursuit_curvature(pos, yaw, d, tgt)
+        f = steer_fraction(k, d, self.turn_radius, self.reverse_turn_radius, self.reverse_steer_frac)
+        steer = f * self.avoid.max_steer + self.path_trim
+        v = self.path_speed if d > 0 else -self.reverse_speed
+        if now - self.path_log_t > 2.0:
+            self.path_log_t = now
+            self.get_logger().info(f'path: seg {self.path_seg} {"fwd" if d > 0 else "rev"} point {i}/{s1}, '
+                                   f'{off:.2f} m off, curvature {k:+.2f} -> steer {steer:+.3f}, v {v:+.2f}, '
+                                   f'speed {self.speed_est:.2f} m/s')
+        self.send(v, steer)
 
     def check_relocalised(self):
         """The driving pose jumped (AMCL / landmark correction): the 3-point turns, blocked reverses etc. spent
@@ -2626,6 +2774,12 @@ class MissionNode(FastLogMixin, Node):
             self.start_pause(time.monotonic())
         self.wp_index += 1
         self.reset_goal_state()
+        if self.path_resume and self.state == 'SEARCH' and 0 < self.wp_index < len(self.route):
+            # an A* leg reached (or skipped) its waypoint: back on the path from that stop
+            self.path_resume, self.path_mode, self.path_st = False, True, {'joining': True}
+            self.path_i = self.path_stop_idx[self.wp_index - 1]
+            self.path_seg = self.seg_of(self.path_i)
+            self.get_logger().info(f'Path: resuming at stop {self.wp_index - 1} (point {self.path_i})')
         self.maybe_replan_live_coverage()
         self.relocate_route_waypoints()
         self.replan()
