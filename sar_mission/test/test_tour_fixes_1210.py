@@ -241,3 +241,27 @@ def test_shuffle_reverses_with_less_bumper_clearance():
     n.pose = (2.0, 1.42 - 0.45 + 0.0, -_m.pi / 2)        # facing -y, bumper at y 1.42: 0.28 m from the box
     assert M.reverse_room(n, 1, 0.2) == 0.0               # normal clearance: not even 0.1 m
     assert M.reverse_room(n, 1, 0.2, 0.12) >= 0.1         # shuffle clearance: some room
+
+
+def test_relocalising_gives_the_waypoint_manoeuvres_back():
+    """route_yellow_135558: all 3 three-point turns at waypoint 1 were spent while AMCL was 1.7 m off; after the
+    correction (goal behind the car) none were left. A pose jump now resets them and drops the plan."""
+    n = driving_node()
+    n.reloc_dist, n.reloc_yaw, n.reloc_ref, n.wp_index = 0.6, math.radians(35), None, 1
+    n.pose = (2.04, -0.91, math.radians(129))
+    n.check_relocalised()
+    n.reverse_turns_used, n.blocked_reverses, n.shuffles, n.plan = 3, 2, 4, ['old path']
+    n.blind_reverses = n.forward_escapes = 1
+    n.blocked_since = n.progress_ref = 1.0
+    n.pose = (2.06, -0.90, math.radians(131))          # normal driving: nothing reset
+    n.check_relocalised()
+    assert n.reverse_turns_used == 3 and n.plan == ['old path']
+    n.pose = (0.11, -2.17, math.radians(-113))         # the AMCL correction
+    n.check_relocalised()
+    assert (n.reverse_turns_used, n.blocked_reverses, n.shuffles, n.blind_reverses, n.forward_escapes) == (0,) * 5
+    assert n.plan is None and n.progress_ref is None and n.blocked_since is None
+    assert any('relocalised' in m for _, m in n.log.lines)
+    n.reverse_turns_used = 2
+    n.pose = (0.11, -2.17, math.radians(-60))          # a 53 deg yaw-only jump counts too
+    n.check_relocalised()
+    assert n.reverse_turns_used == 0

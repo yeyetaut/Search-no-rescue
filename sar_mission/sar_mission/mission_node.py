@@ -375,6 +375,10 @@ class MissionNode(FastLogMixin, Node):
         self.floor_refit = P('floor_refit', True)                  # keep re-fitting while the car stands still
         self.pose_jump_stop = P('pose_jump_stop', 0.0)    # m in one 0.1 s tick = tracking lost: stop (0 = off)
         self.jump_ref = None
+        # the driving pose jumping this far in one control tick = relocalised: give the waypoint's manoeuvres back
+        self.reloc_dist = P('relocalise_reset_dist', 0.6)                     # m (0 = off)
+        self.reloc_yaw = math.radians(P('relocalise_reset_yaw_deg', 35.0))
+        self.reloc_ref = None
         self.odom_jump = None         # set by on_odom when the ZED odometry jumps
         # pose EKF (pose_ekf.py): ZED odometry steps + ZED gyro + RTAB-Map's corrections.
         #   off:    not run
@@ -1939,6 +1943,7 @@ class MissionNode(FastLogMixin, Node):
                         f'(camera against a wall?), stopping (pose_jump_stop)')
             return
         self.update_speed_estimate()
+        self.check_relocalised()
         if self.t0 is not None and self.pose is not None and (
                 not self.trail or math.dist(self.trail[-1], self.pose[:2]) > 0.2):
             self.trail.append((float(self.pose[0]), float(self.pose[1])))
@@ -2573,6 +2578,29 @@ class MissionNode(FastLogMixin, Node):
             return self.send(0.0, 0.0)
         self.aligning = None
         return self.next_waypoint()
+
+    def check_relocalised(self):
+        """The driving pose jumped (AMCL / landmark correction): the 3-point turns, blocked reverses etc. spent
+        at this waypoint were spent on the wrong pose, so give them back and re-plan. route_yellow_135558: three
+        3-point turns were used up while AMCL was 1.7 m off; after the (right) correction the goal was behind
+        the car, but with none left it drove a forward arc away from it and got wedged in a corner."""
+        prev, self.reloc_ref = self.reloc_ref, self.pose
+        if self.reloc_dist <= 0 or prev is None or self.pose is None or self.state not in ('SEARCH', 'EXIT'):
+            return
+        d = math.dist(prev[:2], self.pose[:2])
+        dyaw = abs(wrap_angle(self.pose[2] - prev[2]))
+        if d < self.reloc_dist and dyaw < self.reloc_yaw:
+            return
+        self.get_logger().info(f'Pose jumped {d:.2f} m, {math.degrees(dyaw):.0f} deg (relocalised): re-planning, '
+                               f'the manoeuvres at waypoint {self.wp_index} start again')
+        self.reverse_turns_used = 0
+        self.blocked_reverses = 0
+        self.blind_reverses = 0
+        self.forward_escapes = 0
+        self.shuffles = 0
+        self.blocked_since = None
+        self.progress_ref = None
+        self.plan = None
 
     def reset_goal_state(self):
         """A new goal at the current waypoint index (next waypoint, or the route changed): forget the old path

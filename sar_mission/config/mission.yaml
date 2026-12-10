@@ -292,6 +292,8 @@ sar_mission:
     shuffle_dist: 0.2
     shuffle_min_room: 0.1             # shuffle needs only this much room behind (map)
     shuffle_rear_clearance: 0.12      # ... with the bumper this far from walls / boxes (normal reverses 0.25). 10 Dec
+    relocalise_reset_dist: 0.6        # the driving pose jumps this far (m) or relocalise_reset_yaw_deg in one tick
+    relocalise_reset_yaw_deg: 35.0    # -> re-plan and reset the waypoint's 3-point turns / reverses (0 = off). 10 Dec
                                       # smooth_yellow: bumper 0.28 m from a box, nose on a standee: 0.25 refused all
     stuck_skip_min_move: 0.3          # a second stuck-skip needs the car to have moved this far ...
     wedged_skip_interval: 20.0        # ... or this long since the last one (run 5: 7 skips in 20 s)
