@@ -1,8 +1,9 @@
 # CLAUDE.md: SAR car project (50.047 Mobile Robotics, team search-and-rescue challenge)
 
 ## How to work with the car (read first)
-**Running tours / competition runs:** follow `docs/run-sheet-2026-12-10/README.md` (start, watch, stop, deploy,
-today's results and open issues).
+**Competition day (11 Dec):** follow `docs/run-sheet-2026-12-11/README.md` (preflight, exit-dock warm-up,
+`start_scored.sh`, watch, stop, after the run, tuning, known risks). The 10 Dec sheet
+(`docs/run-sheet-2026-12-10/README.md`) has the earlier run history.
 
 Every ssh round trip over the phone hotspot is slow (2–20 s), and the user is waiting at the arena. So:
 - **Think before touching the car.** Work out everything you need first, then get it in ONE ssh call.
@@ -62,7 +63,10 @@ Every ssh round trip over the phone hotspot is slow (2–20 s), and the user is 
 | ZED2 | `~/maps/start_zed.sh` | `config/zed_mapping.yaml`; depth ~11 Hz, odom ~14 Hz |
 | mapping | `~/maps/start_map_remap3.sh <db> [fresh_db]` | `live_slam`, `odom_source:=ekf closure_max_error:=8` |
 | localisation | `~/maps/start_loc.sh <db copy> ["x y z r p yaw"]` | `live_slam localization:=true`, no mission node |
-| **competition run** | `~/maps/start_run.sh <zone> [yaw_deg]` | drives! Needs "go". As the goal drives: AMCL + fusion + YOLO v5; env START_X/START_Y, ANSWER_X/Y/YAW |
+| **scored run (11 Dec)** | `~/maps/start_scored.sh <zone> [yaw_deg]` | drives! Needs "go". The short tour + exit with the competition time limits; env TIME_AVAILABLE. See the 11 Dec run sheet |
+| exit dock test | `~/maps/start_exit_test.sh <zone> <exit colour> [yaw] [m1\|m2]` | drives! Needs "go". Warm-up only |
+| preflight | `bash ~/maps/preflight.sh` | read-only PASS/WARN/FAIL table |
+| full mission (fallback) | `~/maps/start_run.sh <zone> [yaw_deg]` | drives! Needs "go". Coverage route + time budget; not driven with the 10 Dec code; env START_X/START_Y, TIME_AVAILABLE |
 | AMCL (scan map) | `~/maps/start_amcl_main.sh [x y yaw_deg off\|log\|reset]` | `png_map.launch.py` on `~/maps/court_ply.yaml`, mission node in WAIT (`drive:=false`), `zone_fix`; AMCL respawns, `zone_fix` revives it |
 | pose EKF (standalone) | `~/maps/start_ekf.sh` | `/ekf/odom` (ZED + gyro); the mission node runs the same filter itself (`pose_ekf: shadow`) with AMCL's corrections as gated fixes |
 | live map | `~/premap/live_view.py <launch log>` with `LIVE_ODOM=/ekf/odom` | writes `~/maps/live_map.png`; Mac: `tools/mapping/pull_map.sh <ip>` + `live_map.html` |
@@ -82,9 +86,11 @@ Every ssh round trip over the phone hotspot is slow (2–20 s), and the user is 
   `~/sar_mission_backups/before_<commit or what>_<time>`.
   - The old overlay `~/amcl_ws` (Sakura's branch copy) is obsolete: don't source it.
   - After a reboot nothing runs (start the ZED etc. again).
-- **Defaults as of 9 Dec:**
+- **Defaults as of 10 Dec night (f860efb):**
   - detector YOLO v5 TensorRT (`/home/nvidia/models/poster_v5_fp16_960.engine`); the matcher is the fallback.
-  - `pose_ekf: shadow` (the car drives on AMCL); `amcl_reset_from_ekf: false` in runs.
+  - `pose_ekf: drive` (the car drives on the EKF); `amcl_reset_from_ekf: true` in the run scripts.
+  - `exit_vote: majority`; exit dock on (`exit_dock_dist 1.2`); answers in the judges' frame (`answer_frame:
+    court_corner`, `CLASS, x_cm, y_cm`).
   - `steer_trim −0.07` (the I term starts there); `impact_min_jolt 9`; AMCL `alpha1 0.1`.
 - **Car-only scripts (not in git):** `~/maps/start_goto.sh gx gy [sx sy syaw]` (drive to one goal and stop; drive
   tests, needs "go"), `car_control.launch.py`'s reverse throttle (backup `.bak_20261209`).
