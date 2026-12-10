@@ -1,0 +1,19 @@
+# Short coverage tours: original 7 vantage points + M1/M2 (either side of the long middle bar)
+# (assumes ~70 deg camera FOV, faces seen within 3 m). Units: metres, degrees.
+# Frame: map, origin = bottom-left court corner. heading: 0 = +x, 90 = +y, CCW.
+vantage_points:
+  C1: {x: 1.90, y: 9.14, heading: -90}   # sees c3, c5, r3, r5
+  C4: {x: 3.34, y: 6.52, heading: -45}   # sees c12, r12
+  C6: {x: 0.56, y: 4.52, heading: 0}   # sees c13, c15, r11, r13
+  C8: {x: 2.67, y: 1.02, heading: 85}   # sees c17, c21, r26, r30
+  C10: {x: 5.68, y: 1.60, heading: 85}   # sees c16, c18, r17, r27
+  R1: {x: 5.48, y: 9.05, heading: -100}   # sees c4, c7, r4, r6
+  N1: {x: 0.50, y: 6.70, heading: -45}   # sees c11, r10, r11, r13
+  M1: {x: 2.13, y: 3.99, heading: 100}   # sees c11, r10, r11
+  M2: {x: 5.87, y: 5.92, heading: 170}   # sees c12, c7, r11, r12, r6
+
+tours:   # visit order; plan collision-free paths between points (e.g. Nav2 / Hybrid-A*)
+  red: [C8, C10, M1, C6, N1, C1, C4, M2, R1]   # ~26.2 m shortest path
+  green: [C1, R1, M2, C4, N1, C6, M1, C8, C10]   # ~24.6 m shortest path
+  blue: [M2, R1, C1, C4, N1, C6, M1, C8, C10]   # ~24.6 m shortest path
+  yellow: [C10, C8, M1, C6, N1, C1, C4, M2, R1]   # ~23.2 m shortest path

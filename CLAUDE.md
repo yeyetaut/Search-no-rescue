@@ -1,6 +1,9 @@
 # CLAUDE.md: SAR car project (50.047 Mobile Robotics, team search-and-rescue challenge)
 
 ## How to work with the car (read first)
+**Running tours / competition runs:** follow `docs/run-sheet-2026-12-10/README.md` (start, watch, stop, deploy,
+today's results and open issues).
+
 Every ssh round trip over the phone hotspot is slow (2–20 s), and the user is waiting at the arena. So:
 - **Think before touching the car.** Work out everything you need first, then get it in ONE ssh call.
   - For general state: `ssh car 'bash -s' < tools/car_status.sh` (~20 s). It reports processes, maps,
