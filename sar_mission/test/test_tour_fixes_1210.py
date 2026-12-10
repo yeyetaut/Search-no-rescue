@@ -35,6 +35,8 @@ def driving_node(ranges=None, room=1.0):
     n.align_fwd_dist = n.align_rev_dist = 0.35
     n.forward_escape, n.forward_escape_dist, n.forward_arc_margin, n.max_forward_escapes = True, 0.35, 0.2, 2
     n.forward_escapes, n.forward_seg, n.aligning, n.reversing = 0, None, None, None
+    n.shuffles, n.max_shuffles, n.shuffle_dist, n.shuffle_min_room = 0, 8, 0.2, 0.1
+    n.last_stuck_skip, n.stuck_skip_min_move, n.wedged_skip_interval = None, 0.3, 20.0
     n.reverse_startup, n.reverse_speed, n.reverse_coast, n.reverse_max_step = 3.0, 0.3, 0.0, 0.25
     n.allow_reverse = True
     n.reverse_room = lambda wheel, d: min(d, room)
@@ -180,6 +182,7 @@ def relocating_node(pl, route, headings, pose=(0.0, 0.0, 0.0)):
     n.replanned = []
     n.replan = lambda: n.replanned.append(1)
     n.plan_busy = False
+    n.aligning, n.wp_radius = None, 0.5
     return n
 
 
@@ -208,3 +211,16 @@ def test_free_waypoints_and_other_states_are_left_alone():
     n.state = 'EXIT'                                                    # exit zone centres are never moved
     M.relocate_route_waypoints(n)
     assert n.route == [(0.0, 1.0)]
+
+
+def test_reached_waypoint_is_not_moved_while_turning_or_dwelling_on_it():
+    # 10 Dec run 6: C1 moved 0.10 m mid-turn -> 'No path to waypoint 5' from 0.1 m away
+    r1, other = (2.29, 4.19), (-1.29, 4.28)
+    pl = court_planner(standees=[(2.0, 3.9)])
+    n = relocating_node(pl, [r1, other], {r1: 0.0, other: 0.0}, pose=(2.29, 4.1, 0.0))
+    M.relocate_route_waypoints(n)
+    assert n.route[0] == r1 and n.plan == ('old',)                      # reached: left alone
+    n = relocating_node(pl, [r1, other], {r1: 0.0, other: 0.0}, pose=(1.0, 0.0, 0.0))
+    n.aligning = dict(target=0.0)
+    M.relocate_route_waypoints(n)
+    assert n.route[0] == r1                                             # turning to its heading: left alone

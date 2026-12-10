@@ -139,6 +139,38 @@ def occupied_lookup(msg, threshold: int = 50):
     return occupied
 
 
+def stuck_skip_allowed(last_skip, here, now: float, min_move: float = 0.3, interval: float = 20.0) -> bool:
+    """A stuck-skip is allowed unless the last one was from (about) here less than `interval` s ago: skipping
+    waypoints doesn't move a wedged car (10 Dec run 5: 7 skips in 20 s, standing still). last_skip = (t, x, y)."""
+    if last_skip is None:
+        return True
+    t, x, y = last_skip
+    return math.hypot(here[0] - x, here[1] - y) >= min_move or now - t >= interval
+
+
+def standee_discs(points, merge_dist: float = 0.6, clearance=None, wall_skip: float = 0.3) -> tuple:
+    """A* standee centres from poster target positions (map frame): points within merge_dist of a cluster join
+    it (the cluster centre is the mean); clusters within wall_skip of a wall / box (clearance(x, y) in m on the
+    static map) are dropped, the map already blocks them. Rounded to 0.1 m, sorted (stable for change checks)."""
+    clusters = []                                    # [sum_x, sum_y, n]
+    for x, y in points:
+        for c in clusters:
+            if math.hypot(x - c[0] / c[2], y - c[1] / c[2]) <= merge_dist:
+                c[0] += x
+                c[1] += y
+                c[2] += 1
+                break
+        else:
+            clusters.append([x, y, 1])
+    out = set()
+    for sx, sy, n in clusters:
+        cx, cy = sx / n, sy / n
+        if clearance is not None and wall_skip > 0 and clearance(cx, cy) < wall_skip:
+            continue
+        out.add((round(cx, 1), round(cy, 1)))
+    return tuple(sorted(out))
+
+
 def clearance_lookup(msg, threshold: int = 50):
     """clearance(x, y): metres from (x, y) to the nearest wall / obstacle cell on an OccupancyGrid message (holes
     filled as occupied_lookup), 0 inside one; outside the grid 0. For the reverse check (9 Dec: the old 0.1 m cell
@@ -517,6 +549,12 @@ class MissionNode(FastLogMixin, Node):
         # 9 Dec drive test: standees aren't in the pre-built map and the car drove into one. Recognised posters
         # (confirmed targets) block A* as a disc of this radius (+ inflation_radius); 0 = off
         self.standee_block_radius = P('standee_block_radius', 0.3)
+        # 10 Dec run 5: one disc per poster target ringed the car with 7 discs around the middle bar (the same
+        # standee seen from several spots, + posters on walls / boxes): no A* path anywhere. Targets closer than
+        # standee_merge_dist become one disc; targets this close to a wall / box of the static map are skipped
+        # (already blocked there)
+        self.standee_merge_dist = P('standee_merge_dist', 0.6)
+        self.standee_wall_skip = P('standee_wall_skip', 0.3)
         self.planner_standees = ()                            # the standee positions the current planner blocks
         self.impact_reverse_dist = P('impact_reverse_dist', 0.8)
         # 5 Dec: a stop only counts as an impact with a jolt on the IMU. 4 Dec the car 'hit' things it never
@@ -542,6 +580,16 @@ class MissionNode(FastLogMixin, Node):
         self.forward_escape_dist = P('forward_escape_dist', 0.35)       # m per escape arc
         self.forward_arc_margin = P('forward_arc_margin', 0.2)          # m of arc that must stay clear beyond it
         self.max_forward_escapes = P('max_forward_escapes_per_waypoint', 2)
+        # 10 Dec run 5 (wedged between a wall and a box): short 'shuffle' reverses down to shuffle_min_room when the
+        # normal 0.3 m reverse and the forward escape are refused; and no second stuck-skip until the car has moved
+        # stuck_skip_min_move since the last one or wedged_skip_interval s have passed (7 skips in 20 s, standing)
+        self.max_shuffles = P('max_shuffles_per_waypoint', 8)
+        self.shuffle_dist = P('shuffle_dist', 0.2)
+        self.shuffle_min_room = P('shuffle_min_room', 0.1)
+        self.stuck_skip_min_move = P('stuck_skip_min_move', 0.3)
+        self.wedged_skip_interval = P('wedged_skip_interval', 20.0)
+        self.last_stuck_skip = None   # (t, x, y) odom at the last stuck-skip
+        self.shuffles = 0             # wedged shuffles at the current waypoint
         # search waypoints blocked / cut off on the A* map move to the nearest reachable free cell (0 = off)
         self.wp_relocate_max = P('waypoint_relocate_max', 1.0)
         self.car_rear_offset = P('car_rear_offset', 0.45)     # camera -> rear bumper (m) - MEASURE
@@ -792,6 +840,11 @@ class MissionNode(FastLogMixin, Node):
         moved_current = False
         for i in range(self.wp_index, len(self.route)):
             w = self.route[i]
+            if i == self.wp_index and (self.aligning is not None or (
+                    self.pose is not None and math.dist(self.arena_pose()[:2], w) <= self.wp_radius)):
+                # reached (turning to its heading / dwelling): moving it now made it a new goal (10 Dec run 6:
+                # C1 moved 0.10 m mid-turn -> 'No path to waypoint 5' from 0.1 m away)
+                continue
             c = pl.to_cell(self.arena.arena_to_odom(*w))
             if pl.inside(c) and ok[c]:
                 continue
@@ -946,9 +999,9 @@ class MissionNode(FastLogMixin, Node):
         if self.standee_block_radius <= 0:
             return ()
         with self.registry_lock:
-            pts = {(round(float(t.map_x), 1), round(float(t.map_y), 1)) for t in self.registry.targets
-                   if t.n_obs >= self.registry.min_obs and t.map_x is not None}
-        return tuple(sorted(pts))
+            raw = [(float(t.map_x), float(t.map_y)) for t in self.registry.targets
+                   if t.n_obs >= self.registry.min_obs and t.map_x is not None]
+        return standee_discs(raw, self.standee_merge_dist, self.map_clearance, self.standee_wall_skip)
 
     def refresh_planner_standees(self):
         """Rebuild the planner when the recognised standees changed (called with the 2 s report)."""
@@ -2315,12 +2368,14 @@ class MissionNode(FastLogMixin, Node):
             room = s
         return room
 
-    def start_reverse(self, now: float, wheel: int, side: int, dist: float, why: str, blind: bool = False) -> bool:
+    def start_reverse(self, now: float, wheel: int, side: int, dist: float, why: str, blind: bool = False,
+                      min_room: float = 0.3) -> bool:
         """Reverse at full lock `wheel` (+1 left) for up to dist m; side != 0 = 3-point turn towards that
         side (ends early once a forward turn reaches the target). False if there's no room behind.
-        blind: skip the map's room check (the pose is untrusted; see blind_reverse_allowed)."""
+        blind: skip the map's room check (the pose is untrusted; see blind_reverse_allowed).
+        min_room: the least room worth reversing (0.3; the wedged shuffle goes down to shuffle_min_room)."""
         room = dist if blind else self.reverse_room(wheel, dist)
-        if room < 0.3:
+        if room < min_room - 1e-6:
             self.get_logger().warn(f'{why}, but no room to reverse ({room:.1f} m clear behind)',
                                    throttle_duration_sec=3.0)
             return False
@@ -2514,6 +2569,7 @@ class MissionNode(FastLogMixin, Node):
         self.blocked_reverses = 0
         self.blind_reverses = 0
         self.forward_escapes = 0
+        self.shuffles = 0
         self.forward_seg = None
         self.aligning = None
         self.blocked_since = None
@@ -2564,14 +2620,29 @@ class MissionNode(FastLogMixin, Node):
                   and self.start_forward_arc(now, ranges, angles, self.escape_side(bearing, ranges, angles),
                                              self.forward_escape_dist, 'Stuck, no room behind: forward escape')):
                 self.forward_escapes += 1
+            elif self.allow_reverse and self.shuffles < self.max_shuffles and any(
+                    self.start_reverse(now, w, 0, self.shuffle_dist, 'Stuck, wedged: shuffle',
+                                       min_room=self.shuffle_min_room) for w in (wheel, -wheel)):
+                # 10 Dec run 5: wedged between the left wall and a box, both the 0.3 m reverse and the forward
+                # escape were refused and 7 waypoints were skipped in 20 s without the car moving. Short reverses
+                # (whatever room there is, >= shuffle_min_room) + the next forward arc turn it a few degrees each
+                self.shuffles += 1
             else:
                 if final_exit:
                     # skipping the last exit waypoint would end the mission wherever the car is
                     self.get_logger().warn('Stuck short of the exit zone, no room to reverse - still trying',
                                            throttle_duration_sec=2.0)
                     self.send(0.0, 0.0)             # stop pushing (a bump costs a point); try again next tick
+                elif not stuck_skip_allowed(self.last_stuck_skip, self.odom_xy(), now, self.stuck_skip_min_move,
+                                            self.wedged_skip_interval):
+                    # skipping changes nothing while the car can't move: hold, and keep trying the shuffle
+                    self.get_logger().warn('Stuck and wedged (has not moved since the last skip) - holding, not '
+                                           'skipping', throttle_duration_sec=3.0)
+                    self.send(0.0, 0.0)
+                    self.shuffles = max(0, self.max_shuffles - 1)   # one more shuffle try next time
                 else:
                     self.get_logger().warn('Stuck (no progress) - skipping waypoint')
+                    self.last_stuck_skip = (now, *self.odom_xy())
                     self.next_waypoint(skipped='stuck')
             return True
         return False

@@ -107,6 +107,8 @@ sar_mission:
     map_topic: /map
     inflation_radius: 0.4        # car half-width + margin (m). 9 Dec: 0.4 (was 0.35; 0.5 closes the green-start corridor)
     standee_block_radius: 0.2    # recognised standees (not in the map) block A* this far (+ inflation); 0 = off
+    standee_merge_dist: 0.6     # standees closer than this become one disc (run 5: 11 discs ringed the car)
+    standee_wall_skip: 0.3      # standee discs this close to a wall/box are dropped (A* already avoids it)
     unknown_cost: 3.0            # A* cost of an unmapped cell (mapped free cell = 1)
     plan_resolution: 0.1
     replan_period: 1.0
@@ -286,6 +288,11 @@ sar_mission:
     forward_escape_dist: 0.35    # m per escape arc
     forward_arc_margin: 0.2      # m of the arc that must stay free beyond the move
     max_forward_escapes_per_waypoint: 2
+    max_shuffles_per_waypoint: 8     # wedged (reverse + forward escape refused): short reverses either way
+    shuffle_dist: 0.2
+    shuffle_min_room: 0.1             # shuffle needs only this much room behind (map)
+    stuck_skip_min_move: 0.3          # a second stuck-skip needs the car to have moved this far ...
+    wedged_skip_interval: 20.0        # ... or this long since the last one (run 5: 7 skips in 20 s)
     car_rear_offset: 0.45        # m from the camera back to the rear bumper - MEASURE
     rear_clearance: 0.25         # no wall / map obstacle this close to the bumper while reversing (no rear camera)
 
