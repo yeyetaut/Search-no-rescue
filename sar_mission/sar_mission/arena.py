@@ -151,6 +151,26 @@ def to_local(origin: Pose, x: float, y: float) -> Point:
     return c * dx + s * dy, -s * dx + c * dy
 
 
+def judges_xy(ax: float, ay: float, court_w: float, court_l: float, inset: float = None) -> Point:
+    """Arena frame (court centre, metres) -> the judges' answer frame (metres): origin at the RED corner (where the
+    red mat's corner meets the two walls), +x along the short edge towards yellow, +y along the long edge towards
+    green. Same axes as ours (red is at -x/-y), so it is a shift by half the court (11 Dec 2026 instructions:
+    yellow corner (638, 0) cm, green (0, 972), blue (638, 972)).
+    inset: clamp into the court, this far inside the walls. Every standee is inside, so an answer off the court
+    (depth overshoot onto the wall behind a standee: 10 Dec 16:12 had THREAT at x 6.93 m) only gets closer to all
+    of them when moved to the nearest point inside (projection onto a convex set)."""
+    x, y = ax + court_w / 2.0, ay + court_l / 2.0
+    if inset is not None:
+        x = min(max(x, inset), court_w - inset)
+        y = min(max(y, inset), court_l - inset)
+    return x, y
+
+
+def answer_line(cls: str, x_m: float, y_m: float) -> str:
+    """One judged answer line, 'CLASS, x, y' with x and y in whole centimetres (judges' format: 'INJURED, 24, 37')."""
+    return f'{cls}, {int(round(x_m * 100.0))}, {int(round(y_m * 100.0))}'
+
+
 class ArenaFrame:
     """Converts between the robot's odometry/map frame and the arena frame.
 

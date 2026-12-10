@@ -10,7 +10,10 @@ source /opt/ros/foxy/setup.bash; source ~/ros2_ws/install/setup.bash; source ~/t
 #   setsid process group), never single nodes: 10 Dec a SIGINT / Ctrl-C reached only map_server, AMCL and the
 #   lifecycle manager and left the mission driving with no map (twice).
 # Optional env: START_X / START_Y (the camera's real start position, arena frame, m; default = the zone centre),
-#   ANSWER_X / ANSWER_Y / ANSWER_YAW (the judges' world frame for the answer file; default 0 0 0).
+#   ANSWER_X / ANSWER_Y / ANSWER_YAW: only for answer_frame: start. Since 11 Dec the default answer_frame is
+#   court_corner: ~/sar_reports/answers.csv = 'CLASS, x_cm, y_cm', origin the red corner, x to yellow, y to green.
+#   TIME_AVAILABLE: s of the 13-min session left at this launch (default 600); after a restart give the real rest.
+#   DON'T relaunch anything after the scored run: each launch moves answers.csv aside and starts an empty one.
 ZONE=${1:?start zone: green|blue|yellow|red}; YAW=${2:-999.0}
 Y=$HOME/maps/run_params.yaml
 cat > $Y <<EOT
@@ -22,6 +25,7 @@ sar_mission:
     amcl_reset_from_ekf: true     # 10 Dec 16:20 (user OK): re-seed a wrong AMCL from the sure EKF (r14yellow_161212)
     amcl_reset_inside_obstacle: true
     impact_min_jolt: 9.0
+    time_available: ${TIME_AVAILABLE:-600.0}   # s of the session left (restart: TIME_AVAILABLE=420 ...); png_map.launch.py has no such arg
 EOT
 mkdir -p ~/maps/logs_$(date +%Y%m%d)
 echo "params: $Y; zone $ZONE yaw $YAW start (${START_X:-999.0}, ${START_Y:-999.0}) answer (${ANSWER_X:-0.0}, ${ANSWER_Y:-0.0}, ${ANSWER_YAW:-0.0})"

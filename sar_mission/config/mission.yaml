@@ -393,11 +393,14 @@ sar_mission:
     # ---------------- output
     cmd_vel_topic: /cmd_vel
     report_dir: ~/sar_reports
-    # Judged answer file: 'x, y, CLASS' per line, most-seen first, at most num_targets lines. Each launch starts
-    # an empty one (the previous file is kept as answers_<time>.csv). Positions are in the judges' world frame: give the car's start position and
-    # heading in that frame at launch (answer_start_x:=... answer_start_y:=... answer_start_yaw_deg:=...).
-    # Defaults 0/0/0 = the car's own start frame (x forward, y left).
+    # Judged answer file: 'CLASS, x, y' per line (e.g. 'INJURED, 24, 37'), x and y in whole cm, most-seen first, at
+    # most num_targets lines. Each launch starts an empty one (the previous file is kept as answers_<time>.csv).
+    # answer_frame court_corner (judges' frame, 11 Dec): origin at the RED corner where the mat corner meets the two
+    # walls, +x along the short edge to yellow (638, 0), +y along the long edge to green (0, 972); blue (638, 972).
+    # = arena frame + (court_size / 2). answer_frame start = the old chain via the start pose + answer_start_*.
     answer_file: ~/sar_reports/answers.csv
+    answer_frame: court_corner
+    answer_court_inset: 0.05     # court_corner: answers off the court (depth overshoot) clamped 5 cm inside the walls
     answer_start_x: 0.0
     answer_start_y: 0.0
     answer_start_yaw_deg: 0.0

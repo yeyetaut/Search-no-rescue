@@ -55,7 +55,7 @@ from sar_mission.arena import (car_inside_zone, revisit_points,
                                ArenaFrame, court_occupancy, court_wall_ranges, default_ring, exit_route, in_court,
                                in_target_area, overlay_occupied,
                                keep_route_off_wall, search_route, away_from_wall, to_local, wall_insets_for, wrap_angle, zone_centers,
-                               zone_wh)
+                               zone_wh, judges_xy, answer_line)
 from sar_mission.avoidance import (blind_reverse_allowed, blocked_turn_side, obstacle_ranges, JoltMeter,
                                    StallDetector, AvoidParams,
                                    HeadingPID,
@@ -340,6 +340,11 @@ class MissionNode(FastLogMixin, Node):
         self.answer_start = (float(P('answer_start_x', 0.0)), float(P('answer_start_y', 0.0)),
                              math.radians(float(P('answer_start_yaw_deg', 0.0))))
         self.answer_frame = ArenaFrame(self.answer_start[:2], self.answer_start[2])
+        # 'court_corner' (default, judges' 11 Dec format): origin at the red corner, x towards yellow, y towards green,
+        # straight from the (arena) map position, so no answer_start_* is needed. 'start': the old chain through the
+        # car's start pose and answer_start_*.
+        self.answer_frame_mode = str(P('answer_frame', 'court_corner'))
+        self.answer_court_inset = float(P('answer_court_inset', 0.05))   # court_corner: answers clamped this far inside
         self.start_pose = None        # car pose (odom/map frame) when it first moved
         self.fallback_exit_color = P('fallback_exit_color', '')
         # --- perception
@@ -2289,9 +2294,7 @@ class MissionNode(FastLogMixin, Node):
                 self.t0 = time.monotonic()
                 self.start_pose = tuple(self.pose)
                 self.get_logger().info(
-                    f'Answer frame: the camera position now = world ({self.answer_start[0]:.2f}, '
-                    f'{self.answer_start[1]:.2f}) heading {math.degrees(self.answer_start[2]):.0f} deg '
-                    f'(answer_start_*). Time available {self.time_available:.0f} s: exit by {self.exit_deadline:.0f} s, '
+                    f'Answer frame: {self.answer_frame_text()}. Time available {self.time_available:.0f} s: exit by {self.exit_deadline:.0f} s, '
                     f'hard stop {self.mission_time_limit:.0f} s')
                 self.write_answers()      # a (re)start clears the answer file
                 self.set_state('SEARCH')
@@ -3148,10 +3151,21 @@ class MissionNode(FastLogMixin, Node):
 
     # ------------------------------------------------------------------ reporting
     def to_answer_frame(self, mx: float, my: float):
-        """odom/map position -> judges' world frame (via the car's pose when it first moved)."""
+        """odom/map position -> judges' world frame in metres (court_corner: red corner origin; start: via the car's
+        pose when it first moved and answer_start_*)."""
+        if self.answer_frame_mode == 'court_corner':
+            ax, ay, _ = self.arena.odom_to_arena(mx, my)
+            return judges_xy(ax, ay, self.court_w, self.court_l, self.answer_court_inset)
         lx, ly = to_local(self.start_pose, mx, my)
         wx, wy, _ = self.answer_frame.odom_to_arena(lx, ly)
         return wx, wy
+
+    def answer_frame_text(self) -> str:
+        if self.answer_frame_mode == 'court_corner':
+            return ("judges' frame, metres: origin at the red corner, x towards yellow (6.38 m), y towards green "
+                    "(9.72 m); the answer file has the same in cm")
+        return (f'world: car started at ({self.answer_start[0]:.2f}, {self.answer_start[1]:.2f}) heading '
+                f'{math.degrees(self.answer_start[2]):.0f} deg')
 
     def answers(self):
         if self.start_pose is None:
@@ -3173,12 +3187,13 @@ class MissionNode(FastLogMixin, Node):
             self.get_logger().error(f'could not reset the answer file: {e}')
 
     def write_answers(self):
-        """The judged answer file: one 'x, y, CLASS' line per target, most-seen first, at most num_targets."""
+        """The judged answer file: one 'CLASS, x, y' line per target (x, y in cm, judges' frame), most-seen first,
+        at most num_targets."""
         os.makedirs(os.path.dirname(self.answer_path) or '.', exist_ok=True)
         tmp = self.answer_path + '.tmp'
         with open(tmp, 'w') as f:
             for x, y, cls in self.answers():
-                f.write(f'{x:.2f}, {y:.2f}, {cls}\n')
+                f.write(answer_line(cls, x, y) + '\n')
         os.replace(tmp, self.answer_path)       # judges never see a half-written file
 
     def report_json(self) -> str:
@@ -3188,9 +3203,7 @@ class MissionNode(FastLogMixin, Node):
                                          elapsed_s=round(self.elapsed(), 1), start_zone=self.start_zone,
                                          frame='arena: origin at court centre, x across, y along, metres',
                                          answers=answers,
-                                         answer_frame=f'world: car started at ({self.answer_start[0]:.2f}, '
-                                                      f'{self.answer_start[1]:.2f}) heading '
-                                                      f'{math.degrees(self.answer_start[2]):.0f} deg')
+                                         answer_frame=self.answer_frame_text())
 
     @guarded
     def standee_boards(self) -> list:
@@ -3279,9 +3292,7 @@ class MissionNode(FastLogMixin, Node):
                     to_world=self.to_answer_frame if self.start_pose is not None else None,
                     extra=dict(map_frame=msg.header.frame_id, exit_color=self.exit_color, state=self.state,
                                elapsed_s=round(self.elapsed(), 1), start_zone=self.start_zone,
-                               world_frame=f'judges\' world frame (world_x, world_y): car started at '
-                                           f'({self.answer_start[0]:.2f}, {self.answer_start[1]:.2f}) heading '
-                                           f'{math.degrees(self.answer_start[2]):.0f} deg'))
+                               world_frame=self.answer_frame_text()))
         except Exception as e:  # noqa: BLE001 - never lose the run over a file write
             self.get_logger().error(f'semantic map save failed: {e}')
             return
