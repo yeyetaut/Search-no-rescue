@@ -105,3 +105,15 @@ def test_revive_falls_back_when_the_ekf_is_lost_or_silent(state, age):
 
 def test_revive_with_nothing_to_go_on():
     assert revive_pose(None, 0.0, None, None, 0.1)[0] is None
+
+
+def test_skyline_lost_off_never_goes_lost():
+    """10 Dec tour_123213: skyline matched ~0 % at the true pose; with skyline_lost False it must not go lost."""
+    import numpy as np
+    from sar_mission.landmark_fusion import LandmarkFusion, LostParams
+    from test_landmark_fusion import tracking_ekf
+    for flag in (False, True):
+        f = LandmarkFusion(tracking_ekf(), LostParams(skyline_lost=flag))
+        for i in range(10):
+            f.skyline_mismatch(lambda poses: np.zeros(len(poses)), float(i))
+        assert f.lost is flag

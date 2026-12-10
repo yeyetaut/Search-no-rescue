@@ -70,6 +70,8 @@ sar_mission:
     # fixes + AMCL into the EKF, lost detection, multi-hypothesis recovery
     landmarks: true
     heightmap_file: ''           # '' = config/arena_heightmap.npz (the skyline 'am I lost' check)
+    skyline_lost_check: false    # 10 Dec: off. Real frames match 0-9 % even at the true pose, so it cried 'lost' 5x in
+                                 # 3 min (tour_123213), blocking AMCL resets from the EKF. Scores still recorded
     amcl_reset_from_ekf: true    # EKF sure (sd < 0.15 m) and AMCL > 0.5 m off -> /initialpose
     amcl_reset_interval: 10.0    # s between our /initialpose resets (10 Dec: 5 -> 10; AMCL crashed 4 s after one)
     amcl_reset_inside_obstacle: true   # AMCL's pose >= 5 cm inside a wall / box: reset it out (EKF pose if sure, else

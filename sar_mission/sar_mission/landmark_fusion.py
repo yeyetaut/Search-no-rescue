@@ -108,6 +108,10 @@ class LostParams:
     reject_n: int = 3                 # gated-out fixes in a row that agree -> lost
     agree_dist: float = 0.35          # m, and
     agree_yaw: float = math.radians(12.0)   # rad: "agree with each other"
+    skyline_lost: bool = True         # False: the skyline match is recorded but never makes the EKF 'lost'. 10 Dec
+                                      # tour_123213: at the TRUE start pose (AMCL within 0.2 m), standing still, real
+                                      # frames matched 0-9 % (median 0 %, 71 % of the checks under mismatch_frac):
+                                      # 5 false 'lost' in 3 min, each blocking the AMCL reset from the EKF
     mismatch_frac: float = 0.05       # skyline columns matching at the EKF pose (skyline.inlier_fraction) below
     mismatch_n: int = 5               # this, in this many skyline frames in a row -> lost. 8 Dec drive renders:
                                       # at the true pose p10 0.12, median 0.40; 1 m off median 0.05. 9 Dec real
@@ -293,6 +297,8 @@ class LandmarkFusion:
             self.last_sky_frac = s                # for the session record (loc_report.py)
             if not np.isfinite(s):
                 return 'no verdict'               # the view is mostly hidden by things not in the map
+            if not p.skyline_lost:
+                return 'ok'                       # recorded only (LostParams.skyline_lost)
             self.mismatch_run = self.mismatch_run + 1 if s < p.mismatch_frac else 0
             if self.mismatch_run >= p.mismatch_n and p.recover == 'force':
                 self.event(f'skyline: {s:.0%} of columns match', t)

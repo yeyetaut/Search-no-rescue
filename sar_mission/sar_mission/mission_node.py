@@ -70,9 +70,9 @@ from sar_mission.depth_scan import (FloorCalibrator, FloorEndCheck, FloorPlane, 
                                     scan_columns, uniform_scan)
 from sar_mission.floor_colour import colour_floor_ranges, floor_mask, nose_on_floor
 from sar_mission.exit_star import ExitLatch
-from sar_mission.planner import GridPlanner, fill_enclosed, inside_obstacle, lookahead_point, way_out
+from sar_mission.planner import GridPlanner, court_bounded, fill_enclosed, inside_obstacle, lookahead_point, way_out
 from sar_mission.pose_ekf import EKFParams, PoseFusion, apply_correction, compose, correction
-from sar_mission.landmark_fusion import (Fix, LandmarkFusion, amcl_reset_needed, fix_from_json, obs_from_json,
+from sar_mission.landmark_fusion import (Fix, LandmarkFusion, LostParams, amcl_reset_needed, fix_from_json, obs_from_json,
                                          scorer_for, state_to_json)
 from sar_mission.semantic_map import save_semantic_map
 from sar_mission.detectors import make_detector
@@ -383,7 +383,7 @@ class MissionNode(FastLogMixin, Node):
         self.boards, self.hm_live = [], None
         self.boards_pub = self.create_publisher(String, '/sar/learned_boards', 10)
         if self.fusion is not None and P('landmarks', True):
-            self.lm = LandmarkFusion(self.fusion.ekf)
+            self.lm = LandmarkFusion(self.fusion.ekf, LostParams(skyline_lost=bool(P('skyline_lost_check', False))))
             self.fusion.followers = lambda: [h.ekf for h in self.lm.hyps]
             try:
                 from sar_mission.skyline import load_heightmap
@@ -1668,9 +1668,12 @@ class MissionNode(FastLogMixin, Node):
         free floor, else the nearest free point (AMCL's heading); (None, '') if there is no free point near."""
         lm = self.lm
         e = lm.ekf.pose
-        if not lm.lost and lm.ekf.std()[0] <= 0.15 and not self.pose_in_obstacle(e):
+        # map_is_arena: the map frame is the court-centred frame, so off the court counts as a wall (10 Dec)
+        occ = (court_bounded(self.map_occupied, self.court_w, self.court_l) if self.map_is_arena
+               else self.map_occupied)
+        if not lm.lost and lm.ekf.std()[0] <= 0.15 and not inside_obstacle(occ, e[0], e[1]):
             return tuple(e), 'inside a wall or box on the map (the EKF is sure)'
-        q = way_out(self.map_occupied, amcl_pose[0], amcl_pose[1])
+        q = way_out(occ, amcl_pose[0], amcl_pose[1])
         if q is None:
             return None, ''
         return (q[0], q[1], amcl_pose[2]), 'inside a wall or box on the map'
