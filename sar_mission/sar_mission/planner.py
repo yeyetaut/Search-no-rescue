@@ -34,6 +34,17 @@ def inside_obstacle(occupied, x: float, y: float, depth: float = 0.05) -> bool:
                                                        (0.0, -depth)))
 
 
+def court_bounded(occupied, width: float, length: float, margin: float = 0.05):
+    """occupied(x, y) that also counts everything off the court (centred frame, `margin` m inside the walls) as
+    occupied. The map has free / unknown floor outside the walls, so a plain way_out() from a pose inside a wall
+    could reset AMCL outside the court (10 Dec yellow tour: AMCL (3.57, -3.20) -> reset to (3.74, -3.20))."""
+    hx, hy = width / 2 - margin, length / 2 - margin
+
+    def occ(x: float, y: float) -> bool:
+        return abs(x) > hx or abs(y) > hy or occupied(x, y)
+    return occ
+
+
 def way_out(occupied, x: float, y: float, max_dist: float = 0.8, step: float = 0.025, clearance: float = 0.05,
             n_dirs: int = 16) -> Optional[Point]:
     """The nearest point outside the obstacle (x, y) is in, `clearance` m clear of its face, or None within max_dist."""

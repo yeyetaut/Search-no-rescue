@@ -73,6 +73,7 @@ def test_a_too_long_depth_reading_snaps_to_the_box_front_not_inside_it():
 def test_amcl_inside_a_box_is_not_a_fix_and_amcl_is_reset_out():
     n = bare_lm('shadow')
     n.map_occupied = mn.occupied_lookup(grid_msg(court_with_hollow_box()))
+    n.map_is_arena = False                                  # test grid: corner origin, not court-centred
     n.results = []
     n.lm_result = lambda **k: n.results.append(k)
     M.update_pose_from_tf(n)
@@ -93,6 +94,7 @@ def test_amcl_inside_a_box_is_not_a_fix_and_amcl_is_reset_out():
 def test_amcl_inside_a_box_with_a_sure_ekf_is_reset_to_the_ekf():
     n = bare_lm('shadow')
     n.map_occupied = mn.occupied_lookup(grid_msg(court_with_hollow_box()))
+    n.map_is_arena = False                                  # test grid: corner origin, not court-centred
     n.results = []
     n.lm_result = lambda **k: n.results.append(k)
     M.update_pose_from_tf(n)
@@ -108,6 +110,7 @@ def test_amcl_inside_a_box_with_a_sure_ekf_is_reset_to_the_ekf():
 def test_amcl_on_free_floor_is_still_a_fix():
     n = bare_lm('shadow')
     n.map_occupied = mn.occupied_lookup(grid_msg(court_with_hollow_box()))
+    n.map_is_arena = False                                  # test grid: corner origin, not court-centred
     n.lm_result = lambda **k: None
     M.update_pose_from_tf(n)
     drive(n, 1.0)
@@ -121,6 +124,7 @@ def test_zone_fix_candidates_inside_a_box_are_dropped():
     from sar_mission.landmark_fusion import Fix, fix_to_json
     n = bare_lm('shadow')
     n.map_occupied = mn.occupied_lookup(grid_msg(court_with_hollow_box()))
+    n.map_is_arena = False                                  # test grid: corner origin, not court-centred
     n.results = []
     n.lm_result = lambda **k: n.results.append(k)
     M.update_pose_from_tf(n)
@@ -139,6 +143,7 @@ def test_box_reset_has_its_own_switch(from_ekf, inside_switch, want):
     n = bare_lm('shadow')
     n.amcl_reset, n.amcl_reset_inside = from_ekf, inside_switch
     n.map_occupied = mn.occupied_lookup(grid_msg(court_with_hollow_box()))
+    n.map_is_arena = False                                  # test grid: corner origin, not court-centred
     n.results = []
     n.lm_result = lambda **k: n.results.append(k)
     M.update_pose_from_tf(n)
