@@ -168,3 +168,46 @@ def test_a_run_of_agreeing_amcl_fixes_breaks_an_ekf_lockout():
         t = drive(g, t, t + 1.0)
         e = g.ekf.pose
         assert g.fix(Fix(t, 'amcl', [(e[0], e[1] + (1.5 if i % 2 else -1.5), e[2])]), t) != 'forced'
+
+
+def _lost_fusion():
+    from sar_mission.landmark_fusion import LandmarkFusion
+    from sar_mission.pose_ekf import PoseEKF
+    e = PoseEKF()
+    e.init((0.0, 0.0, 0.0), 0.0)
+    fu = LandmarkFusion(e)
+    fu.tick(0.0)
+    fu._go_lost(0.0, 'test')
+    return fu
+
+
+def test_amcl_agreeing_with_itself_does_not_recover():
+    """10 Dec run_120323: two AMCL fixes 0.3 s apart, car standing still, 'recovered' a wrong pose in 1.4 s."""
+    from sar_mission.landmark_fusion import Fix
+    fu = _lost_fusion()
+    for k in range(6):                             # 1.5 s of AMCL at (3, 0), the car still
+        t = 0.3 * k
+        fu.tick(t)
+        fu.fix(Fix(t, 'amcl', [(3.0, 0.0, 0.0)]), t)
+    assert fu.lost
+
+
+def test_amcl_sliding_while_still_does_not_recover():
+    from sar_mission.landmark_fusion import Fix
+    fu = _lost_fusion()
+    for k in range(25):                            # 7.5 s, AMCL slides 1.5 m, the car still
+        t = 0.3 * k
+        fu.tick(t)
+        fu.fix(Fix(t, 'amcl', [(3.0 + 0.06 * k, 0.0, 0.0)]), t)
+    assert fu.lost
+
+
+def test_amcl_steady_for_a_while_recovers():
+    from sar_mission.landmark_fusion import Fix
+    fu = _lost_fusion()
+    t = 0.0
+    while fu.lost and t < 10.0:
+        fu.tick(t)
+        fu.fix(Fix(t, 'amcl', [(3.0, 0.0, 0.0)]), t)
+        t += 0.3
+    assert not fu.lost and 5.0 <= t < 7.0          # after indep_time, not at the second fix

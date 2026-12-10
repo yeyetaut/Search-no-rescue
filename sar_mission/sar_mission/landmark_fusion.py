@@ -134,6 +134,14 @@ class LostParams:
     # (AMCL gave ~0.4 fixes/s while driving: 5 in a row is ~12 s of disagreement.)
     amcl_reject_n: int = 5
     amcl_reject_time: float = 3.0
+    # 10 Dec run_120323: AMCL slid 1.5 m while the car stood still, and its fixes 0.3 s apart counted as two
+    # independent confirmations: 'recovered' to the wrong place in 1.4 s, then 'ok' for a minute. AMCL agreeing
+    # with itself is one source: its fixes count again only after the car has driven indep_dist or after
+    # indep_time, and only while AMCL keeps the same offset to the odometry (no slide over agree_dist / agree_yaw).
+    indep_dist: float = 0.5           # m driven, or
+    indep_time: float = 5.0           # s, between two AMCL fixes that both count
+    amcl_reject_travel: float = 0.5   # forced AMCL fix: its run of agreeing fixes spans this much driving, or
+    amcl_reject_still_time: float = 10.0   # this long when the car hardly moves
     recover: str = 'hyps'             # 'hyps': multi-hypothesis recovery; 'force': the old way (pose_ekf's
                                       # loc_agree): widen the spread and take the latest fix as it is
 
@@ -143,7 +151,8 @@ class Hypothesis:
     ekf: PoseEKF
     logw: float
     origin: str
-    support: int = 0                  # fixes that agreed with it since lost
+    support: int = 0                  # independent fixes that agreed with it since lost
+    amcl_ref: Optional[Tuple[float, float, Pose]] = None   # (time, travel, AMCL offset) of the last AMCL fix counted
 
 
 class LandmarkFusion:
@@ -161,6 +170,8 @@ class LandmarkFusion:
         self.rejects: List[Pose] = []          # offsets of fixes gated out in a row
         self.amcl_rejects: List[Tuple[float, Pose]] = []   # (time, offset) of AMCL fixes gated out in a row
         self.mismatch_run = 0
+        self.travel = 0.0                       # m the EKF has moved (odometry), for 'independent' AMCL fixes
+        self._travel_prev: Optional[Pose] = None
         self.log: List[str] = []
         self.stats = dict(fixes=0, accepted=0, gated=0, lost=0, recovered=0, gave_up=0)
 
@@ -191,6 +202,12 @@ class LandmarkFusion:
 
     def tick(self, t: float):
         self.hist.add(t, self.ekf.pose)
+        q = self.ekf.pose
+        if self._travel_prev is not None:
+            d = math.hypot(q[0] - self._travel_prev[0], q[1] - self._travel_prev[1])
+            if d < 0.5:                         # a bigger step is a fix / jump, not driving
+                self.travel += d
+        self._travel_prev = q
         if self.lost and t - self.lost_since > self.p.max_lost and self.hyps:
             self._adopt(max(self.hyps, key=lambda h: h.logw), t, 'gave up waiting: kept the best hypothesis')
             self.stats['gave_up'] += 1
@@ -250,11 +267,15 @@ class LandmarkFusion:
         one that is wrong: widen it and take the fix ('forced')."""
         off = relative(self.ekf.pose, z)
         rj = self.amcl_rejects
-        if rj and (math.hypot(off[0] - rj[-1][1][0], off[1] - rj[-1][1][1]) > self.p.agree_dist
-                   or abs(wrap(off[2] - rj[-1][1][2])) > self.p.agree_yaw):
+        # agree with the last AND the first of the run: a slow slide passes the first test only
+        if rj and any(math.hypot(off[0] - r[1][0], off[1] - r[1][1]) > self.p.agree_dist
+                      or abs(wrap(off[2] - r[1][2])) > self.p.agree_yaw for r in (rj[0], rj[-1])):
             rj.clear()
-        rj.append((now, off))
-        if len(rj) >= self.p.amcl_reject_n and now - rj[0][0] >= self.p.amcl_reject_time:
+        rj.append((now, off, self.travel))
+        span = now - rj[0][0]
+        driven = self.travel - rj[0][2]
+        if (len(rj) >= self.p.amcl_reject_n and span >= self.p.amcl_reject_time
+                and (driven >= self.p.amcl_reject_travel or span >= self.p.amcl_reject_still_time)):
             self.event(f'{len(rj)} AMCL fixes over {now - rj[0][0]:.1f} s agree with each other, not with the EKF '
                        f'({math.hypot(off[0], off[1]):.2f} m, {math.degrees(off[2]):+.0f} deg)', now)
             self._apply(self.ekf, z, R)
@@ -327,6 +348,23 @@ class LandmarkFusion:
         self.hyps = [Hypothesis(e, 0.0, 'ekf')]
         self.log.append(f'{t:.1f} LOST: {why}')
 
+    def _independent(self, h: Hypothesis, kind: str, z: Pose, now: float) -> int:
+        """1 if this fix is new evidence for hypothesis h, else 0. Mats, cones, skyline fixes: always. AMCL: the first,
+        then only after indep_dist of driving or indep_time, and not if AMCL's offset to the odometry has slid."""
+        if kind not in self.p.no_lost_kinds:
+            return 1
+        off = relative(self.ekf.pose, z)        # AMCL vs odometry: constant while AMCL tracks
+        ref = h.amcl_ref
+        if ref is not None:
+            slid = (math.hypot(off[0] - ref[2][0], off[1] - ref[2][1]) > self.p.agree_dist
+                    or abs(wrap(off[2] - ref[2][2])) > self.p.agree_yaw)
+            if not slid and self.travel - ref[1] < self.p.indep_dist and now - ref[0] < self.p.indep_time:
+                return 0                        # the same AMCL saying the same thing again
+            h.amcl_ref = (now, self.travel, off)
+            return 0 if slid else 1             # slid: AMCL wandered, start counting again from here
+        h.amcl_ref = (now, self.travel, off)
+        return 1
+
     def _fix_lost(self, cands: Sequence[Pose], R: np.ndarray, kind: str, t: float) -> str:
         p = self.p
         best = max(h.logw for h in self.hyps) if self.hyps else 0.0
@@ -338,7 +376,7 @@ class LandmarkFusion:
                 S = h.ekf.P[np.ix_([X, Y, YAW], [X, Y, YAW])] + R
                 h.logw += -0.5 * d2s[k] - 0.5 * math.log(np.linalg.det(S))
                 self._apply(h.ekf, cands[k], R)
-                h.support += 1
+                h.support += self._independent(h, kind, cands[k], t)
                 used.add(k)
             else:
                 h.logw += -0.5 * p.gate - 0.5 * math.log(np.linalg.det(h.ekf.P[np.ix_([X, Y, YAW], [X, Y, YAW])] + R))
@@ -346,7 +384,7 @@ class LandmarkFusion:
             if k not in used:
                 S = R + R                        # the new hypothesis' own spread + this fix
                 h = self._spawn(c, R, best + p.new_hyp_logw - 0.5 * math.log(np.linalg.det(S)), kind)
-                h.support = 1
+                h.support = self._independent(h, kind, c, t)
                 self.hyps.append(h)
         self.evidence += 1
         return self._resolve(t) or 'hyp'

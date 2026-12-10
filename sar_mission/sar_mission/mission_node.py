@@ -266,6 +266,12 @@ class MissionNode(FastLogMixin, Node):
         self.nominal_speed = P('nominal_speed', 0.3)          # m/s the car really drives at - MEASURE
         self.exit_safety = P('exit_safety', 1.5)              # exit drive time x this ...
         self.exit_margin = P('exit_margin', 20.0)             # ... + this many seconds
+        # no exit drive is longer than this (m; 0 = 1.5 x the court diagonal). 10 Dec run_120323: a pose outside the
+        # court made the exit '96 m' away (needs 644 s) and the search ended at t = 131 s
+        self.max_exit_dist = P('max_exit_dist', 0.0)
+        # a reverse's distance ignores odometry steps longer than this (m per control tick): 10 Dec a ZED jump made
+        # a 0.3 m reverse 'reversed 2.7 m' in 0.1 s, so the car never backed off
+        self.reverse_max_step = P('reverse_max_step', 0.25)
         self.early_exit = P('early_exit_when_all_found', True)
         self.num_targets = P('num_targets', 12)
         # search route done but targets still missing: search on only while the targets it's expected to find
@@ -1919,6 +1925,11 @@ class MissionNode(FastLogMixin, Node):
         if self.exit_need is None or now - self.last_budget_check >= 1.0:
             self.last_budget_check = now
             dist, v = self.exit_distance(), self.speed_ref()
+            cap = self.max_exit_dist or 1.5 * math.hypot(self.court_w, self.court_l)
+            if dist > cap:
+                self.get_logger().warn(f'Exit {dist:.0f} m away? More than the court allows (pose off?): using {cap:.0f} m',
+                                       throttle_duration_sec=10.0)
+                dist = cap
             self.exit_need = exit_time_needed(dist, v, self.exit_safety, self.exit_margin)
             if now - self.last_budget_log >= 30.0:
                 self.last_budget_log = now
@@ -2232,7 +2243,14 @@ class MissionNode(FastLogMixin, Node):
     def continue_reverse(self, now: float, path, goal):
         r = self.reversing
         x, y, yaw = self.pose
-        moved = math.dist(self.odom_xy(), r['start'])
+        here = self.odom_xy()
+        step = math.dist(here, r.get('last', r['start']))
+        r['last'] = here
+        if step > self.reverse_max_step:       # an odometry jump, not driving
+            self.get_logger().warn(f'Reverse: odometry jumped {step:.1f} m in one tick - not counted')
+        else:
+            r['moved'] = r.get('moved', 0.0) + step
+        moved = r['moved'] if 'moved' in r else 0.0
         why = None
         # stop early by the coast, so the car ends up `dist` back (never less than 0.1 m of commanded reverse)
         if moved >= max(0.1, r['dist'] - self.reverse_coast):

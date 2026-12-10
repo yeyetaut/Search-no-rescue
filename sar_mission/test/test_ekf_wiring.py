@@ -307,7 +307,7 @@ def test_reverse_distance_and_stuck_progress_use_the_zed_odometry():
     assert M.odom_xy(n) == (0.0, 0.0)
     sent = []
     n = NS(zed_pose=(0.0, 0.0, 0.0), pose=(1.0, 1.0, 0.0), reversing=dict(t0=0.0, start=(0.0, 0.0), wheel=1, side=0,
-           dist=0.7, deadline=100.0), reverse_speed=0.3, avoid=NS(max_steer=0.3), reverse_steer_frac=0.6, reverse_coast=0.2,
+           dist=0.7, deadline=100.0), reverse_speed=0.3, avoid=NS(max_steer=0.3), reverse_steer_frac=0.6, reverse_coast=0.2, reverse_max_step=0.35,
            get_logger=lambda: Log(), wp_start=0.0, progress_ref=None, steer_filter=NS(reset=lambda: None),
            heading_pid=NS(soft_reset=lambda: None), send=lambda v, s: sent.append((v, s)),
            reverse_room=lambda wheel, d: 1.0)
@@ -322,3 +322,28 @@ def test_reverse_distance_and_stuck_progress_use_the_zed_odometry():
     n.zed_pose = (-0.52, 0.0, 0.0)                 # 0.7 asked - 0.2 coast: stop here, the car rolls on to ~0.7
     M.continue_reverse(n, 2.0, None, (0.0, 0.0))
     assert n.reversing is None and sent[-1] == (0.0, 0.0)
+
+
+def test_reverse_ignores_an_odometry_jump():
+    """10 Dec run_120323: a ZED jump made a 0.3 m reverse 'reversed 2.7 m' in 0.1 s; a jump must not count."""
+    import types
+    NS = types.SimpleNamespace
+    sent = []
+
+    class Log:
+        def info(self, *a, **k): pass
+        def warn(self, *a, **k): pass
+
+    n = NS(zed_pose=(0.0, 0.0, 0.0), pose=(1.0, 1.0, 0.0), reversing=dict(t0=0.0, start=(0.0, 0.0), wheel=1, side=0,
+           dist=0.5, deadline=100.0, blind=True), reverse_speed=0.3, avoid=NS(max_steer=0.3), reverse_steer_frac=0.6,
+           reverse_coast=0.2, reverse_max_step=0.25, get_logger=lambda: Log(), wp_start=0.0, progress_ref=None,
+           steer_filter=NS(reset=lambda: None), heading_pid=NS(soft_reset=lambda: None),
+           send=lambda v, s: sent.append((v, s)), reverse_room=lambda wheel, d: 0.0)
+    n.odom_xy = lambda: M.odom_xy(n)
+    n.zed_pose = (-2.7, 0.0, 0.0)                  # jump
+    M.continue_reverse(n, 0.1, None, (0.0, 0.0))
+    assert n.reversing is not None and sent[-1][0] < 0
+    for k in range(1, 5):                          # then 0.1 m per tick from there
+        n.zed_pose = (-2.7 - 0.1 * k, 0.0, 0.0)
+        M.continue_reverse(n, 0.1 + 0.1 * k, None, (0.0, 0.0))
+    assert n.reversing is None                     # 0.4 m >= 0.5 - 0.2 coast (3 steps would be 0.2999...)
