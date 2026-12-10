@@ -531,3 +531,12 @@ def test_jolt_meter_sees_a_crash_but_not_a_stall_or_vibration():
     stall = run(lambda t: 0.6 if 0 <= t < 0.5 else 0.0)         # 0.3 m/s -> 0 in 0.5 s
     assert crash > 2.5 > stall
     assert JoltMeter().peak(0.0, 1.0) is None
+
+
+def test_blind_reverse_only_when_the_pose_is_untrusted():
+    """10 Dec runs 1-2: with a wrong pose the map put a wall behind the car and it never backed out."""
+    from sar_mission.avoidance import blind_reverse_allowed
+    assert blind_reverse_allowed(0.0, pose_trusted=False, used=0, max_used=2)
+    assert not blind_reverse_allowed(0.0, pose_trusted=True, used=0, max_used=2)    # trust the map's wall
+    assert not blind_reverse_allowed(0.0, pose_trusted=False, used=2, max_used=2)   # limit per waypoint
+    assert not blind_reverse_allowed(0.5, pose_trusted=False, used=0, max_used=2)   # room: a normal reverse

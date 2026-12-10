@@ -61,9 +61,13 @@ def launch_setup(context):
     if get('camera_height'):
         run['camera_height'] = float(get('camera_height'))
     return [
+        # respawn: 10 Dec runs 1 and 2, a Ctrl-C reached map_server, AMCL and the lifecycle manager but not the
+        # mission; AMCL came back and waited for a map forever. zone_fix configures + activates a respawned map_server
+        # (the lifecycle manager only does its startup once).
         Node(package='nav2_map_server', executable='map_server', name='map_server', output='screen',
              parameters=[amcl_yaml, params_file('map_server', {'yaml_filename': os.path.expanduser(get('map'))},
-                                                'map')]),
+                                                'map')],
+             respawn=True, respawn_delay=2.0),
         # respawn: nav2 Foxy's AMCL can die on a pf_update_resample assertion (8 Dec, after a reset from a lost
         # state). The new process comes up unconfigured: zone_fix (if running) configures + activates it and gives it
         # its last confident pose.

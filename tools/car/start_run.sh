@@ -4,6 +4,10 @@ source /opt/ros/foxy/setup.bash; source ~/ros2_ws/install/setup.bash; source ~/t
 # YOLO v5 TensorRT posters, loc_viz recording.
 # Start first: start_zed.sh, start_agent.sh (then Arduino RESET), start_car.sh. Never start this before "go".
 #   start_run.sh <zone> [yaw_deg]     zone: green | blue | yellow | red; yaw default 999 = facing the court centre
+#   10 Dec: leave the yaw at its default (facing the court centre). Runs 1-2 (yellow yaw 90, blue yaw -90) faced
+#   along the wall from the corner and reversed / turned 7 times in the first 22 s; the heading drifted from there.
+#   STOP a run with the whole launch: kill -INT -<pgid> (the setsid process group), never single nodes: 10 Dec a
+#   Ctrl-C that reached only map_server, AMCL and the lifecycle manager left the mission driving with no map.
 # Optional env: START_X / START_Y (the camera's real start position, arena frame, m; default = the zone centre),
 #   ANSWER_X / ANSWER_Y / ANSWER_YAW (the judges' world frame for the answer file; default 0 0 0).
 ZONE=${1:?start zone: green|blue|yellow|red}; YAW=${2:-999.0}

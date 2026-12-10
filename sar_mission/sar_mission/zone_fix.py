@@ -67,7 +67,7 @@ from sar_mission.depth_scan import FloorPlane, load_floor
 from sar_mission.landmark_fusion import Fix, fix_to_json, obs_to_json
 from sar_mission.zone_landmarks import (CentreEstimator, FixAgreement, analyse_frame, car_pose_from_sighting,
                                         car_pose_on_mat, clean_sighting, implied_zone_centre, load_zone_centres,
-                                        on_mat_decision, reset_decision, wrap)
+                                        on_mat_decision, reset_decision, revive_pose, wrap)
 
 
 def yaw_of(q) -> float:
@@ -125,6 +125,13 @@ class ZoneFix(FastLogMixin, Node):
         self.pub = self.create_publisher(PoseWithCovarianceStamped, '/initialpose', 10)
         self.amcl_state = self.create_client(ChangeState, '/amcl/change_state')
         self.amcl_get = self.create_client(GetState, '/amcl/get_state')
+        # map_server: the launch respawns it too (10 Dec runs 1 and 2: a Ctrl-C reached map_server, AMCL and the
+        # lifecycle manager but not the mission; AMCL respawned and waited for a map that never came, so the map ->
+        # odom TF stopped and the car stood still). A respawned map_server is unconfigured: configure + activate it.
+        self.revive_map = P('revive_map_server', True)
+        self.map_get = self.create_client(GetState, '/map_server/get_state')
+        self.map_set = self.create_client(ChangeState, '/map_server/change_state')
+        self.map_active_seen, self.map_busy, self.map_busy_since, self.map_asked = False, False, 0.0, None
         self.create_subscription(CameraInfo, P('info_topic', '/zed/zed_node/rgb/camera_info'), self.on_info,
                                  qos_profile_sensor_data)
         self.create_subscription(Image, P('rgb_topic', '/zed/zed_node/rgb/image_rect_color'), self.on_rgb,
@@ -138,6 +145,8 @@ class ZoneFix(FastLogMixin, Node):
                                             reliability=ReliabilityPolicy.RELIABLE))
         self.create_timer(10.0, self.status)
         self.create_timer(2.0, self.watch_amcl)
+        if self.revive_map:
+            self.create_timer(2.0, self.watch_map)
         self.create_timer(0.4, self.send_pending)
         # mode 'fuse': fixes to the mission's EKF
         self.fuse = self.mode == 'fuse'
@@ -579,16 +588,64 @@ class ZoneFix(FastLogMixin, Node):
                 self.get_logger().warn('AMCL active again')
             self.amcl_active_seen, self.amcl_down = True, False
         elif sid == State.PRIMARY_STATE_UNCONFIGURED and self.amcl_active_seen and self.revive and not self.busy:
-            pose = None
-            if self.last_good is not None:
-                yaw = self.last_good[2]
-                if self.odom_yaw is not None:          # it may have turned since
-                    yaw = wrap(yaw + self.odom_yaw - self.last_good[3])
-                pose = (self.last_good[0], self.last_good[1], yaw, math.radians(15), self.fix_sd)
+            # the mission's fused pose if it is fresh and not lost, else the last confident AMCL pose (10 Dec run 1:
+            # that one was minutes old and the revived AMCL sat 4.8 m off for the rest of the run)
+            pose, src = revive_pose(self.fstate, time.monotonic() - self.fstate_rx, self.last_good, self.odom_yaw,
+                                    self.fix_sd)
             self.get_logger().warn('AMCL is unconfigured after having been active (respawned): configuring + '
-                                   'activating it' + ('' if pose else '; no confident pose to give it'))
+                                   f'activating it; pose from {src}')
             self.amcl = None
             self.run_transitions(REVIVE, pose, 'revive')
+
+    def watch_map(self):
+        """Every 2 s ask map_server for its lifecycle state; unconfigured after having been active = respawned:
+        configure + activate it, so AMCL gets its map again."""
+        now = time.monotonic()
+        if self.map_busy:
+            if now - self.map_busy_since > 15.0:
+                self.map_busy = False
+                self.get_logger().error('map_server lifecycle change got no answer in 15 s; will try again')
+            return
+        if self.map_asked is not None and now - self.map_asked < 3.0:
+            return
+        self.map_asked = None
+        if not self.map_get.service_is_ready():
+            return
+        self.map_asked = now
+        self.map_get.call_async(GetState.Request()).add_done_callback(self._on_map_state)
+
+    def _on_map_state(self, fut):
+        self.map_asked = None
+        r = fut.result()
+        if r is None:
+            return
+        sid = r.current_state.id
+        if sid == State.PRIMARY_STATE_ACTIVE:
+            if not self.map_active_seen:
+                self.map_active_seen = True
+        elif sid == State.PRIMARY_STATE_UNCONFIGURED and self.map_active_seen and not self.map_busy:
+            if not self.map_set.service_is_ready():
+                return
+            self.get_logger().warn('map_server is unconfigured after having been active (respawned): configuring + '
+                                   'activating it')
+            self.map_busy, self.map_busy_since = True, time.monotonic()
+            self._map_transition(list(REVIVE))
+
+    def _map_transition(self, ids):
+        if not ids:
+            self.map_busy = False
+            self.get_logger().warn('map_server revive done: AMCL gets its map again')
+            return
+        req = ChangeState.Request()
+        req.transition.id = ids[0]
+
+        def done(f, rest=ids[1:]):
+            if f.result() is None or not f.result().success:
+                self.map_busy = False
+                self.get_logger().error(f'map_server revive: transition {ids[0]} failed')
+                return
+            self._map_transition(rest)
+        self.map_set.call_async(req).add_done_callback(done)
 
     # ---- output
     def queue_pose(self, x, y, yaw, yaw_sd, times, fix_sd=None):

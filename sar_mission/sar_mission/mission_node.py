@@ -56,7 +56,8 @@ from sar_mission.arena import (car_inside_zone, revisit_points,
                                in_target_area, overlay_occupied,
                                keep_route_off_wall, search_route, away_from_wall, to_local, wall_insets_for, wrap_angle, zone_centers,
                                zone_wh)
-from sar_mission.avoidance import (blocked_turn_side, obstacle_ranges, JoltMeter, StallDetector, AvoidParams,
+from sar_mission.avoidance import (blind_reverse_allowed, blocked_turn_side, obstacle_ranges, JoltMeter,
+                                   StallDetector, AvoidParams,
                                    HeadingPID,
                                    SteeringFilter, arc_pose, choose_command,
                                    reverse_turn_done, reverse_turn_side)
@@ -466,6 +467,11 @@ class MissionNode(FastLogMixin, Node):
         self.max_reverse_dist = P('max_reverse_dist', 1.2)    # m per reverse
         self.reverse_coast = P('reverse_coast', 0.20)         # m the car rolls on after a reverse is stopped
         self.stuck_reverse_dist = P('stuck_reverse_dist', 0.5)
+        # stuck + the map says no room behind + the pose can't be trusted (lost / unsure / off the court): a short
+        # reverse anyway, at most max_blind_reverses_per_waypoint times (10 Dec runs 1 and 2: stuck for minutes)
+        self.blind_reverse_dist = P('blind_reverse_dist', 0.35)
+        self.max_blind_reverses = P('max_blind_reverses_per_waypoint', 2)
+        self.blind_reverses = 0
         # nose to a wall / obstacle ('blocked'): reverse at once, swinging towards the goal, instead of
         # waiting stuck_time and then backing out straight (the car sat at the front wall for 90 s, 3 Dec)
         self.blocked_reverse_after = P('blocked_reverse_after', 1.0)    # s blocked before reversing
@@ -2188,21 +2194,33 @@ class MissionNode(FastLogMixin, Node):
             room = s
         return room
 
-    def start_reverse(self, now: float, wheel: int, side: int, dist: float, why: str) -> bool:
+    def start_reverse(self, now: float, wheel: int, side: int, dist: float, why: str, blind: bool = False) -> bool:
         """Reverse at full lock `wheel` (+1 left) for up to dist m; side != 0 = 3-point turn towards that
-        side (ends early once a forward turn reaches the target). False if there's no room behind."""
-        room = self.reverse_room(wheel, dist)
+        side (ends early once a forward turn reaches the target). False if there's no room behind.
+        blind: skip the map's room check (the pose is untrusted; see blind_reverse_allowed)."""
+        room = dist if blind else self.reverse_room(wheel, dist)
         if room < 0.3:
             self.get_logger().warn(f'{why}, but no room to reverse ({room:.1f} m clear behind)',
                                    throttle_duration_sec=3.0)
             return False
-        self.reversing = dict(t0=now, start=self.odom_xy(), wheel=wheel, side=side, dist=room,
+        self.reversing = dict(t0=now, start=self.odom_xy(), wheel=wheel, side=side, dist=room, blind=blind,
                               deadline=now + self.reverse_startup + 1.5 * room / max(0.1, self.reverse_speed))
         self.get_logger().info(f'{why}: reversing up to {room:.1f} m, wheels {"left" if wheel > 0 else "right"}')
         self.steer_filter.reset()
         self.heading_pid.soft_reset()
         self.send(-self.reverse_speed, wheel * self.avoid.max_steer * self.reverse_steer_frac)
         return True
+
+    def pose_trusted(self) -> bool:
+        """False when the map can't be believed around the car: the fused pose is lost / unsure, or the pose is
+        well outside the court."""
+        if self.lm is not None and self.lm.state() != 'ok':
+            return False
+        try:
+            ax, ay, _ = self.arena_pose()
+        except Exception:  # noqa: BLE001 - no arena frame yet
+            return True
+        return bool(in_court(ax, ay, self.court_w, self.court_l, -0.5))
 
     def odom_xy(self) -> tuple:
         """Position for measuring how far the car moved: the raw ZED odometry when there is one (smooth, no lag),
@@ -2225,7 +2243,7 @@ class MissionNode(FastLogMixin, Node):
             tx, ty = lookahead_point(path, (x, y), self.lookahead) if path else goal
             if reverse_turn_done(x, y, yaw, tx, ty, self.turn_radius, r['side']):
                 why = f'lined up after {moved:.1f} m'
-        if why is None and moved > 0.05 and self.reverse_room(r['wheel'], 0.2) < 0.2:
+        if why is None and not r.get('blind') and moved > 0.05 and self.reverse_room(r['wheel'], 0.2) < 0.2:
             why = f'rear blocked after {moved:.1f} m'
         if why is None:
             return self.send(-self.reverse_speed, r['wheel'] * self.avoid.max_steer * self.reverse_steer_frac)
@@ -2242,6 +2260,7 @@ class MissionNode(FastLogMixin, Node):
         and the per-waypoint counters."""
         self.reverse_turns_used = 0
         self.blocked_reverses = 0
+        self.blind_reverses = 0
         self.blocked_since = None
         self.wp_start = time.monotonic()
         self.progress_ref = None
@@ -2278,6 +2297,13 @@ class MissionNode(FastLogMixin, Node):
             may_reverse = self.allow_reverse and (final_exit or self.blocked_reverses < self.max_blocked_reverses)
             if may_reverse and self.start_reverse(now, wheel, 0, self.stuck_reverse_dist, 'Stuck'):
                 self.blocked_reverses += 1
+            elif (self.allow_reverse
+                  and blind_reverse_allowed(self.reverse_room(wheel, self.blind_reverse_dist), self.pose_trusted(),
+                                            self.blind_reverses, self.max_blind_reverses)
+                  and self.start_reverse(now, wheel, 0, self.blind_reverse_dist,
+                                         'Stuck, no room behind on the map but the pose is untrusted: blind',
+                                         blind=True)):
+                self.blind_reverses += 1
             else:
                 if final_exit:
                     # skipping the last exit waypoint would end the mission wherever the car is

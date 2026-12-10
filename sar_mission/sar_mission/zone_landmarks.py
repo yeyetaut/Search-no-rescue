@@ -370,6 +370,28 @@ class CentreEstimator:
         return out
 
 
+def revive_pose(fstate: Optional[dict], fstate_age: float, last_good: Optional[tuple], odom_yaw: Optional[float],
+                fix_sd: float, max_age: float = 2.0, yaw_sd: float = math.radians(15)):
+    """The pose to give a respawned AMCL: ((x, y, yaw, yaw_sd, pos_sd), source) or (None, reason).
+
+    The mission's fused pose (EKF, /sar/fusion_state) when it is fresh and not lost; else the last confident AMCL
+    pose turned by the odometry since. 10 Dec run 1: AMCL aborted 70 s into the search and was revived at its last
+    confident pose, which was minutes old by then: the new AMCL sat 4.8 m from the EKF for the rest of the run."""
+    if fstate is not None and fstate_age < max_age and fstate.get('state') != 'lost':
+        try:
+            x, y, yaw = (float(v) for v in fstate['pose'][:3])
+            return ((x, y, yaw, max(yaw_sd, float(fstate.get('yaw_std', 0.0))),
+                     max(fix_sd, float(fstate.get('std', fix_sd)))), f"EKF {fstate.get('state')}")
+        except (KeyError, TypeError, ValueError):
+            pass
+    if last_good is not None:
+        yaw = last_good[2]
+        if odom_yaw is not None:                       # it may have turned since
+            yaw = wrap(yaw + odom_yaw - last_good[3])
+        return (last_good[0], last_good[1], yaw, yaw_sd, fix_sd), 'last confident AMCL + odom'
+    return None, 'no EKF and no confident AMCL pose'
+
+
 def load_zone_centres(path: str, defaults: Dict[str, Tuple[float, float]] = None) -> Dict[str, Tuple[float, float]]:
     """Zone centres from a json file ({colour: {x, y, ...}} as CentreEstimator.estimates writes, or {colour: [x, y]}),
     over the defaults. A missing or unreadable file gives the defaults."""

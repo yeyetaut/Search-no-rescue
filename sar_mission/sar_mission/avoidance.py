@@ -192,6 +192,16 @@ def reverse_turn_done(x: float, y: float, yaw: float, tx: float, ty: float, radi
     return math.hypot(tx - cx, ty - cy) >= radius + margin
 
 
+def blind_reverse_allowed(map_room: float, pose_trusted: bool, used: int, max_used: int,
+                          min_room: float = 0.3) -> bool:
+    """Stuck, and the map says there's no room behind: back off anyway (a short, 'blind' reverse) only when the map
+    check can't be believed - the pose is lost / unsure / outside the court - and only `max_used` times per waypoint.
+    10 Dec runs 1 and 2: with a wrong pose the map put a wall behind the car ("no room to reverse (0.0 m clear
+    behind)" 121 and 79 times), it never backed out of a poster 1.1 m ahead and skipped 34-35 waypoints as stuck.
+    There is no rear camera: keep the reverse short (blind_reverse_dist)."""
+    return map_room < min_room and not pose_trusted and used < max_used
+
+
 class HeadingPID:
     """PID on heading error (rad, left positive) -> angular.z for car_control.
 

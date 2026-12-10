@@ -255,3 +255,18 @@ def test_real_green_frame_8_dec():
 
 def test_zone_hsv_has_all_four_colours():
     assert set(ZONE_HSV) == {'green', 'blue', 'red', 'yellow'}
+
+
+def test_revive_pose_prefers_a_fresh_ekf_pose():
+    """10 Dec run 1: AMCL was revived at a minutes-old confident pose and sat 4.8 m off; use the EKF when fresh."""
+    from sar_mission.zone_landmarks import revive_pose
+    fs = {'pose': [1.0, -2.0, 0.5], 'std': 0.3, 'yaw_std': 0.05, 'state': 'ok'}
+    last_good = (-2.14, -2.87, -1.2, 0.0)
+    pose, src = revive_pose(fs, 0.5, last_good, 0.3, fix_sd=0.15)
+    assert src.startswith('EKF') and pose[:3] == (1.0, -2.0, 0.5)
+    assert pose[4] == 0.3                                   # the EKF's own spread, not tighter
+    # stale or lost EKF: the last confident AMCL pose, turned by the odometry since
+    for fs2, age in ((fs, 5.0), (dict(fs, state='lost'), 0.5), (None, 0.0)):
+        pose, src = revive_pose(fs2, age, last_good, 0.3, fix_sd=0.15)
+        assert src.startswith('last confident') and abs(pose[2] - (-0.9)) < 1e-9
+    assert revive_pose(None, 0.0, None, None, 0.15)[0] is None

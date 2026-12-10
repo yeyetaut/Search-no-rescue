@@ -227,6 +227,10 @@ sar_mission:
     three_point_min_bearing_deg: 60.0  # ... only when the target is at least this far off the nose
     max_reverse_dist: 0.7        # m per reverse. 9 Dec: 0.7 (was 1.2): reverses were too long
     stuck_reverse_dist: 0.5      # m to back out when stuck
+    blind_reverse_dist: 0.35     # stuck, no room behind on the map, but the pose is lost / unsure / off the court:
+                                 #   back off this far anyway (no rear camera: keep it short). 10 Dec runs 1-2: a
+                                 #   wrong pose put a wall behind the car and it stood at a poster for minutes
+    max_blind_reverses_per_waypoint: 2
     blocked_reverse_after: 1.0   # s nose-to-wall ('blocked') before reversing at full lock towards the goal side
     blocked_clear_after: 0.5     # s not blocked before that timer restarts (9 Dec: clear <-> blocked flicker reset it)
     scan_max_age: 0.8            # s: an older depth scan stops the car (was 0.5: 18 stale stops while YOLO ran)
