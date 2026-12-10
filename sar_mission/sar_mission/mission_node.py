@@ -59,7 +59,7 @@ from sar_mission.arena import (car_inside_zone, revisit_points,
 from sar_mission.avoidance import (blind_reverse_allowed, blocked_turn_side, obstacle_ranges, JoltMeter,
                                    StallDetector, AvoidParams,
                                    HeadingPID,
-                                   SteeringFilter, arc_pose, choose_command,
+                                   SteeringFilter, arc_pose, choose_command, path_clearance,
                                    reverse_turn_done, reverse_turn_side)
 from sar_mission.coverage import (CoverageGrid, CoverageParams, distance_field, exit_time_needed,
                                   expected_new_targets, extra_search_budget, extra_search_cost, field_distance,
@@ -215,8 +215,16 @@ class MissionNode(FastLogMixin, Node):
         self.drive = P('drive', True)
         self.ring = tuple(P('ring', list(default_ring(self.court_w, self.court_l, self.zone_size))))
         custom = P('custom_route', [0.0])  # flat [x1, y1, x2, y2, ...] in arena frame; [0.0] = use default
+        # custom_route_headings (10 Dec tours): deg in the arena frame per custom waypoint (999 = none). After reaching
+        # such a waypoint the car turns (forward / reverse arcs) to face that way, then goes on. Keyed by the waypoint
+        # itself, so it survives route edits (exit, re-plans) without shifting onto other waypoints.
+        self.wp_headings = {}
         if len(custom) >= 2:
             self.route = [(custom[i], custom[i + 1]) for i in range(0, len(custom) - 1, 2)]
+            hd = list(P('custom_route_headings', [999.0]))
+            for i, w in enumerate(self.route):
+                if i < len(hd) and abs(float(hd[i])) < 360.0:
+                    self.wp_headings[w] = math.radians(float(hd[i]))
         else:
             self.route = self.off_glass(search_route(self.start_xy, self.ring, P('lanes', [-1.75, 0.0, 1.75]),
                                                      P('lane_half_length', 3.0)))
@@ -519,6 +527,23 @@ class MissionNode(FastLogMixin, Node):
         self.clip_map_to_court = P('clip_map_to_court', True)
         self.reverse_startup = P('reverse_startup_s', 3.0)    # ESC brake -> reverse takes 1.3-2.6 s (3 Dec)
         self.max_reverse_turns = P('max_reverse_turns_per_waypoint', 3)
+        # waypoint headings (custom_route_headings): turn until within tol, give up after timeout s
+        self.wp_heading_tol = math.radians(P('waypoint_heading_tol_deg', 15.0))
+        self.wp_heading_timeout = P('waypoint_heading_timeout', 20.0)
+        self.align_fwd_dist = P('align_forward_dist', 0.35)   # m per forward full-lock arc while turning
+        self.align_rev_dist = P('align_reverse_dist', 0.35)   # m per reverse arc (opposite lock) while turning
+        # then stand still this long facing the heading (posters, zone_fix / cone landmarks get still frames); only
+        # waypoints with a heading dwell. Replaces the look pause there.
+        self.wp_dwell = P('waypoint_dwell_s', 1.5)
+        # forward escape (10 Dec run 2, after C1): blocked ahead ('blocked' = best heading < escape_dist) and no room
+        # behind -> creep forward at full lock towards the side with room instead of standing still until the
+        # waypoint is skipped (2 waypoints skipped in 7 s, pinned by a cone 0.3 m ahead and the wall behind)
+        self.forward_escape = P('forward_escape', True)
+        self.forward_escape_dist = P('forward_escape_dist', 0.35)       # m per escape arc
+        self.forward_arc_margin = P('forward_arc_margin', 0.2)          # m of arc that must stay clear beyond it
+        self.max_forward_escapes = P('max_forward_escapes_per_waypoint', 2)
+        # search waypoints blocked / cut off on the A* map move to the nearest reachable free cell (0 = off)
+        self.wp_relocate_max = P('waypoint_relocate_max', 1.0)
         self.car_rear_offset = P('car_rear_offset', 0.45)     # camera -> rear bumper (m) - MEASURE
         self.rear_clearance = P('rear_clearance', 0.25)       # no map obstacle / wall this close to the bumper
         self.report_dir = os.path.expanduser(P('report_dir', '~/sar_reports'))
@@ -551,6 +576,9 @@ class MissionNode(FastLogMixin, Node):
         self.latest_rgb = None        # latest RGB message, processed by the perception thread
         self.progress_ref = None      # (time, x, y) for stuck detection
         self.reversing = None         # active reverse manoeuvre (dict), see start_reverse()
+        self.forward_seg = None       # active forward full-lock arc (dict), see start_forward_arc()
+        self.aligning = None          # turning to a waypoint heading (dict), see start_align()
+        self.forward_escapes = 0      # forward escapes at the current waypoint
         self.reverse_turns_used = 0   # 3-point turns at the current waypoint
         self.blocked_since = None     # time the avoidance first reported 'blocked'
         self.blocked_reverses = 0     # blocked -> reverse manoeuvres at the current waypoint
@@ -737,6 +765,61 @@ class MissionNode(FastLogMixin, Node):
             self.build_zone_distances()
         if self.route_mode == 'coverage' and not self.coverage_planned and self.arena_anchored:
             self.plan_coverage_in_background()
+        self.relocate_route_waypoints()
+
+    def relocate_route_waypoints(self):
+        """Move the remaining search waypoints that are blocked on the A* map (inflated wall / box, a learned
+        standee's disc) or cut off from the car to the nearest free cell the car can reach (within
+        waypoint_relocate_max m), keeping their heading. 10 Dec run 3: R1 (2.29, 4.19) was 0.41 m from the INJURED
+        standee at (2.0, 3.9) (blocked disc 0.6 m); A*'s own goal snap landed in a pocket between that disc and the
+        inflated walls: 'No path to waypoint 8 - driving reactively' + turning-circle reverses with no room."""
+        pl = getattr(self, 'planner', None)
+        max_move = getattr(self, 'wp_relocate_max', 0.0)
+        if (not isinstance(pl, GridPlanner) or not isinstance(max_move, (int, float)) or max_move <= 0
+                or getattr(self, 'state', '') not in ('WAIT', 'SEARCH')
+                or not hasattr(self, 'route') or self.wp_index >= len(self.route)):
+            return
+        import cv2
+        ok = ~pl.blocked
+        if self.pose is not None:
+            s = pl.nearest_free(pl.to_cell(tuple(self.pose[:2])))
+            if s is not None:
+                _, labels = cv2.connectedComponents(ok.astype(np.uint8), connectivity=4)
+                reach = labels == labels[s]
+                if reach.sum() >= 0.2 * ok.sum():   # the car in a tiny pocket = a bad pose: don't follow it
+                    ok = reach
+        k = int(math.ceil(max_move / pl.res))
+        moved_current = False
+        for i in range(self.wp_index, len(self.route)):
+            w = self.route[i]
+            c = pl.to_cell(self.arena.arena_to_odom(*w))
+            if pl.inside(c) and ok[c]:
+                continue
+            r0, c0 = max(0, c[0] - k), max(0, c[1] - k)
+            rr, cc = np.nonzero(ok[r0:max(r0, c[0] + k + 1), c0:max(c0, c[1] + k + 1)])
+            if not len(rr):
+                self.get_logger().warn(f'Waypoint {i} {w} is blocked on the A* map and nothing free is within '
+                                       f'{max_move:.1f} m - left as it is', throttle_duration_sec=10.0)
+                continue
+            d2 = (rr + r0 - c[0]) ** 2 + (cc + c0 - c[1]) ** 2
+            j = int(np.argmin(d2))
+            if d2[j] > k * k:
+                continue
+            nx, ny = pl.to_world((int(rr[j] + r0), int(cc[j] + c0)))
+            ax, ay, _ = self.arena.odom_to_arena(nx, ny)
+            new = (round(float(ax), 2), round(float(ay), 2))
+            heads = getattr(self, 'wp_headings', {})
+            if w in heads:
+                heads[new] = heads.pop(w)
+            self.route[i] = new
+            moved_current |= i == self.wp_index
+            self.get_logger().info(f'Waypoint {i} ({w[0]:+.2f}, {w[1]:+.2f}) is blocked or cut off on the A* map '
+                                   f'(walls / standees): moved {math.dist(w, new):.2f} m to ({new[0]:+.2f}, '
+                                   f'{new[1]:+.2f})' + (' - heading kept' if new in heads else ''))
+        if moved_current:
+            self.plan = None
+            if hasattr(self, 'plan_busy'):
+                self.replan()
 
     def planning_now(self) -> bool:
         return self.cov_thread is not None and self.cov_thread.is_alive()
@@ -2029,6 +2112,9 @@ class MissionNode(FastLogMixin, Node):
                 return self.finish('reached exit zone')
             return self.send(0.0, 0.0)
 
+        if self.aligning is not None:
+            return self.align_step(now)   # reached the waypoint, turning to its heading
+
         x, y, yaw = self.pose
         gx, gy = self.route[self.wp_index]
         waypoint = self.current_goal()
@@ -2046,6 +2132,9 @@ class MissionNode(FastLogMixin, Node):
             arrived = math.dist(goal, (x, y)) < self.wp_radius
         if arrived:
             self.get_logger().info(f'Reached waypoint {self.wp_index} ({gx}, {gy})')
+            h = self.wp_headings.get((gx, gy)) if self.state == 'SEARCH' and not final_exit else None
+            if h is not None:
+                return self.start_align(now, h)
             return self.next_waypoint()
         if now - self.wp_start > self.wp_timeout and not final_exit:   # never 'skip' into the exit zone
             self.get_logger().warn(f'Waypoint {self.wp_index} ({gx}, {gy}) timed out - skipping')
@@ -2053,6 +2142,8 @@ class MissionNode(FastLogMixin, Node):
 
         if self.reversing is not None:
             return self.continue_reverse(now, path, goal)
+        if self.forward_seg is not None:
+            return self.continue_forward(now)
 
         # Stop-and-look: the camera blurs while moving, so pause regularly for sharp frames
         if now < self.pause_until:
@@ -2292,12 +2383,139 @@ class MissionNode(FastLogMixin, Node):
         self.heading_pid.soft_reset()
         self.send(0.0, 0.0)
 
+    # ------------------------------------------------------------------ forward arcs (escape, turning to a heading)
+    def arc_clear(self, ranges, angles, side: int, length: float) -> float:
+        """Free length (m, up to `length`) of the full-lock forward arc to `side` (+1 left) in the scan: the same
+        arc model choose_command uses (path_clearance at the candidate span's edge)."""
+        span = math.radians(getattr(self.avoid, 'candidate_span_deg', 50.0))
+        r = path_clearance(ranges, angles, [side * span], self.avoid.half_width, self.turn_radius, max_len=length)
+        return float(r[0])
+
+    def escape_side(self, bearing: float, ranges, angles) -> int:
+        """Forward escape: the side with the longer free arc; the goal side on a tie (within 0.1 m)."""
+        look = self.forward_escape_dist + self.forward_arc_margin + 0.5
+        left, right = self.arc_clear(ranges, angles, 1, look), self.arc_clear(ranges, angles, -1, look)
+        if abs(left - right) < 0.1:
+            return 1 if bearing >= 0 else -1
+        return 1 if left > right else -1
+
+    def start_forward_arc(self, now: float, ranges, angles, side: int, dist: float, why: str) -> bool:
+        """Drive forward up to dist m at full lock towards `side`, if that arc is free for dist + forward_arc_margin.
+        False (nothing sent) if it isn't."""
+        room = self.arc_clear(ranges, angles, side, dist + self.forward_arc_margin + 0.05)
+        go = min(dist, room - self.forward_arc_margin)
+        if go < 0.1:
+            self.get_logger().warn(f'{why}, but no room ahead ({room:.2f} m free on the '
+                                   f'{"left" if side > 0 else "right"} arc)', throttle_duration_sec=3.0)
+            return False
+        start = self.odom_xy()
+        self.forward_seg = dict(t0=now, start=start, last=start, moved=0.0, side=side, dist=go,
+                                deadline=now + self.reverse_startup + 1.5 * go / max(0.1, self.avoid.speed))
+        self.get_logger().info(f'{why}: forward {go:.2f} m at full lock {"left" if side > 0 else "right"}')
+        self.steer_filter.reset()
+        self.heading_pid.soft_reset()
+        self.send(self.avoid.speed, side * self.avoid.max_steer)
+        return True
+
+    def continue_forward(self, now: float):
+        f = self.forward_seg
+        here = self.odom_xy()
+        step = math.dist(here, f['last'])
+        f['last'] = here
+        if step <= self.reverse_max_step:      # a bigger step is an odometry jump, not driving
+            f['moved'] += step
+        why = None
+        if f['moved'] >= f['dist']:
+            why = f'moved {f["moved"]:.2f} m'
+        elif now > f['deadline']:
+            why = f'timed out after {f["moved"]:.2f} m'
+        elif self.scan is not None:
+            ranges, angles = self.scan_with_walls()
+            if self.arc_clear(ranges, angles, f['side'], self.forward_arc_margin + 0.1) < self.forward_arc_margin:
+                why = f'arc blocked after {f["moved"]:.2f} m'
+        if why is None:
+            return self.send(self.avoid.speed, f['side'] * self.avoid.max_steer)
+        self.get_logger().info(f'Forward arc done: {why}')
+        self.forward_seg = None
+        self.wp_start += now - f['t0']    # manoeuvring doesn't count towards the waypoint timeout
+        self.progress_ref = None
+        self.steer_filter.reset()
+        self.heading_pid.soft_reset()
+        self.send(0.0, 0.0)
+
+    # ------------------------------------------------------------------ waypoint headings (custom_route_headings)
+    def start_align(self, now: float, heading: float):
+        """Reached a waypoint with a heading (arena frame, rad): turn to face it before the next waypoint."""
+        self.aligning = dict(target=heading, t0=now, deadline=now + self.wp_heading_timeout, last='')
+        _, _, ayaw = self.arena_pose()
+        self.get_logger().info(f'Waypoint {self.wp_index}: turning to face {math.degrees(heading):+.0f} deg '
+                               f'(now {math.degrees(ayaw):+.0f})')
+        self.send(0.0, 0.0)
+
+    def align_step(self, now: float):
+        """One control tick of turning in place-ish (Ackermann: alternate forward and reverse full-lock arcs, both
+        rotate the car the same way) until within waypoint_heading_tol_deg, or waypoint_heading_timeout s."""
+        a = self.aligning
+        if self.state != 'SEARCH':                # exit started meanwhile: the route was rebuilt from here
+            self.aligning = self.forward_seg = None
+            return self.send(0.0, 0.0)
+        if 'dwell_until' in a:                    # facing the heading: stand still for sharp frames that way
+            if now < a['dwell_until']:
+                return self.send(0.0, 0.0)
+            self.aligning = None
+            self.next_waypoint()
+            self.pause_until = self.last_pause = now   # the dwell was the look pause: don't stop twice
+            return
+        if self.reversing is not None:
+            return self.continue_reverse(now, None, tuple(self.pose[:2]))
+        if self.forward_seg is not None:
+            return self.continue_forward(now)
+        _, _, ayaw = self.arena_pose()
+        err = wrap_angle(a['target'] - ayaw)
+        done = None
+        if abs(err) <= self.wp_heading_tol:
+            done = f'facing {math.degrees(a["target"]):+.0f} deg (off by {math.degrees(err):+.0f}) after {now - a["t0"]:.0f} s'
+        elif now > a['deadline']:
+            done = (f'heading {math.degrees(a["target"]):+.0f} deg not reached in {self.wp_heading_timeout:.0f} s '
+                    f'(off by {math.degrees(err):+.0f}) - going on')
+        if done is None and self.scan is not None:
+            side = 1 if err > 0 else -1
+            ranges, angles = self.scan_with_walls()
+            # just enough arc to turn the rest of the way (forward radius turn_radius, reverse turn_radius/frac)
+            fwd = max(0.15, min(self.align_fwd_dist, self.turn_radius * abs(err)))
+            rev = max(0.3, min(self.align_rev_dist, self.turn_radius / self.reverse_steer_frac * abs(err)))
+            why = f'Turning to the waypoint heading ({math.degrees(err):+.0f} deg to go)'
+            # alternate (a K-turn stays near the waypoint); forward first, and forward only for the last bit
+            if (a['last'] != 'fwd' or abs(err) < math.radians(30)) and \
+                    self.start_forward_arc(now, ranges, angles, side, fwd, why):
+                a['last'] = 'fwd'
+                return
+            if self.allow_reverse and self.start_reverse(now, wheel=-side, side=0, dist=rev, why=why):
+                a['last'] = 'rev'
+                return
+            if a['last'] == 'fwd' and self.start_forward_arc(now, ranges, angles, side, fwd, why):
+                return
+            done = f'no room to turn (off by {math.degrees(err):+.0f} deg) - going on'
+        if done is None:
+            return self.send(0.0, 0.0)            # no scan yet
+        self.get_logger().info(f'Waypoint {self.wp_index} heading: {done}')
+        if self.wp_dwell > 0:
+            a['dwell_until'] = now + self.wp_dwell
+            self.get_logger().info(f'dwell at waypoint {self.wp_index} ({self.wp_dwell:.1f} s, facing '
+                                   f'{math.degrees(ayaw):+.0f} deg)')
+            return self.send(0.0, 0.0)
+        self.aligning = None
+        return self.next_waypoint()
+
     def reset_goal_state(self):
         """A new goal at the current waypoint index (next waypoint, or the route changed): forget the old path
         and the per-waypoint counters."""
         self.reverse_turns_used = 0
         self.blocked_reverses = 0
         self.blind_reverses = 0
+        self.forward_escapes = 0
+        self.forward_seg = None
+        self.aligning = None
         self.blocked_since = None
         self.wp_start = time.monotonic()
         self.progress_ref = None
@@ -2313,6 +2531,7 @@ class MissionNode(FastLogMixin, Node):
         self.wp_index += 1
         self.reset_goal_state()
         self.maybe_replan_live_coverage()
+        self.relocate_route_waypoints()
         self.replan()
 
     def check_stuck(self, now, v, steer, bearing=0.0, ranges=None, angles=None) -> bool:
@@ -2341,6 +2560,10 @@ class MissionNode(FastLogMixin, Node):
                                          'Stuck, no room behind on the map but the pose is untrusted: blind',
                                          blind=True)):
                 self.blind_reverses += 1
+            elif (self.forward_escape and ranges is not None and self.forward_escapes < self.max_forward_escapes
+                  and self.start_forward_arc(now, ranges, angles, self.escape_side(bearing, ranges, angles),
+                                             self.forward_escape_dist, 'Stuck, no room behind: forward escape')):
+                self.forward_escapes += 1
             else:
                 if final_exit:
                     # skipping the last exit waypoint would end the mission wherever the car is
