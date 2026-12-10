@@ -40,8 +40,10 @@ ZONE_HSV: Dict[str, List[Tuple[Tuple[int, int, int], Tuple[int, int, int]]]] = {
     'green': [((45, 60, 50), (95, 255, 255))],        # teal mat: H 83 (p10 54) S 102 V 105 on 8 Dec
     'blue': [((96, 80, 40), (130, 255, 255))],
     'red': [((0, 110, 60), (8, 255, 255)), ((170, 110, 60), (179, 255, 255))],
-    # TUNE on a photo of the real mat: the wood floor is H 19-22 S ~115, so this box starts above both.
-    'yellow': [((24, 140, 120), (34, 255, 255))],
+    # The wood floor is H 17-22 (S 30-128 depending on the light), so hue >= 24 keeps it out.
+    # 10 Dec yellow start frame (tour_124337, the mat under the camera): H 30-33 S 132-174 V 150-184 (p10-p90);
+    # wood floor H 17-21 S 30-96. Was S >= 140 (missed a quarter of the mat).
+    'yellow': [((24, 110, 110), (36, 255, 255))],
 }
 
 # Zone mat centres in the arena frame (m). FIRST GUESS = where the car's camera stood in each zone on 8 Dec
@@ -96,6 +98,38 @@ def horizon_row(K: Sequence[float], floor: FloorPlane, u: float = None) -> float
     u = cx if u is None else u
     n = floor.normal                       # n . ((u-cx)/fx, (v-cy)/fy, 1) = 0
     return cy - fy * (n[0] * (u - cx) / fx + n[2]) / n[1]
+
+
+def drop_standing(mask: np.ndarray, K: Sequence[float], floor: FloorPlane, rise_px: int = 3,
+                  margin_px: int = 4) -> np.ndarray:
+    """The mask without things that stand up from the floor: for each blob (8-connected) that reaches more than
+    rise_px above the horizon, the columns its above-horizon part spans (+- margin_px) are cleared from the blob.
+    A mat or tape lies flat, so it is entirely below the horizon; a cone, a person's legs or a standee stands up
+    through it. 10 Dec (tours 123213 / 124337): every 'red mat' sighting was an orange cone (H 5-8, inside the red
+    box), whose body, put onto the floor plane, became a long streak to the edge of the grid -> 'cut off'.
+    Only the cone's own columns go, so a mat partly behind a cone keeps the rest of its blob."""
+    import cv2
+    if not mask.any():
+        return mask
+    n, lab, st, _ = cv2.connectedComponentsWithStats((mask > 0).astype(np.uint8), connectivity=8)
+    out = mask.copy()
+    w_img = mask.shape[1]
+    hz = horizon_row(K, floor, np.arange(w_img, dtype=float))          # per column
+    for i in range(1, n):
+        x, y, w, h, _ = st[i]
+        cols = np.arange(x, x + w)
+        if not (y < hz[cols].max() - rise_px):
+            continue                                                      # lies flat
+        sub = lab[y:y + h, x:x + w] == i
+        rows = np.arange(y, y + h)[:, None]
+        above = sub & (rows < hz[cols][None, :] - rise_px)
+        cu = np.nonzero(above.any(axis=0))[0]
+        if cu.size == 0:
+            continue
+        c0, c1 = max(0, x + cu.min() - margin_px), min(w_img, x + cu.max() + margin_px + 1)
+        blob = lab[:, c0:c1] == i
+        out[:, c0:c1][blob] = 0
+    return out
 
 
 def ground_to_pixels(fwd: np.ndarray, left: np.ndarray, K: Sequence[float], floor: FloorPlane
@@ -166,7 +200,7 @@ class OnMat:
 def analyse_frame(bgr: np.ndarray, K: Sequence[float], floor: FloorPlane, colours: Sequence[str] = None,
                   ranges=None, max_range: float = 3.5, min_area: float = 0.15, max_area: float = 3.0,
                   res: float = 0.02, line_m: float = 0.14, min_cells: int = 40, strip_len: float = 0.3,
-                  strip_half_width: float = 0.25, min_on_fraction: float = 0.7
+                  strip_half_width: float = 0.25, min_on_fraction: float = 0.7, drop_upright: bool = True
                   ) -> Tuple[List[ZoneSighting], Optional[OnMat]]:
     """Zone mats in one frame -> (sightings, on_mat).
 
@@ -176,12 +210,15 @@ def analyse_frame(bgr: np.ndarray, K: Sequence[float], floor: FloorPlane, colour
     the camera height are above the horizon and never reach the grid.
     sightings: one per colour (its largest blob), area min_area..max_area m^2 within max_range. `complete` = the
       blob doesn't touch the edge of what the camera sees, so its centre is not cut off.
+    drop_upright: first remove blobs that stand up through the horizon (drop_standing: cones, legs, standees).
+    The grid spans +-max_range sideways (10 Dec: it was +-2.0 m, so with the 100 deg lens a mat 1.7 m or more ahead
+    and to one side touched the grid's own border and read 'cut off' while it was whole in the image).
     on_mat: the near strip straight ahead (strip_len m from the nearest visible floor, +-strip_half_width) is at
       least min_on_fraction one zone colour (tape is too thin to fill it): the car is at that mat.
     """
     import cv2
     H, W = bgr.shape[:2]
-    bev = birds_eye(K, floor, W, H, res=res, f_max=max_range + 0.1)
+    bev = birds_eye(K, floor, W, H, res=res, f_max=max_range + 0.1, l_max=max(2.0, max_range))
     hsv = cv2.cvtColor(cv2.GaussianBlur(bgr, (5, 5), 0), cv2.COLOR_BGR2HSV)
     k = max(3, int(round(line_m / res)) | 1)
     open_k = cv2.getStructuringElement(cv2.MORPH_RECT, (k, k))
@@ -190,7 +227,10 @@ def analyse_frame(bgr: np.ndarray, K: Sequence[float], floor: FloorPlane, colour
              & (bev.F <= bev.near_fwd + strip_len))
     sightings, on_mat = [], None
     for colour in (colours or list((ranges or ZONE_HSV))):
-        raw = bev.warp(zone_mask(hsv, colour, ranges))
+        cm = zone_mask(hsv, colour, ranges)
+        if drop_upright:
+            cm = drop_standing(cm, K, floor)
+        raw = bev.warp(cm)
         raw = cv2.morphologyEx(raw, cv2.MORPH_CLOSE, close_k)              # specks of glare inside the mat
         if strip.any():
             frac = float((raw[strip] > 0).mean())

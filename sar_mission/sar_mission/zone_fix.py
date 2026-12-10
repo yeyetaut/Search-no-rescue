@@ -62,7 +62,7 @@ from sar_mission.fast_log import FastLogMixin
 from sar_mission.profiling import ThreadProfile
 from sar_mission.cone_landmarks import (cone_decision, cone_fix_std, cone_ok, depth_range, detect_cones, load_cones,
                                         localise_from_cones, match_cones, pairs_consistent, pose_from_cones,
-                                        with_depth)
+                                        tip_only, with_depth)
 from sar_mission.depth_scan import FloorPlane, load_floor
 from sar_mission.landmark_fusion import Fix, fix_to_json, obs_to_json
 from sar_mission.zone_landmarks import (CentreEstimator, FixAgreement, analyse_frame, car_pose_from_sighting,
@@ -100,6 +100,10 @@ class ZoneFix(FastLogMixin, Node):
         # fuse: a fix from a cone further than cone_far_range is only used while the EKF is unsure (sd >
         # cone_far_min_sd). 9 Dec drive 1: a 3.5 m cone read 0.65 m short at the start, where the pose was known.
         self.cone_far_range, self.cone_far_min_sd = P('cone_far_range', 2.5), P('cone_far_min_sd', 0.3)
+        # a cone whose tip and base distances disagree is still used from its tip alone within this range (m; 0 =
+        # off). 10 Dec: the base read 0.3-1.5 m nearer than the tip on most cones past 2 m (pitch error, red lines
+        # under them), so cones further than ~2 m were never clean (cone_landmarks.cone_ok)
+        self.cone_tip_only_range = P('cone_tip_only_range', 2.5)
         # cone distance from the ZED's stereo depth where it has one (cone_landmarks.depth_range); off until it is
         # checked on the car (CPU: a depth image every frame, ~0.9 MB at 11 Hz)
         self.cone_depth = P('cone_depth', False)
@@ -415,12 +419,14 @@ class ZoneFix(FastLogMixin, Node):
         log = self.get_logger()
         good, notes = [], []
         for s in sightings:
-            ok, why = cone_ok(s, self.cone_max_range)
+            ok, why = cone_ok(s, self.cone_max_range, tip_only_range=self.cone_tip_only_range)
             dr = f' stereo {s.depth_range:.2f}' if math.isfinite(s.depth_range) else ''
+            tip = ok and why.startswith('clean (tip only')
             notes.append(f'{s.range:.2f} m at {math.degrees(s.bearing):+.0f} deg '
-                         f'(tip {s.range_top:.2f} base {s.range_base:.2f}{dr}){"" if ok else ": " + why}')
+                         f'(tip {s.range_top:.2f} base {s.range_base:.2f}{dr})'
+                         f'{": tip only" if tip else "" if ok else ": " + why}')
             if ok:
-                good.append(s)
+                good.append(tip_only(s) if tip else s)
         seen = f'CONES {len(good)}/{len(sightings)} clean: ' + '; '.join(notes)
         if not good:
             log.info(seen)

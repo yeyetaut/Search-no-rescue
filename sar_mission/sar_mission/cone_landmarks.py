@@ -110,14 +110,47 @@ def _row_width(rows: np.ndarray) -> float:
     return float(np.median(counts[counts > 0]))
 
 
+def _base_above_line(blob: np.ndarray, x0: int, y0: int, u_axis: float, hz: float, v_base: float,
+                     max_run_px: float, half: float = 1.0) -> float:
+    """The cone's base row, walking down from the horizon along the axis: the last row before the red run through
+    the axis gets wider than max_run_px (a floor line the cone stands on or in front of) or the blob leaves the
+    body's columns (axis +- half px). 10 Dec: red lines under / in front of cones made the base read 0.4-1.5 m nearer than the tip
+    (tip 3.22 base 2.29, tip 3.87 base 2.33), so no cone beyond ~2.5 m was ever clean."""
+    h, w = blob.shape
+    c = int(round(u_axis)) - x0
+    if not (0 <= c < w):
+        return v_base
+    r0 = max(0, int(math.ceil(hz)) - y0)
+    k = int(math.ceil(half))
+    last = None
+    for r in range(r0, h):
+        row = blob[r]
+        win = np.nonzero(row[max(0, c - k):c + k + 1])[0]
+        if win.size == 0:
+            break                                          # the blob left the body's columns: base = the row above
+        cc = max(0, c - k) + int(win[np.argmin(np.abs(win + max(0, c - k) - c))])   # the set pixel nearest the axis
+        lo = cc
+        while lo > 0 and row[lo - 1]:
+            lo -= 1
+        hi = cc
+        while hi < w - 1 and row[hi + 1]:
+            hi += 1
+        if hi - lo + 1 > max_run_px and last is not None:
+            break                                          # a floor line: the cone ended above it
+        last = r
+    return float(y0 + last) if last is not None else v_base
+
+
 def detect_cones(bgr: np.ndarray, K: Sequence[float], floor: FloorPlane, height: float = CONE_HEIGHT,
                  base_r: float = CONE_BASE_R, min_height_px: int = 12, max_range: float = 6.0,
-                 tip_px: float = 2.0, base_px: float = 1.5, body_r_low: float = 0.11, taper: float = 0.75
-                 ) -> List[ConeSighting]:
+                 tip_px: float = 2.0, base_px: float = 1.5, body_r_low: float = 0.11, taper: float = 0.75,
+                 line_factor: float = 2.5) -> List[ConeSighting]:
     """Red cones standing in view -> sightings, nearest first. tip_px / base_px: how many pixels the tip / base
     row is typically off (the thin tip barely shows), for weighting the two distances. body_r_low: the cone body's
     radius 15-40 % of the way up from the base (for the width check); taper: the upper part must be at most this
-    fraction of the lower part's width."""
+    fraction of the lower part's width. line_factor: below the horizon, a row whose red run through the cone's axis
+    is wider than line_factor x the base plate's width at the tip's distance is a floor line, not the cone: the base
+    is taken above it (_base_above_line; 0 = off)."""
     import cv2
     h_img, w_img = bgr.shape[:2]
     m = cone_mask(cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV))
@@ -149,6 +182,9 @@ def detect_cones(bgr: np.ndarray, K: Sequence[float], floor: FloorPlane, height:
         complete = (y > 0) and (y + h < h_img) and (x > 0) and (x + w < w_img)
         # distance from the tip: the ray meets the plane at the cone's height above its centre
         tip = pixel_to_level_plane(u_tip, v_tip, K, floor, height) if y > 0 else None
+        if tip is not None and line_factor > 0:
+            v_base = _base_above_line(lab[y:y + h, x:x + w] == i, x, y, u_axis, hz, v_base,
+                                      line_factor * K[0] * 2 * base_r / max(math.hypot(*tip), 0.3), half + 2)
         # distance from the base: the ray meets the floor at the base plate's front edge -> + base_r to the centre
         base = pixel_to_level_plane(u_axis, v_base + 0.5, K, floor, 0.0) if y + h < h_img else None
         if base is not None:
@@ -229,18 +265,33 @@ def with_depth(s: ConeSighting, r_depth: Optional[float], max_rel: float = 0.35)
     return dataclasses.replace(s, fwd=s.fwd * k, left=s.left * k, depth_range=float(r_depth))
 
 
-def cone_ok(s: ConeSighting, max_range: float = 4.0, max_mismatch: float = 0.2, rel_mismatch: float = 0.12
-            ) -> Tuple[bool, str]:
+def cone_ok(s: ConeSighting, max_range: float = 4.0, max_mismatch: float = 0.2, rel_mismatch: float = 0.12,
+            tip_only_range: float = 0.0) -> Tuple[bool, str]:
     """Good enough to locate the car from: whole cone in view, within max_range, and the tip and base distances
-    agree (within max_mismatch m or rel_mismatch of the range, whichever is larger)."""
+    agree (within max_mismatch m or rel_mismatch of the range, whichever is larger).
+    tip_only_range > 0: if they don't agree but the tip is in view within this range, the cone is still usable
+    from its tip alone ('clean (tip only ...)': use tip_only(s)). With the camera 0.14 m up, one pixel moves the base
+    distance ~4x as much as the tip's (r^2 / (f h) vs r^2 / (f (H - h))), and a 0.5 deg pitch error moves the
+    base ~0.4 m at 2.5 m; red floor lines under the cone make it worse."""
     if not s.complete:
         return False, 'cone cut off by the image edge'
     if s.range > max_range:
         return False, f'cone {s.range:.1f} m away (> {max_range:.1f})'
     tol = max(max_mismatch, rel_mismatch * s.range)
     if not abs(s.range_top - s.range_base) <= tol and not math.isfinite(s.depth_range):   # (nan fails too)
+        if tip_only_range > 0 and math.isfinite(s.range_top) and s.range_top <= tip_only_range:
+            return True, f'clean (tip only: tip {s.range_top:.2f} m, base {s.range_base:.2f} m)'
         return False, f'tip says {s.range_top:.2f} m, base {s.range_base:.2f} m (red underneath it?)'
     return True, 'clean'
+
+
+def tip_only(s: ConeSighting) -> ConeSighting:
+    """The sighting moved to its tip distance (same bearing): for a cone_ok 'tip only' verdict."""
+    r = s.range
+    if not (math.isfinite(s.range_top) and r > 1e-6):
+        return s
+    k = s.range_top / r
+    return dataclasses.replace(s, fwd=s.fwd * k, left=s.left * k)
 
 
 def to_arena(pose: Tuple[float, float, float], fwd: float, left: float) -> Tuple[float, float]:
