@@ -157,6 +157,27 @@ class GridPlanner:
         return [self.to_world(c) for c in reversed(cells)]
 
 
+def segment_clear(pl: 'GridPlanner', a: Point, b: Point, clearance: float, step: float = 0.05) -> bool:
+    """True if no RAW (un-inflated) map obstacle is within `clearance` of the straight segment a-b. For the exit
+    dock: the mat centre is closer to the side wall than the A* inflation, so A* can't plan the last leg."""
+    r = int(math.ceil(clearance / pl.res))
+    n = max(1, int(math.ceil(math.dist(a, b) / step)))
+    for i in range(n + 1):
+        t = i / n
+        p = (a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t)
+        cr, cc = pl.to_cell(p)
+        if not pl.inside((cr, cc)):
+            return False
+        win = pl.occupied[max(0, cr - r):cr + r + 1, max(0, cc - r):cc + r + 1]
+        if win.any():
+            ys, xs = np.nonzero(win)
+            for yy, xx in zip(ys, xs):
+                q = pl.to_world((max(0, cr - r) + yy, max(0, cc - r) + xx))
+                if math.dist(q, p) < clearance + pl.res / 2:
+                    return False
+    return True
+
+
 def lookahead_point(path: Sequence[Point], pos: Point, lookahead: float) -> Point:
     """Pure-pursuit style target: the first path point at least `lookahead` away, searching from the
     path point closest to the robot (so passed points are ignored)."""

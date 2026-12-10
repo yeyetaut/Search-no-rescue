@@ -145,6 +145,15 @@ sar_mission:
     exit_zone_radius: 0.25       # final exit: done when the whole car is inside the zone square (car_body_half_width,
                                  #   car_rear_offset), or the camera this close to the zone centre
     car_body_half_width: 0.15    # m, half the car's real width (measured 0.30 m wide x 0.40 m long, 10 Dec)
+    exit_dock_dist: 1.2          # 11 Dec: exit via a staging point 1.2 m out from the mat along y, face the mat, drive
+                                 #   straight in (every wheel must be on the mat). 0 = old diagonal approach
+    exit_dock_clearance: 0.18    # straight-in leg skips the A* inflation if no map obstacle is this close to the line
+    exit_inside_margin: 0.08     # docked: whole car this far inside the mat edges ...
+    exit_centre_tol: 0.15        #   ... and the camera this close to the mat centre
+    exit_target_green: [-2.877, 4.275]   # dock targets = mat centres measured on the arena scan (8 Dec
+    exit_target_blue: [2.753, 4.303]     #   maps/court_topdown_0812/court_layout.json); the zone_* values
+    exit_target_yellow: [2.778, -4.31]   #   above are nominal and up to 7 cm off; the scan's right wall is at
+    exit_target_red: [-2.852, -4.335]    #   x ~3.06-3.12, not 3.19
     waypoint_timeout: 30.0
     nominal_speed: 0.3           # m/s the car REALLY drives at `speed` - MEASURE (time it over 5 m)
     exit_safety: 1.5             # time budget: leave when elapsed + exit drive time * exit_safety
@@ -399,6 +408,8 @@ sar_mission:
     # walls, +x along the short edge to yellow (638, 0), +y along the long edge to green (0, 972); blue (638, 972).
     # = arena frame + (court_size / 2). answer_frame start = the old chain via the start pose + answer_start_*.
     answer_file: ~/sar_reports/answers.csv
+    exit_vote: majority          # exit star colour: most votes (>= sign_votes_needed) when it's time to leave, counted
+                                 #   while driving; 'latch' = old first-to-5-of-10, fixed for good
     answer_frame: court_corner
     answer_court_inset: 0.05     # court_corner: answers off the court (depth overshoot) clamped 5 cm inside the walls
     answer_start_x: 0.0

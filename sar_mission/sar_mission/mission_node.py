@@ -51,7 +51,7 @@ from std_msgs.msg import Float32MultiArray, String
 from tf2_ros import Buffer, TransformListener
 from visualization_msgs.msg import Marker, MarkerArray
 
-from sar_mission.arena import (car_inside_zone, revisit_points,
+from sar_mission.arena import (car_inside_zone, revisit_points, dock_heading, dock_point, exit_arrived,
                                ArenaFrame, court_occupancy, court_wall_ranges, default_ring, exit_route, in_court,
                                in_target_area, overlay_occupied,
                                keep_route_off_wall, search_route, away_from_wall, to_local, wall_insets_for, wrap_angle, zone_centers,
@@ -71,8 +71,8 @@ from sar_mission.depth_scan import (FloorCalibrator, FloorEndCheck, FloorPlane, 
 from sar_mission.floor_colour import colour_floor_ranges, floor_mask, nose_on_floor
 from sar_mission.path_follow import (lookahead_target, load_path, nearest_on, passed_point, pursuit_curvature,
                                      segments, steer_fraction)
-from sar_mission.exit_star import ExitLatch
-from sar_mission.planner import GridPlanner, court_bounded, fill_enclosed, inside_obstacle, lookahead_point, way_out
+from sar_mission.exit_star import ExitLatch, ExitVotes
+from sar_mission.planner import segment_clear, GridPlanner, court_bounded, fill_enclosed, inside_obstacle, lookahead_point, way_out
 from sar_mission.pose_ekf import EKFParams, PoseFusion, apply_correction, compose, correction
 from sar_mission.cone_landmarks import load_cones
 from sar_mission.landmark_fusion import relative as lf_relative
@@ -326,6 +326,20 @@ class MissionNode(FastLogMixin, Node):
         # ... but then drive to the exit (the latched exit sign's zone; no sign seen: fallback_exit_color, else the
         # nearest other zone) instead of stopping where the route ended (10 Dec tours: no exit drive at all)
         self.exit_after_route = P('exit_after_route', False)
+        # route done, no exit sign yet: true = guess the zone at once (test tours); false = look at the SAFE posters
+        # again / loop (EXIT_PENDING) until exit_decision_time or the time budget forces the guess (scored run)
+        self.route_done_force_exit = P('route_done_force_exit', True)
+        # exit dock (11 Dec): staging point exit_dock_dist out from the mat along y, turn to face the mat there, then
+        # straight in (no A* inflation if the straight corridor is clear by exit_dock_clearance); docked when the
+        # whole car is exit_inside_margin inside the mat and the camera within exit_centre_tol of its centre.
+        # exit_dock_dist 0 = the old exit (diagonal A* approach, arrival with a 5 cm margin or 0.25 m radius)
+        self.exit_dock_dist = float(P('exit_dock_dist', 1.2))
+        self.exit_dock_clearance = float(P('exit_dock_clearance', 0.18))
+        self.exit_inside_margin = float(P('exit_inside_margin', 0.08))
+        self.exit_centre_tol = float(P('exit_centre_tol', 0.15))
+        # where to dock in each zone (arena frame): the mats as measured on the arena scan (8 Dec court_layout.json),
+        # up to 7 cm off the nominal zone_* centres; the right-hand mats are ~10 cm from the scanned right wall
+        self.exit_targets = {z: tuple(float(v) for v in P(f'exit_target_{z}', list(self.zones[z]))) for z in self.zones}
         self.extra_search_chunk = P('extra_search_chunk', 120.0)        # s planned per stretch, then decide again
         self.target_detect_prob = P('target_detect_prob', 0.8)          # chance a target in view gets reported
         self.points_per_target = P('points_per_target', 6.67)           # class + position
@@ -535,6 +549,10 @@ class MissionNode(FastLogMixin, Node):
             self.get_logger().warn(f"poster_pose '{self.poster_pose}' unknown (amcl | ekf): amcl")
             self.poster_pose = 'amcl'
         self.latch = ExitLatch(window=P('sign_vote_window', 10), required=P('sign_votes_needed', 5))
+        # 'majority' (11 Dec): count star colours while driving (SEARCH / EXIT_PENDING), pick the most-voted one when
+        # it is time to leave. 'latch': the old first-to-sign_votes_needed-of-the-last-window rule, fixed for good.
+        self.exit_vote = str(P('exit_vote', 'majority')).lower()
+        self.votes = ExitVotes(required=P('sign_votes_needed', 5))
         # --- control
         self.avoid = AvoidParams(half_width=P('car_half_width', 0.30), clear_dist=P('clear_dist', 1.2),
                                  stop_dist=P('stop_dist', 0.45), max_steer=P('max_steer', 0.2),
@@ -1288,12 +1306,22 @@ class MissionNode(FastLogMixin, Node):
         # loop (and the depth scan) keep going. Snapshot what it needs; drop the result if the waypoint changed.
         pl, start, wp = self.planner, tuple(self.pose[:2]), self.wp_index
         goal = self.current_goal()
+        dock_leg = (self.exit_dock_dist > 0 and self.state == 'EXIT' and wp == len(self.route) - 1)
         self.plan_busy = True
 
         def work():
             try:
                 try:
-                    path = pl.plan(start, goal)
+                    path = None
+                    if dock_leg:
+                        if segment_clear(pl, start, goal, self.exit_dock_clearance):
+                            path = [start, goal]
+                            self.get_logger().info('Exit dock: straight in to the zone centre')
+                        else:
+                            self.get_logger().warn('Exit dock: straight line to the zone centre blocked on the map '
+                                                   '- using A*')
+                    if path is None:
+                        path = pl.plan(start, goal)
                 except Exception as e:  # noqa: BLE001 - a failed plan just means driving reactively
                     self.get_logger().error(f'A* failed: {e}', throttle_duration_sec=5.0)
                     path = None
@@ -1650,7 +1678,15 @@ class MissionNode(FastLogMixin, Node):
     def _process_matches(self, msg, img_w, matches, poster_stars, frame_stars, rows):
 
         # --- exit star (prioritise star read directly from any matched SAFE poster, then full-frame)
-        if self.exit_color is None:
+        if self.exit_color is None and self.exit_vote == 'majority':
+            stars = [st for st in list(poster_stars.values()) + list(frame_stars)
+                     if st.colour != self.start_zone]          # the start zone is never the exit
+            # only while driving: standing still in WAIT, one misread view would add ~3 votes a second
+            if stars and self.state in ('SEARCH', 'EXIT_PENDING'):
+                self.votes.add(stars)
+                self.get_logger().info(f'saw {stars[0].colour} star (votes: {self.votes.summary()})',
+                                       throttle_duration_sec=1.0)
+        elif self.exit_color is None:
             stars = [st for st in list(poster_stars.values()) + list(frame_stars)
                      if st.colour != self.start_zone]          # the start zone is never the exit
             if stars:
@@ -2323,7 +2359,7 @@ class MissionNode(FastLogMixin, Node):
                 sk = tuple(self.wp_skipped)
                 if self.exit_after_route:
                     return self.start_exit('route done' + (f' ({len(sk)} waypoints skipped)' if sk else ''),
-                                           force=True)
+                                           force=self.route_done_force_exit)
                 return self.finish('route done (stop_after_route)' if not sk else
                                    f'route ended (stop_after_route) with {len(sk)} of {len(self.route)} waypoints '
                                    'SKIPPED: ' + ', '.join(f'{i} {why}' for i, why in sk))
@@ -2398,6 +2434,12 @@ class MissionNode(FastLogMixin, Node):
     def start_exit(self, why: str, force: bool = False):
         """force: time is up, so guess the exit now if the sign hasn't been seen."""
         color = self.exit_color
+        if color is None and self.exit_vote == 'majority':
+            color = self.votes.decide()
+            if color:
+                self.exit_color = color
+                self.get_logger().info(f'EXIT SIGN by majority vote: {color.upper()} (votes: {self.votes.summary()}, '
+                                       f't={self.elapsed():.0f}s)')
         if color is None:
             if not force and self.elapsed() < self.exit_decision_time:
                 if self.state != 'EXIT_PENDING':
@@ -2420,7 +2462,10 @@ class MissionNode(FastLogMixin, Node):
             self.get_logger().warn(f'No exit sign by t={self.elapsed():.0f}s: guessing exit {color}')
             self.exit_color = color
         here = self.arena_pose()[:2]
-        self.route = self.route[:self.wp_index] + exit_route(here, self.zones[color], self.ring)
+        zone = self.exit_targets.get(color, tuple(self.zones[color]))
+        self.route = self.route[:self.wp_index] + exit_route(here, zone, self.ring, self.exit_dock_dist)
+        if self.exit_dock_dist > 0:
+            self.wp_headings[dock_point(zone, self.exit_dock_dist)] = dock_heading(zone)   # face the mat there
         self.reset_goal_state()
         self.get_logger().info(f'{why}: heading to {color.upper()} exit via {self.route[self.wp_index:]}')
         self.set_state('EXIT')
@@ -2500,14 +2545,18 @@ class MissionNode(FastLogMixin, Node):
         # snapped A* goal: that can be well outside the zone
         if final_exit:
             ax, ay, ayaw = self.arena_pose()
-            arrived = (car_inside_zone(ax, ay, ayaw, self.route[-1], self.zone_size, self.car_rear_offset,
-                                       self.car_body_half_width)
-                       or math.dist(waypoint, (x, y)) < self.exit_zone_radius)
+            if self.exit_dock_dist > 0:
+                arrived = exit_arrived(ax, ay, ayaw, self.route[-1], self.zone_size, self.car_rear_offset,
+                                       self.car_body_half_width, self.exit_inside_margin, self.exit_centre_tol)
+            else:
+                arrived = (car_inside_zone(ax, ay, ayaw, self.route[-1], self.zone_size, self.car_rear_offset,
+                                           self.car_body_half_width)
+                           or math.dist(waypoint, (x, y)) < self.exit_zone_radius)
         else:
             arrived = math.dist(goal, (x, y)) < self.wp_radius
         if arrived:
             self.get_logger().info(f'Reached waypoint {self.wp_index} ({gx}, {gy})')
-            h = self.wp_headings.get((gx, gy)) if self.state == 'SEARCH' and not final_exit else None
+            h = self.wp_headings.get((gx, gy)) if self.state in ('SEARCH', 'EXIT') and not final_exit else None
             if h is not None:
                 return self.start_align(now, h)
             return self.next_waypoint()
@@ -2828,7 +2877,7 @@ class MissionNode(FastLogMixin, Node):
     # ------------------------------------------------------------------ waypoint headings (custom_route_headings)
     def start_align(self, now: float, heading: float):
         """Reached a waypoint with a heading (arena frame, rad): turn to face it before the next waypoint."""
-        self.aligning = dict(target=heading, t0=now, deadline=now + self.wp_heading_timeout, last='')
+        self.aligning = dict(target=heading, t0=now, deadline=now + self.wp_heading_timeout, last='', state=self.state)
         _, _, ayaw = self.arena_pose()
         self.get_logger().info(f'Waypoint {self.wp_index}: turning to face {math.degrees(heading):+.0f} deg '
                                f'(now {math.degrees(ayaw):+.0f})')
@@ -2838,7 +2887,7 @@ class MissionNode(FastLogMixin, Node):
         """One control tick of turning in place-ish (Ackermann: alternate forward and reverse full-lock arcs, both
         rotate the car the same way) until within waypoint_heading_tol_deg, or waypoint_heading_timeout s."""
         a = self.aligning
-        if self.state != 'SEARCH':                # exit started meanwhile: the route was rebuilt from here
+        if self.state != a.get('state', 'SEARCH'):   # exit started meanwhile: the route was rebuilt from here
             self.aligning = self.forward_seg = None
             return self.send(0.0, 0.0)
         if 'dwell_until' in a:                    # facing the heading: stand still for sharp frames that way
@@ -2881,7 +2930,7 @@ class MissionNode(FastLogMixin, Node):
         if done is None:
             return self.send(0.0, 0.0)            # no scan yet
         self.get_logger().info(f'Waypoint {self.wp_index} heading: {done}')
-        if self.wp_dwell > 0:
+        if self.wp_dwell > 0 and self.state == 'SEARCH':   # no dwell at the exit staging point
             a['dwell_until'] = now + self.wp_dwell
             self.get_logger().info(f'dwell at waypoint {self.wp_index} ({self.wp_dwell:.1f} s, facing '
                                    f'{math.degrees(ayaw):+.0f} deg)')

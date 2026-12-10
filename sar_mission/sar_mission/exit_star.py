@@ -259,6 +259,38 @@ def detect_star_in_box(bgr: np.ndarray, box) -> Optional[StarDetection]:
                          round(area / scale ** 2, 1), round(solidity, 3), 5)
 
 
+class ExitVotes:
+    """Majority vote over the whole run (11 Dec 2026). There is ONE exit star colour per run, so every other colour
+    seen is a misread; the first-to-5 latch locked in early misreads for good (10 Dec run 3 latched GREEN, a colour
+    no poster has). Votes are only counted, never committed: decide() is asked when it is time to leave."""
+
+    def __init__(self, required: int = 5):
+        self.required = required
+        self.counts = Counter()
+        self._order = []                       # colours in the order they first reached `required` (tie break)
+
+    def add(self, detections: List[StarDetection]) -> None:
+        if detections:
+            c = detections[0].colour           # largest = closest star
+            self.counts[c] += 1
+            if self.counts[c] == self.required:
+                self._order.append(c)
+
+    def decide(self) -> Optional[str]:
+        """The colour with the most votes, if it has at least `required`; a tie goes to the first to get there."""
+        if not self._order:
+            return None
+        top = max(self.counts[c] for c in self._order)
+        return next(c for c in self._order if self.counts[c] == top)
+
+    def summary(self) -> str:
+        return ', '.join(f'{c} {n}' for c, n in self.counts.most_common()) or 'none'
+
+    @property
+    def sightings(self) -> int:
+        return sum(self.counts.values())
+
+
 @dataclass
 class ExitLatch:
     """Commit to an exit colour once `required` of the last `window` star sightings agree."""

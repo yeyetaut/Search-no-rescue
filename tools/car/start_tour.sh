@@ -8,6 +8,9 @@ source /opt/ros/foxy/setup.bash; source ~/ros2_ws/install/setup.bash; source ~/t
 #   (10 Dec: starting along the wall made the car reverse/turn 7 times in 22 s.) Env START_X / START_Y as start_run.sh.
 # Env EXIT=1 (default): after the last step drive to the exit zone (the exit sign's colour; none seen: the nearest
 #   other zone, or env EXIT_COLOR), then MISSION DONE. EXIT=0 = stop where the route ends (as before 10 Dec ~15:00).
+# Env SEARCH_LIMIT / EXIT_DEADLINE / EXIT_DECISION / HARD_STOP / TIME_AVAILABLE / ROUTE_DONE_FORCE: the time budget.
+#   Defaults = test tours (no time-based exit, hard stop 900 s). The scored run uses start_scored.sh, which sets the
+#   competition values and calls this script.
 # STOP: bash ~/premap/stop_car.sh FIRST (the mission node ignores SIGINT and keeps driving), then kill -TERM -<pgid>
 #   (setsid process group), never single nodes. 10 Dec tour_150912: a SIGINT to the group stopped only map_server,
 #   AMCL and the lifecycle manager; the mission drove on and AMCL was revived off the court (7.4 m pose jump).
@@ -75,9 +78,12 @@ sar_mission:
     amcl_reset_from_ekf: true     # 10 Dec 16:20 (user OK): re-seed a wrong AMCL from the sure EKF (r14yellow_161212)
     amcl_reset_inside_obstacle: true
     impact_min_jolt: 9.0
-    search_time_limit: 5000.0
-    exit_deadline: 5000.0
-    exit_decision_time: 5000.0
-    mission_time_limit: 900.0
+    search_time_limit: ${SEARCH_LIMIT:-5000.0}
+    exit_deadline: ${EXIT_DEADLINE:-5000.0}
+    exit_decision_time: ${EXIT_DECISION:-5000.0}
+    mission_time_limit: ${HARD_STOP:-900.0}
+    time_available: ${TIME_AVAILABLE:-600.0}
+    route_done_force_exit: ${ROUTE_DONE_FORCE:-true}
+    sign_votes_needed: ${SIGN_VOTES:-5}
 EOT
 exec ros2 launch sar_mission png_map.launch.py drive:=true rviz:=false map:=$HOME/maps/court_ply.yaml camera_height:=0.147 start_zone:=$ZONE start_yaw_deg:=$YAW start_x:=${START_X:-999.0} start_y:=${START_Y:-999.0} zone_fix:=fuse params_file:=$Y viz:=true

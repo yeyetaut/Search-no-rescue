@@ -274,18 +274,42 @@ def revisit_points(target: Point, seen_from: Sequence[Point], near: float = 1.2,
     return [p for p in pts if in_court(p[0], p[1], width, length, wall_margin)]
 
 
-def exit_route(current: Point, exit_zone: Point, ring=default_ring()) -> List[Point]:
+def exit_route(current: Point, exit_zone: Point, ring=default_ring(), dock_dist: float = 0.0) -> List[Point]:
     """Route to the exit zone: go to the loop corner in front of the exit zone, then into it.
 
     The corner is skipped if the robot is already closer to the zone than the corner is.
+    dock_dist > 0 (11 Dec): before the zone, a staging point dock_dist out from its centre along the court's long
+    axis (y), so the last leg goes straight in along the mat's long side. Cutting in diagonally (A* goal pushed off
+    the centre by the wall inflation) left part of the car off the mat for all four zones.
     """
     rx, ry = _ring(ring)
     corner = (math.copysign(rx, exit_zone[0]), math.copysign(ry, exit_zone[1]))
     route = []
     if math.dist(current, exit_zone) > math.dist(corner, exit_zone):
         route.append(corner)
+    if dock_dist > 0:
+        route.append(dock_point(exit_zone, dock_dist))
     route.append(exit_zone)
     return route
+
+
+def dock_point(exit_zone: Point, dock_dist: float) -> Point:
+    """Staging point dock_dist from the zone centre towards the court's middle along y (the mat's long side)."""
+    return (exit_zone[0], round(exit_zone[1] - math.copysign(dock_dist, exit_zone[1]), 3))
+
+
+def dock_heading(exit_zone: Point) -> float:
+    """Heading (arena frame, rad) from the staging point into the zone: towards the end wall it is next to."""
+    return math.copysign(math.pi / 2, exit_zone[1])
+
+
+def exit_arrived(ax: float, ay: float, ayaw: float, zone: Point, zone_size: ZoneSize, rear_offset: float,
+                 half_width: float, margin: float, centre_tol: float, front_offset: float = 0.05) -> bool:
+    """Docked: the whole car inside the zone `margin` in from its edges AND the camera within centre_tol of the
+    centre (so localisation error of ~margin still leaves all four wheels on the mat; the judges count the exit only
+    with every wheel on it)."""
+    return (math.dist((ax, ay), zone) <= centre_tol and
+            car_inside_zone(ax, ay, ayaw, zone, zone_size, rear_offset, half_width, front_offset, margin))
 
 
 def court_occupancy(arena: 'ArenaFrame', width: float = COURT_WIDTH, length: float = COURT_LENGTH,

@@ -1,0 +1,8 @@
+# Exit dock test (11 Dec 2026): drive to one known-good vantage point, then the exit (start_exit_test.sh).
+# Frame: map, origin = bottom-left court corner (as short_tours.yaml). Points copied from short_tours.yaml.
+vantage_points:
+  M1: {x: 2.13, y: 3.99, heading: 100}
+  M2: {x: 5.87, y: 5.92, heading: 170}
+tours:
+  m1: [M1]
+  m2: [M2]
