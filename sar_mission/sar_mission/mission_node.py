@@ -74,8 +74,10 @@ from sar_mission.path_follow import (lookahead_target, load_path, nearest_on, pa
 from sar_mission.exit_star import ExitLatch
 from sar_mission.planner import GridPlanner, court_bounded, fill_enclosed, inside_obstacle, lookahead_point, way_out
 from sar_mission.pose_ekf import EKFParams, PoseFusion, apply_correction, compose, correction
-from sar_mission.landmark_fusion import (Fix, LandmarkFusion, LostParams, amcl_reset_needed, fix_from_json, obs_from_json,
-                                         scorer_for, state_to_json)
+from sar_mission.cone_landmarks import load_cones
+from sar_mission.landmark_fusion import relative as lf_relative
+from sar_mission.landmark_fusion import (Fix, LandmarkFusion, LostParams, amcl_heading_jump, amcl_reset_needed,
+                                         fix_from_json, obs_from_json, scorer_for, state_to_json)
 from sar_mission.semantic_map import save_semantic_map
 from sar_mission.detectors import make_detector
 from sar_mission.perception_worker import PerceptionWorker, find_posters, make_designs
@@ -383,6 +385,10 @@ class MissionNode(FastLogMixin, Node):
         # the driving pose jumping this far in one control tick = relocalised: give the waypoint's manoeuvres back
         self.reloc_dist = P('relocalise_reset_dist', 0.6)                     # m (0 = off)
         self.reloc_yaw = math.radians(P('relocalise_reset_yaw_deg', 35.0))
+        # ... and stand still this long (s) first, dropping the reverse / forward arc / turn in progress: they were
+        # planned on the old pose. 10 Dec tour_150912: four 0.6-0.7 m jumps next to three standees, 18 reverses
+        self.reloc_settle = P('relocalise_settle_s', 1.0)
+        self.reloc_hold_until = 0.0
         self.reloc_ref = None
         self.odom_jump = None         # set by on_odom when the ZED odometry jumps
         # pose EKF (pose_ekf.py): ZED odometry steps + ZED gyro + RTAB-Map's corrections.
@@ -414,8 +420,27 @@ class MissionNode(FastLogMixin, Node):
         self.amcl_reset_interval = P('amcl_reset_interval', 10.0)
         # AMCL's pose inside a wall or box: reset it out of it (not tied to amcl_reset_from_ekf; 9 Dec)
         self.amcl_reset_inside = P('amcl_reset_inside_obstacle', True)
+        # the EKF's own pose at least ekf_offmap_depth m inside a wall / box of the map, or off the court, for
+        # ekf_offmap_time s -> landmarks LOST (drive: stop and look around). 10 Dec tour_r14yellow_161212: ZED odometry
+        # while reversing against the back wall carried the EKF 5-6 m through it in ~10 s; nothing stopped it. 0 = off
+        self.ekf_offmap_time = P('ekf_offmap_time', 0.5)
+        self.ekf_offmap_depth = P('ekf_offmap_depth', 0.20)
+        self.ekf_offmap_since = None
         # also reset on heading alone when AMCL's is this far from the EKF's (deg); 0 = position only (9 Dec)
         self.amcl_reset_max_yaw = P('amcl_reset_max_yaw', 0.0)
+        # ... but do reset when AMCL's heading JUMPED: > amcl_reset_jump_yaw deg from a sure EKF though the two were
+        # within amcl_reset_agree_yaw deg no more than amcl_reset_jump_window s ago (10 Dec r14yellow_160920). 0 = off
+        self.amcl_reset_jump_yaw = P('amcl_reset_jump_yaw', 20.0)
+        self.amcl_reset_agree_yaw = P('amcl_reset_agree_yaw', 10.0)
+        self.amcl_reset_jump_window = P('amcl_reset_jump_window', 5.0)
+        self.amcl_yaw_agree_t = -1e9
+        # one-cone fixes also correct the HEADING: the cone's bearing from the EKF position (EKF bearing update), and
+        # the position fix is then rebuilt with that heading. 10 Dec r14yellow_161212 (120 sightings): 2.9 deg median
+        # from the EKF while AMCL agreed; sided with the EKF 52/52 when AMCL was >= 20 deg off
+        self.cone_heading = P('cone_heading', True)
+        self.cone_bearing_std = math.radians(P('cone_bearing_std_deg', 2.0))
+        self.cone_heading_max_gap = math.radians(P('cone_heading_max_gap_deg', 20.0))
+        self.cone_map = load_cones(P('cones_file', ''))     # the same map zone_fix matches cones to
         self.last_amcl_reset = 0.0
         self.lost_look_around = P('lost_look_around', True)
         self.lost_wait = P('lost_wait', 4.0)                     # s standing still for fixes, then
@@ -446,6 +471,7 @@ class MissionNode(FastLogMixin, Node):
         self.last_odom_rx = None      # monotonic time of the last ZED odometry message
         self.last_ekf_log = 0.0
         self.floor_imu = P('floor_imu', True)                      # fit failed: floor tilt from the ZED's IMU
+        self.floor_imu_wait = P('floor_imu_wait', 6.0)             # s past floor_calib_timeout to wait for IMU samples
         self.imu_acc = deque(maxlen=100)                           # recent accelerometer readings (imu frame)
         self.imu_frame = ''
         self.depth_frame = ''
@@ -481,6 +507,28 @@ class MissionNode(FastLogMixin, Node):
         self.target_snap = P('target_snap', True)
         self.registry.snap_max_shift = P('target_snap_max_shift', 0.35)
         self.registry.same_class_radius = P('target_same_class_radius', 0.75)
+        # skip poster sightings while AMCL's heading (which places them, via map -> odom) and the EKF's disagree by
+        # more than this (deg; 0 = off). 10 Dec smooth_yellow_140554: 35-45 deg apart for 5 s smeared one THREAT
+        # standee into 5 targets along 2.7 m (4 answers); replay with a 20 deg gate: 17 -> 14 distinct targets
+        self.poster_yaw_gate = math.radians(P('poster_yaw_gate_deg', 20.0))
+        self.poster_yaw_hold = P('poster_yaw_gate_hold', 1.0)   # s the gate stays shut after they agree again
+        self.loc_yaw_gap = (0.0, -1e9)                         # (|AMCL - EKF yaw| rad, time.monotonic() of it)
+        self.loc_yaw_bad_until = -1e9
+        self.posters_yaw_gated = 0
+        # ... but HOLD those sightings (relative to the car + its ZED odometry pose then) and place them once the two
+        # headings agree again, re-anchored by the odometry since; dropped after poster_hold_s s or poster_hold_dist
+        # m of driving (odometry drift). 0 = skip them as before. 10 Dec: a gap that opens slowly can't be resolved
+        # (the 9 Dec heading resets were coin flips), so wait for agreement instead of guessing
+        self.poster_hold_s = P('poster_hold_s', 20.0)
+        self.poster_hold_dist = P('poster_hold_dist', 2.0)
+        self.held_posters = []
+        self.posters_held = self.posters_released = self.posters_hold_expired = 0
+        # where poster sightings are placed: 'amcl' (TF map -> camera, as before) or 'ekf' (that, moved by the EKF
+        # pose's difference from AMCL's). Both are logged per sighting (det rows 'map' / 'map_ekf') to compare
+        self.poster_pose = str(P('poster_pose', 'amcl')).lower()
+        if self.poster_pose not in ('amcl', 'ekf'):
+            self.get_logger().warn(f"poster_pose '{self.poster_pose}' unknown (amcl | ekf): amcl")
+            self.poster_pose = 'amcl'
         self.latch = ExitLatch(window=P('sign_vote_window', 10), required=P('sign_votes_needed', 5))
         # --- control
         self.avoid = AvoidParams(half_width=P('car_half_width', 0.30), clear_dist=P('clear_dist', 1.2),
@@ -606,6 +654,7 @@ class MissionNode(FastLogMixin, Node):
         self.path_stuck_time = P('path_stuck_time', 5.0)                # s not moving -> A* (+ reverse_startup)
         self.path_speed = P('path_speed', 0.5)                          # cmd forwards (reverse: reverse_speed)
         self.path_cusp_pause = P('path_cusp_pause', 0.5)                # s still at a direction change
+        self.path_min_speed = P('path_min_speed', 0.12)                 # m/s assumed for a leg's time limit
         self.path_trim = P('steer_trim', 0.0)
         self.path_i, self.path_seg, self.path_st, self.path_resume = 0, 0, {}, False
         self.path_odom_key, self.path_odom, self.path_log_t = None, [], 0.0
@@ -1381,9 +1430,19 @@ class MissionNode(FastLogMixin, Node):
             self.floor, self.floor_source = FloorPlane.level(self.cam_height), 'level'
             return True
         cal = self.floor_cal
-        if not cal.add(depth, fx, fy, cx, cy, time.monotonic()):
+        now = time.monotonic()
+        if not cal.add(depth, fx, fy, cx, cy, now):
             self.get_logger().info('Calibrating floor plane - keep the car still with open floor in front...',
                                    throttle_duration_sec=2.0)
+            return False
+        if (self.floor_imu and len(self.imu_acc) < 20 and cal._t0 is not None
+                and now - cal._t0 < cal.timeout + self.floor_imu_wait):
+            # 10 Dec: the depth fit fails on this court in ~90 % of starts (and is wrong when it 'works': 0.031-0.24 m);
+            # the IMU is the real calibration, but it had < 20 samples at the timeout in 8 runs, so the saved file (or
+            # a bad fit) was used silently - tour_r14blue_160539 loaded 'camera 0.031 m up' and was stuck at the start
+            cal.plane, cal.fell_back, cal.source = None, False, ''
+            self.get_logger().info(f'Floor: waiting for the IMU ({len(self.imu_acc)} samples so far) before using the '
+                                   f'{"depth fit" if cal.fits else "saved / level plane"}', throttle_duration_sec=2.0)
             return False
         self.floor, self.floor_source = cal.plane, cal.source
         imu = self.imu_floor(depth, fx, fy, cx, cy)
@@ -1603,6 +1662,17 @@ class MissionNode(FastLogMixin, Node):
             for r in rows:
                 r['note'] = 'no depth / pose yet'
             return
+        gated = self.poster_yaw_gated()
+        hold = gated and getattr(self, 'poster_hold_s', 0.0) > 0 and getattr(self, 'zed_pose', None) is not None
+        if gated:
+            gap = math.degrees(self.loc_yaw_gap[0])
+            if not hold:
+                self.posters_yaw_gated = getattr(self, 'posters_yaw_gated', 0) + len(matches)
+                for r in rows:
+                    r['note'] = f'localisation heading disagreement ({gap:.0f} deg)'
+                self.get_logger().info(f'{len(matches)} poster sighting(s) skipped: AMCL and EKF headings {gap:.0f} '
+                                       f'deg apart ({self.posters_yaw_gated} skipped so far)', throttle_duration_sec=2.0)
+                return
         R, t = self.lookup(msg.header.frame_id, msg.header.stamp)
         if R is None:
             return
@@ -1626,6 +1696,12 @@ class MissionNode(FastLogMixin, Node):
             p_cam = pixel_to_camera(u * scale, v * scale, z, fx, fy, cx, cy)
             pos = R @ p_cam + t
             row['map'] = [round(float(pos[0]), 3), round(float(pos[1]), 3)]
+            # the same sighting placed with the EKF pose (logged for comparison; used with poster_pose: ekf)
+            ekf_place = self.ekf_placement()
+            if ekf_place is not None:
+                c, s = math.cos(ekf_place[2]), math.sin(ekf_place[2])
+                pos_e = (ekf_place[0] + c * pos[0] - s * pos[1], ekf_place[1] + s * pos[0] + c * pos[1])
+                row['map_ekf'] = [round(float(pos_e[0]), 3), round(float(pos_e[1]), 3)]
             # 5. RANGE GATE: depth error grows with distance squared
             if math.hypot(pos[0] - pose[0], pos[1] - pose[1]) > self.max_target_range:
                 row['note'] = 'too far'
@@ -1633,14 +1709,25 @@ class MissionNode(FastLogMixin, Node):
             # 6. MERGE into the registry (median position, confidence-weighted class votes);
             #    sightings made while moving count less (motion blur, image/pose timing)
             conf = m.score * (self.moving_conf_scale if moving else 1.0)  # motion blur: trust less
-            ax, ay, _ = self.arena.odom_to_arena(pos[0], pos[1])
+            seen = (float(pose[0]), float(pose[1]))
+            if getattr(self, 'poster_pose', 'amcl') == 'ekf' and ekf_place is not None:
+                pos = np.array([pos_e[0], pos_e[1], float(pos[2])])
+                c, s = math.cos(ekf_place[2]), math.sin(ekf_place[2])
+                seen = (ekf_place[0] + c * seen[0] - s * seen[1], ekf_place[1] + s * seen[0] + c * seen[1])
             ps = poster_stars.get(i)
             poster_name = f'{m.name} ({ps.colour.upper()} Star)' if ps else m.name
+            if hold:
+                n = self.hold_poster(m.label, conf, pos, (seen[0], seen[1], self.poster_place_pose()[2]), poster_name)
+                row['note'] = f'held: localisation heading disagreement ({gap:.0f} deg)'
+                self.get_logger().info(f'poster "{poster_name}" -> {m.label} held until AMCL and EKF headings agree '
+                                       f'({gap:.0f} deg apart; {n} held)', throttle_duration_sec=2.0)
+                continue
+            ax, ay, _ = self.arena.odom_to_arena(pos[0], pos[1])
             with self.registry_lock:
                 tg = self.registry.add(m.label, conf, ax, ay, self.elapsed(), poster=poster_name,
                                        map_x=float(pos[0]), map_y=float(pos[1]),
-                                       seen_from=self.arena.odom_to_arena(pose[0], pose[1])[:2],
-                                       map_seen_from=(float(pose[0]), float(pose[1])))
+                                       seen_from=self.arena.odom_to_arena(seen[0], seen[1])[:2],
+                                       map_seen_from=seen)
             row['note'], row['target'] = 'added', tg.id
             self.get_logger().info(
                 f'poster "{poster_name}" -> {m.label} (dist={z:.2f} m, map=({pos[0]:.2f}, {pos[1]:.2f}), '
@@ -1731,6 +1818,9 @@ class MissionNode(FastLogMixin, Node):
                 return
             if len(kept) < len(fix.poses):
                 fix = dataclasses.replace(fix, poses=kept)
+            if (getattr(self, 'cone_heading', False) is True and fix.kind == 'cone' and len(fix.poses) == 1
+                    and note in self.cone_map):
+                fix = self.cone_heading_fix(fix, note)
             before = self.lm.pose()
             res = self.lm.fix(fix, self.fusion.ekf.t)
             after = self.lm.pose()
@@ -1767,6 +1857,29 @@ class MissionNode(FastLogMixin, Node):
             self.log_lm()
         except Exception as e:  # noqa: BLE001
             self.get_logger().error(f'skyline check failed: {e!r}', throttle_duration_sec=5.0)
+
+    def cone_heading_fix(self, fix, name):
+        """A one-cone fix: the cone's bearing corrects the EKF heading first, then the position candidate is rebuilt
+        with the corrected heading (zone_fix built it with its prior heading, which may be AMCL's wrong one)."""
+        lm = self.lm
+        cx, cy = self.cone_map[name]
+        px, py, pyaw = fix.poses[0]
+        c, s = math.cos(pyaw), math.sin(pyaw)
+        dx, dy = cx - px, cy - py
+        fwd, left = c * dx + s * dy, -s * dx + c * dy        # the sighting (exact: the pose is cone - R(yaw) (fwd, left))
+        before = lm.ekf.pose[2]
+        res, dyaw = lm.cone_heading(fix.t, (cx, cy), fwd, left, self.cone_bearing_std, self.cone_heading_max_gap)
+        self.lm_result(what='cone_heading', t=self.fusion.ekf.t, t_img=fix.t, cone=name, res=res,
+                       range=math.hypot(fwd, left), dyaw=dyaw, yaw_before=before, yaw_sd=lm.ekf.std()[1])
+        self.get_logger().info(f'LANDMARK {name} heading: {res}' + (f', heading {math.degrees(dyaw):+.1f} deg'
+                                                                     if res == 'accepted' else ''),
+                               throttle_duration_sec=1.0)
+        then = lm.hist.at(fix.t)
+        if res != 'accepted' or then is None:
+            return fix
+        yaw = wrap_angle(then[2] + dyaw)
+        c, s = math.cos(yaw), math.sin(yaw)
+        return dataclasses.replace(fix, poses=[(cx - (c * fwd - s * left), cy - (s * fwd + c * left), yaw)])
 
     def lm_result(self, **d):
         pub = getattr(self, 'lm_result_pub', None)
@@ -1809,6 +1922,9 @@ class MissionNode(FastLogMixin, Node):
                                        f'{math.degrees(p[2]):+.0f}, moved {math.dist(before[:2], p[:2]):.2f} m, sd '
                                        f'{lm.ekf.std()[0]:.2f} [{lm.state()}]')
                 self.log_lm()
+            if not lm.lost and abs(wrap_angle(lm.ekf.pose[2] - amcl_pose[2])) < math.radians(
+                    getattr(self, 'amcl_reset_agree_yaw', 10.0)):
+                self.amcl_yaw_agree_t = f.ekf.t
             if inside:
                 reset, why = self.out_of_obstacle(amcl_pose) if self.amcl_reset_inside else (None, '')
             elif not self.amcl_reset:
@@ -1816,9 +1932,17 @@ class MissionNode(FastLogMixin, Node):
             else:
                 reset = amcl_reset_needed(lm, amcl_pose, max_yaw=math.radians(self.amcl_reset_max_yaw)
                                           if self.amcl_reset_max_yaw > 0 else math.inf)
+                jumped = ''
+                if reset is None and getattr(self, 'amcl_reset_jump_yaw', 0.0) > 0:
+                    reset = amcl_heading_jump(lm, amcl_pose, getattr(self, 'amcl_yaw_agree_t', -1e9), f.ekf.t,
+                                              math.radians(self.amcl_reset_jump_yaw), self.amcl_reset_jump_window)
+                    if reset is not None:
+                        jumped = f' (its heading jumped: within {self.amcl_reset_agree_yaw:.0f} deg ' \
+                                 f'{f.ekf.t - self.amcl_yaw_agree_t:.1f} s ago)'
                 why = '' if reset is None else (
                     f'{math.dist(reset[:2], amcl_pose[:2]):.2f} m and '
-                    f'{abs(math.degrees(wrap_angle(reset[2] - amcl_pose[2]))):.0f} deg from the EKF, which is sure')
+                    f'{abs(math.degrees(wrap_angle(reset[2] - amcl_pose[2]))):.0f} deg from the EKF, which is sure'
+                    + jumped)
             now = time.monotonic()
             if reset is not None and now - self.last_amcl_reset > self.amcl_reset_interval \
                     and self.initial_pose_pub is not None:
@@ -1834,6 +1958,143 @@ class MissionNode(FastLogMixin, Node):
             self.fstate_pub.publish(String(data=state_to_json(lm, f.ekf.t)))
             sp, sy = lm.ekf.std()
             self.publish_pose(self.fused_pose_pub, lm.pose(), sp, sy)
+
+    def ekf_placement(self):
+        """The 2D correction (x, y, yaw) that moves a point placed with the AMCL pose (TF map -> camera) to where the
+        EKF pose puts it: EKF pose x AMCL pose^-1, both current (it changes slowly except at AMCL jumps). None without
+        an initialised EKF. In pose_ekf: drive the TF placement already uses the EKF (lookup): identity."""
+        try:
+            f = getattr(self, 'fusion', None)
+            if f is None or not f.ekf.initialised or self.raw_pose is None:
+                return None
+            if self.pose_ekf == 'drive':
+                return (0.0, 0.0, 0.0)
+            e = self.lm.pose() if getattr(self, 'lm', None) is not None else f.ekf.pose
+            return correction(tuple(e), tuple(self.raw_pose))
+        except Exception:  # noqa: BLE001 - logging only must never lose a sighting
+            return None
+
+    def poster_place_pose(self):
+        """The car's pose in the frame posters are placed in now: self.pose (TF / the EKF in drive), moved by the
+        EKF placement with poster_pose: ekf. In drive mode the EKF's own pose: it is predicted in on_odom with the same
+        message that sets zed_pose, so the pair is in step (self.pose is set later in the tick)."""
+        f = getattr(self, 'fusion', None)
+        if getattr(self, 'pose_ekf', 'shadow') == 'drive' and f is not None and f.ekf.initialised:
+            lm = getattr(self, 'lm', None)
+            p = tuple(lm.pose() if lm is not None else f.ekf.pose)
+        else:
+            p = tuple(self.pose)
+        if getattr(self, 'poster_pose', 'amcl') == 'ekf':
+            c = self.ekf_placement()
+            if c is not None:
+                return compose(c, p)
+        return p
+
+    def hold_poster(self, label, conf, pos, place_pose, poster_name) -> int:
+        """Keep a sighting made while the headings disagree: the poster relative to the car (both in the same,
+        maybe wrong, frame, so the frame's error cancels) and the raw ZED odometry pose at that moment."""
+        rel = lf_relative(place_pose, (float(pos[0]), float(pos[1]), 0.0))
+        with self.registry_lock:
+            if len(self.held_posters) >= 60:
+                self.held_posters.pop(0)
+                self.posters_hold_expired += 1
+            self.held_posters.append(dict(label=label, conf=float(conf), rel=(rel[0], rel[1]),
+                                          odom=tuple(self.zed_pose), t=time.monotonic(), dist=self.dist_travelled,
+                                          poster=poster_name))
+            self.posters_held += 1
+            return len(self.held_posters)
+
+    def release_held_posters(self):
+        """Every EKF tick: drop held sightings that are too old (time / driving: odometry drift), and once the
+        headings agree again place the rest: the car's pose then = its pose now x the odometry's motion since.
+        Never raises (it runs inside step_ekf)."""
+        try:
+            held = getattr(self, 'held_posters', None)
+            if not held:
+                return
+            now = time.monotonic()
+            with self.registry_lock:
+                keep = [h for h in held if now - h['t'] <= self.poster_hold_s
+                        and abs(self.dist_travelled - h['dist']) <= self.poster_hold_dist]
+                dropped = len(held) - len(keep)
+                lm = getattr(self, 'lm', None)
+                ready = (keep and not self.poster_yaw_gated() and not (lm is not None and lm.lost)
+                         and self.pose is not None and getattr(self, 'zed_pose', None) is not None)
+                placed = []
+                if ready:
+                    a_now, o_now = self.poster_place_pose(), tuple(self.zed_pose)
+                    for h in keep:
+                        a_then = compose(a_now, lf_relative(o_now, h['odom']))
+                        x, y, _ = compose(a_then, (h['rel'][0], h['rel'][1], 0.0))
+                        ax, ay, _ = self.arena.odom_to_arena(x, y)
+                        tg = self.registry.add(h['label'], h['conf'], ax, ay, self.elapsed(), poster=h['poster'],
+                                               map_x=float(x), map_y=float(y),
+                                               seen_from=self.arena.odom_to_arena(a_then[0], a_then[1])[:2],
+                                               map_seen_from=(a_then[0], a_then[1]))
+                        placed.append((h['poster'], x, y, tg.id))
+                    keep = []
+                self.held_posters[:] = keep
+                self.posters_hold_expired += dropped
+                self.posters_released += len(placed)
+            if dropped:
+                self.get_logger().info(f'{dropped} held poster sighting(s) dropped: the headings did not agree within '
+                                       f'{self.poster_hold_s:.0f} s / {self.poster_hold_dist:.1f} m '
+                                       f'({self.posters_hold_expired} dropped so far)')
+            if placed:
+                self.get_logger().info(f'{len(placed)} held poster sighting(s) placed now that AMCL and EKF headings '
+                                       f'agree: ' + ', '.join(f'{n} ({x:.2f}, {y:.2f}) [target {i}]'
+                                                              for n, x, y, i in placed))
+        except Exception as e:  # noqa: BLE001 - must never break the EKF tick
+            self.get_logger().error(f'held posters failed: {e!r}', throttle_duration_sec=5.0)
+
+    def note_loc_yaw_gap(self, amcl_yaw: float, ekf_yaw: float):
+        """Record how far AMCL's heading (the one posters are placed with) is from the EKF's. Never raises: it runs
+        inside step_ekf, where an exception would skip the rest of the EKF tick."""
+        try:
+            now = time.monotonic()
+            gap = abs(wrap_angle(amcl_yaw - ekf_yaw))
+            self.loc_yaw_gap = (gap, now)
+            gate = getattr(self, 'poster_yaw_gate', 0.0)
+            if gate > 0 and gap > gate:
+                self.loc_yaw_bad_until = now + getattr(self, 'poster_yaw_hold', 1.0)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def poster_yaw_gated(self) -> bool:
+        """True while poster sightings would be placed with a heading AMCL and the EKF disagree on. Off without the
+        EKF (no second heading) or when the last comparison is older than 2 s."""
+        gate = getattr(self, 'poster_yaw_gate', 0.0)
+        if gate <= 0 or getattr(self, 'fusion', None) is None:
+            return False
+        gap, t = getattr(self, 'loc_yaw_gap', (0.0, -1e9))
+        now = time.monotonic()
+        return now - t < 2.0 and (gap > gate or now < getattr(self, 'loc_yaw_bad_until', -1e9))
+
+    def check_ekf_on_floor(self, now: float):
+        """The car can't be inside a wall or box or off the court: an EKF pose there for ekf_offmap_time s means the
+        filter is wrong (bad odometry it didn't reject), so declare the landmarks LOST (drive mode: stop, look
+        around for cones / mats, relocalise) and drop that pose as a hypothesis."""
+        lm = getattr(self, 'lm', None)
+        if (lm is None or lm.lost or self.map_occupied is None or getattr(self, 'ekf_offmap_time', 0.0) <= 0
+                or self.state not in ('SEARCH', 'EXIT', 'EXIT_PENDING')):
+            self.ekf_offmap_since = None
+            return
+        e = lm.ekf.pose
+        occ = (court_bounded(self.map_occupied, self.court_w, self.court_l) if self.map_is_arena
+               else self.map_occupied)
+        if not inside_obstacle(occ, e[0], e[1], self.ekf_offmap_depth):
+            self.ekf_offmap_since = None
+            return
+        if self.ekf_offmap_since is None:
+            self.ekf_offmap_since = now
+        if now - self.ekf_offmap_since < self.ekf_offmap_time:
+            return
+        self.ekf_offmap_since = None
+        why = (f'EKF pose ({e[0]:+.2f}, {e[1]:+.2f}) has been inside a wall / box or off the court for '
+               f'{self.ekf_offmap_time:.1f} s')
+        lm.go_lost(lm.ekf.t, why, keep_ekf=False)
+        self.get_logger().warn(f'LOCALISATION LOST: {why} - ' + ('stopping to look around' if self.pose_ekf == 'drive'
+                                                                 else 'landmark fusion reset'))
 
     def pose_in_obstacle(self, p) -> bool:
         """p (map frame) is at least 5 cm inside a wall or box of the static map: the car can't be there."""
@@ -1922,6 +2183,9 @@ class MissionNode(FastLogMixin, Node):
                         fix = (float(t[0]), float(t[1]), math.atan2(R[1, 0], R[0, 0]))
                     elif self.zed_pose is not None:
                         fix = compose(corr, self.zed_pose)
+                    if f.ekf.initialised:
+                        self.note_loc_yaw_gap(fix[2], (self.lm.pose() if self.lm is not None else f.ekf.pose)[2])
+                        self.release_held_posters()
                     if self.lm is not None:
                         if f.ekf.initialised:
                             self.landmark_tick(corr, fix)
@@ -1936,6 +2200,8 @@ class MissionNode(FastLogMixin, Node):
                         self.get_logger().warn(f'EKF: map fix (AMCL / RTAB-Map) {res} (pose {fix[0]:.2f}, '
                                                f'{fix[1]:.2f}; filter {f.ekf.pose[0]:.2f}, {f.ekf.pose[1]:.2f})')
             now = time.monotonic()
+            if f.ekf.initialised:
+                self.check_ekf_on_floor(now)
             if f.ekf.initialised and self.ekf_log_period > 0 and now - self.last_ekf_log >= self.ekf_log_period:
                 self.last_ekf_log = now
                 lm = ''
@@ -2206,6 +2472,10 @@ class MissionNode(FastLogMixin, Node):
         now = time.monotonic()
         if self.scan is None or now - self.scan[2] > self.scan_max_age:
             self.get_logger().warn('Depth scan stale - stopping', throttle_duration_sec=2.0)
+            return self.send(0.0, 0.0)
+        if now < getattr(self, 'reloc_hold_until', 0.0):  # the pose just jumped: let it settle (check_relocalised)
+            self.wp_start += 0.1
+            self.progress_ref = None
             return self.send(0.0, 0.0)
         if self.path_mode and self.state == 'SEARCH' and self.wp_index < len(self.route):
             return self.follow_path(now)
@@ -2624,6 +2894,17 @@ class MissionNode(FastLogMixin, Node):
                 return n
         return len(self.path_segs) - 1
 
+    def path_leg_timeout(self, wp: int) -> float:
+        """Time allowed for the path leg into stop wp: waypoint_timeout + the leg at path_min_speed + each cusp's
+        pause and ESC reverse start-up (r14 tours: legs up to ~8 m with 3 direction changes, > 90 s)."""
+        b = self.path_stop_idx[wp]
+        a = self.path_stop_idx[wp - 1] if wp > 0 else 0
+        pts = self.path_pts[a:b + 1]
+        length = sum(math.dist(p[:2], q[:2]) for p, q in zip(pts, pts[1:]))
+        cusps = sum(1 for s0, _, _ in self.path_segs if a < s0 <= b)
+        return (self.wp_timeout + length / max(0.05, self.path_min_speed)
+                + cusps * (self.path_cusp_pause + self.reverse_startup))
+
     def path_points_odom(self):
         a = self.arena
         key = (a.ox, a.oy, a.sx, a.sy, a._c, a._s)
@@ -2678,7 +2959,7 @@ class MissionNode(FastLogMixin, Node):
         limit = self.path_start_offset if st.get('joining', True) else self.path_max_offset
         if off > limit:
             return self.path_fallback(f'{off:.2f} m off the path')
-        if now - self.wp_start > self.wp_timeout:
+        if now - self.wp_start > self.path_leg_timeout(self.wp_index):
             return self.path_fallback(f'waypoint {self.wp_index} timed out')
         # the stop: close to it, or driven past it within its segment (or its segment already left behind)
         if stop_i < s0 or (stop_i <= s1 and (
@@ -2745,8 +3026,15 @@ class MissionNode(FastLogMixin, Node):
         dyaw = abs(wrap_angle(self.pose[2] - prev[2]))
         if d < self.reloc_dist and dyaw < self.reloc_yaw:
             return
+        settle = getattr(self, 'reloc_settle', 0.0)
         self.get_logger().info(f'Pose jumped {d:.2f} m, {math.degrees(dyaw):.0f} deg (relocalised): re-planning, '
-                               f'the manoeuvres at waypoint {self.wp_index} start again')
+                               f'the manoeuvres at waypoint {self.wp_index} start again'
+                               + (f'; holding still {settle:.1f} s' if settle > 0 else ''))
+        if settle > 0:
+            self.reloc_hold_until = time.monotonic() + settle
+            self.reversing = None
+            self.forward_seg = None
+            self.aligning = None
         self.reverse_turns_used = 0
         self.blocked_reverses = 0
         self.blind_reverses = 0

@@ -249,6 +249,22 @@ class PoseEKF:
         H[0, X] = H[1, Y] = H[2, YAW] = 1.0
         return self._update(z, self.s[[X, Y, YAW]], H, R, gate=gate, angle_rows=(2,), frozen=(B,))
 
+    def bearing_fix(self, lx: float, ly: float, bearing: float, std: float, gate: float = None
+                    ) -> Tuple[bool, float]:
+        """The bearing (car frame, + = left) to a landmark at a known map position (lx, ly): corrects the HEADING only
+        (x, y and the gyro bias frozen: the caller's position fix from the same sighting moves x, y). The innovation's
+        spread includes the position uncertainty (H has the x, y terms), so a near landmark with an unsure position
+        counts for little. std grows with |yaw rate| x fix_turn_lag (image / pose timing while turning)."""
+        dx, dy = lx - self.s[X], ly - self.s[Y]
+        r2 = dx * dx + dy * dy
+        if r2 < 0.25 ** 2:
+            return False, math.inf
+        H = np.zeros((1, N))
+        H[0, X], H[0, Y], H[0, YAW] = dy / r2, -dx / r2, -1.0
+        h = math.atan2(dy, dx) - self.s[YAW]
+        R = np.array([[std ** 2 + (abs(float(self.s[W])) * self.p.fix_turn_lag) ** 2]])
+        return self._update([bearing], [h], H, R, gate=gate, angle_rows=(0,), frozen=(X, Y, B))
+
     def update_pose(self, pose: Pose, pos_std: float = 0.0, yaw_std: float = 0.0) -> str:
         """Absolute pose (RTAB-Map / AMCL). Returns 'accepted', 'rejected' or 'forced'."""
         p, st = self.p, self.stats

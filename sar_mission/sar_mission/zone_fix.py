@@ -67,6 +67,7 @@ from sar_mission.depth_scan import FloorPlane, load_floor
 from sar_mission.landmark_fusion import Fix, fix_to_json, obs_to_json
 from sar_mission.zone_landmarks import (CentreEstimator, FixAgreement, analyse_frame, car_pose_from_sighting,
                                         car_pose_on_mat, clean_sighting, implied_zone_centre, load_zone_centres,
+                                        mat_fix_std,
                                         on_mat_decision, reset_decision, revive_pose, wrap)
 
 
@@ -91,6 +92,15 @@ class ZoneFix(FastLogMixin, Node):
         self.gate = dict(max_sd=P('max_sd', 0.6), max_disagree=P('max_disagree', 0.5), max_range=P('max_range', 2.0),
                          min_fill=P('min_fill', 0.75), area_range=(P('min_area', 0.3), P('max_area', 1.0)),
                          max_lost_sd=P('max_lost_sd', 1.5))
+        # fuse mode (the EKF weighs each fix): looser than the AMCL-reset gates above, with a range-dependent std
+        # (mat_fix_std). 10 Dec r14yellow_161212: 62 mat sightings, 0 fixes (45 cut off, 14 > 2.0 m, 3 at fill
+        # 0.72-0.74; whole real mats read fill 0.59-0.81); these gates give 7, 0.15-0.55 m (<= 1.5 sd) from the EKF.
+        # max area stays 1.0: the two 1.12-1.13 m2 blobs (a mat is 0.65) were the furthest off (0.69, 0.76 m)
+        self.fuse_gate = (P('fuse_max_range', 2.5), P('fuse_min_fill', 0.6),
+                          (P('fuse_min_area', 0.3), P('fuse_max_area', 1.0)))
+        # 'at the mat' (floor just ahead is mat) into the EKF: off. It takes the strip ahead as the mat centre, ~0.4 m
+        # off (9 Dec: y 4.68-4.78 vs 4.18-4.32), and at the start the EKF already has the start pose
+        self.fuse_on_mat = P('fuse_on_mat', False)
         agree_n, agree_window, agree_spread = P('agree_n', 3), P('agree_window', 2.5), P('agree_spread', 0.2)
         self.agree = FixAgreement(n=agree_n, window=agree_window, max_spread=agree_spread)
         self.agree_on = FixAgreement(n=agree_n, window=agree_window, max_spread=0.3)
@@ -115,6 +125,10 @@ class ZoneFix(FastLogMixin, Node):
         self.fix_sd = P('fix_sd', 0.15)                       # m, the reset's position spread
         self.good_sd = P('good_sd', 0.3)                      # AMCL this sure = a pose to fall back on
         self.revive = P('revive_amcl', True)
+        # the court (arena-centred map frame): a revive pose outside it is never used (10 Dec tour_150912)
+        cw, cl = (float(v) for v in P('court_size', [6.38, 9.72]))
+        self.court_half = (cw / 2 + 0.1, cl / 2 + 0.1)
+        self.amcl_last = None                                 # (x, y, yaw, sd, monotonic time, odom_yaw then)
         cam_h = P('camera_height', 0.15)
         self.floor = load_floor(P('floor_file', '~/sar_reports/floor_calib.json'), cam_h) or FloorPlane.level(cam_h)
         self.centres = CentreEstimator()
@@ -296,6 +310,7 @@ class ZoneFix(FastLogMixin, Node):
         p, c = m.pose.pose, m.pose.covariance
         self.amcl = (p.position.x, p.position.y, yaw_of(p.orientation), math.sqrt(max(c[0], c[7], 0.0)),
                      math.sqrt(max(c[35], 0.0)))
+        self.amcl_last = (self.amcl[0], self.amcl[1], self.amcl[2], self.amcl[3], time.monotonic(), self.odom_yaw)
         if self.amcl[3] <= self.good_sd and self.amcl[4] <= math.radians(15) and self.odom_yaw is not None:
             self.last_good = (self.amcl[0], self.amcl[1], self.amcl[2], self.odom_yaw)
 
@@ -318,8 +333,8 @@ class ZoneFix(FastLogMixin, Node):
         self.img_stamp = m.header.stamp.sec + m.header.stamp.nanosec * 1e-9
         bgr = self.bridge.imgmsg_to_cv2(m, desired_encoding='bgr8')
         self.frames += 1
-        sightings, on = analyse_frame(bgr, self.K, self.floor, colours=self.colours,
-                                      max_range=self.gate['max_range'] + 1.0)
+        rng = max(self.gate['max_range'], self.fuse_gate[0]) if self.fuse else self.gate['max_range']
+        sightings, on = analyse_frame(bgr, self.K, self.floor, colours=self.colours, max_range=rng + 1.0)
         used = [self.on_sighting(s, now) for s in sightings]
         if on is not None and not any(used):          # a clean whole-mat fix beats 'at the mat'
             self.on_mat(on, now)
@@ -358,12 +373,13 @@ class ZoneFix(FastLogMixin, Node):
                 log.info(seen + ' | no prior yet (EKF / AMCL)')
                 return False
             x, y, yaw, from_edges = car_pose_from_sighting(s, self.zones[s.colour], pr[2])
-            clean, why = clean_sighting(s, self.gate['max_range'], self.gate['min_fill'], self.gate['area_range'])
+            clean, why = clean_sighting(s, *self.fuse_gate)
+            sd = mat_fix_std(s.range)
             if clean:
-                self.publish_fix('mat', [(x, y, yaw)], 0.0, math.radians(8) if from_edges else math.radians(15),
+                self.publish_fix('mat', [(x, y, yaw)], sd, math.radians(8) if from_edges else math.radians(15),
                                  s.colour)
             log.info(f'{seen} | fix ({x:+.2f}, {y:+.2f}) yaw {math.degrees(yaw):+.0f} [prior: {pr[6]}] | '
-                     + ('-> EKF' if clean else f'not used: {why}'))
+                     + (f'-> EKF (sd {sd:.2f} m)' if clean else f'not used: {why}'))
             return clean
         if self.amcl is None:
             log.info(seen + ' | no AMCL pose yet')
@@ -391,6 +407,9 @@ class ZoneFix(FastLogMixin, Node):
         seen = f'AT {on.colour} mat ({on.fraction:.0%} of the floor just ahead)'
         if self.fuse:
             pr = self.fprior()
+            if not getattr(self, 'fuse_on_mat', False):
+                self.get_logger().info(seen + ' | not used (fuse_on_mat off: ~0.4 m biased)', throttle_duration_sec=5.0)
+                return
             if pr is not None:
                 x, y = car_pose_on_mat(on, self.zones[on.colour], pr[2])
                 self.publish_fix('mat', [(x, y, pr[2])], self.on_mat_sd, math.radians(15), 'at ' + on.colour)
@@ -596,8 +615,12 @@ class ZoneFix(FastLogMixin, Node):
         elif sid == State.PRIMARY_STATE_UNCONFIGURED and self.amcl_active_seen and self.revive and not self.busy:
             # the mission's fused pose if it is fresh and not lost, else the last confident AMCL pose (10 Dec run 1:
             # that one was minutes old and the revived AMCL sat 4.8 m off for the rest of the run)
+            la = self.amcl_last
+            last_amcl = None if la is None else (la[0], la[1], la[2], la[3], time.monotonic() - la[4], la[5])
+            hx, hy = self.court_half
             pose, src = revive_pose(self.fstate, time.monotonic() - self.fstate_rx, self.last_good, self.odom_yaw,
-                                    self.fix_sd)
+                                    self.fix_sd, last_amcl=last_amcl,
+                                    on_court=lambda x, y: abs(x) <= hx and abs(y) <= hy)
             self.get_logger().warn('AMCL is unconfigured after having been active (respawned): configuring + '
                                    f'activating it; pose from {src}')
             self.amcl = None

@@ -67,6 +67,7 @@ sar_mission:
     path_stuck_time: 5.0          # s not moving -> A* (+ reverse_startup_s when reversing)
     path_speed: 0.5               # cmd forwards (reverse uses reverse_speed)
     path_cusp_pause: 0.5          # s still at a direction change
+    path_min_speed: 0.12          # m/s: a leg's time limit = waypoint_timeout + length / this + per-cusp pause
     waypoint_relocate_max: 1.0   # m: a search waypoint blocked / cut off on the A* map (wall, learned standee) moves to
                                  #   the nearest free cell the car can reach (10 Dec run 3: R1 inside INJURED's disc)
 
@@ -78,7 +79,8 @@ sar_mission:
     # shadow: runs and logs 'EKF differs from the raw pose by ...' every 5 s, the car drives on the raw pose.
     # drive:  the car drives on it (heading held by the gyro in fast spins, ZED jumps rejected, map corrections
     #         blended in). Switch only after shadow logs from the car look right. off: not run.
-    pose_ekf: shadow
+    pose_ekf: drive              # 10 Dec 16:15 (user OK): AMCL was 0.7-1.7 m / 26-45 deg off while the EKF (cone + mat
+                                 #   fixes, sd ~0.15) was right in smooth_yellow_140554, route_yellow_135558, r14yellow
     ekf_odom_frame: odom         # the ZED's odometry frame (RTAB-Map publishes map -> odom)
     ekf_hold_after: 1.0          # drive: s of rejected ZED odometry before the car holds still
     ekf_loc_pos_std: 0.10        # m: lower = follows RTAB-Map's corrections faster (and jumpier)
@@ -93,11 +95,20 @@ sar_mission:
     skyline_lost_check: false    # 10 Dec: off. Real frames match 0-9 % even at the true pose, so it cried 'lost' 5x in
                                  # 3 min (tour_123213), blocking AMCL resets from the EKF. Scores still recorded
     amcl_reset_from_ekf: true    # EKF sure (sd < 0.15 m) and AMCL > 0.5 m off -> /initialpose
+    ekf_offmap_time: 0.5         # 10 Dec: EKF pose >= ekf_offmap_depth inside a wall / box or off the court this long -> LOST
+    ekf_offmap_depth: 0.20       #   (drive: stop and look around). r14yellow_161212: odometry took the EKF 5-6 m through the back wall;
+                                 #   replay fires at 189 s (0.3 m past it). 0.10 also fired at 133 s on a 10 cm box touch (sd 0.38)
     amcl_reset_interval: 10.0    # s between our /initialpose resets (10 Dec: 5 -> 10; AMCL crashed 4 s after one)
     amcl_reset_inside_obstacle: true   # AMCL's pose >= 5 cm inside a wall / box: reset it out (EKF pose if sure, else
                                        # the nearest free point). Separate from amcl_reset_from_ekf (9 Dec)
     amcl_reset_max_yaw: 0.0      # deg; > 0 also resets on heading alone. 0 since 9 Dec: the 14 heading resets in
                                  # the loc test were right only about half the time (see TODO.md)
+    amcl_reset_jump_yaw: 20.0    # deg; 10 Dec: DO reset when AMCL's heading jumps this far from a sure EKF (sd < 0.15 m,
+    amcl_reset_agree_yaw: 10.0   #   yaw sd < 8 deg) though they agreed within amcl_reset_agree_yaw deg no more than
+    amcl_reset_jump_window: 5.0  #   this many s ago (r14yellow_160920: AMCL 37 deg off in 2 s, posters skipped 40 s). 0 = off
+    cone_heading: true           # 10 Dec: one-cone fixes also correct the heading (the cone's bearing from the EKF position;
+    cone_bearing_std_deg: 2.0    #   heading only, weighted by the position spread); position fix then uses that heading.
+    cone_heading_max_gap_deg: 20.0   # ignore a cone whose implied heading is further than this from the EKF's
     learn_standees: true         # confirmed poster targets -> boards in the skyline height map (landmarks)
     standee_width: 0.4           # m: deliberately SMALLER than a standee (~0.6 x 1.5?): in the 8 Dec sim a board
     standee_height: 1.0          # too small cost nothing, one too big (0.9 x 1.8) made it worse than none
@@ -204,9 +215,13 @@ sar_mission:
                                  #   takes ~1-2 s, so the extra 6 s only delayed the start
     floor_imu: true              # fit failed (4 Dec: the shiny court gives depth on ~20 % of the floor): take the
                                  #   floor tilt from the ZED's accelerometer (gravity), height from what depth there is
+    floor_imu_wait: 6.0          # s more to wait for >= 20 IMU samples before falling back to the saved / level plane
+                                 #   (10 Dec: the IMU was silently missing at the 4 s timeout in 8 runs; tour_r14blue stuck)
     imu_topic: /zed/zed_node/imu/data
     floor_max_tilt_deg: 15.0     # reject planes tilted more than this (walls, ramps)
-    floor_height_tolerance: 0.15 # fitted camera height must be within this of camera_height (m)
+    floor_height_tolerance: 0.06 # fitted camera height must be within this of camera_height (m). 10 Dec: was 0.15;
+                                 #   static_check_1600 fitted 0.031 m (real 0.149), saved it, and the next run loaded it
+                                 #   (its own fit failed): the floor 0.07 m ahead read as a wall, stuck at the start
     floor_calib_file: ~/sar_reports/floor_calib.json  # a good start-up fit is saved here; used when the fit fails
                                  #   (corner start, shiny floor). Delete it if the ZED mount is moved.
     floor_refit: true            # re-fit the floor while stopped (look pauses): a saved/level plane is replaced
@@ -307,6 +322,8 @@ sar_mission:
     relocalise_reset_dist: 0.6        # the driving pose jumps this far (m) or relocalise_reset_yaw_deg in one tick
     relocalise_reset_yaw_deg: 35.0    # -> re-plan and reset the waypoint's 3-point turns / reverses (0 = off). 10 Dec
                                       # smooth_yellow: bumper 0.28 m from a box, nose on a standee: 0.25 refused all
+    relocalise_settle_s: 1.0          # 10 Dec: on such a jump stand still this long and drop the reverse / arc / turn in
+                                      #   progress (planned on the old pose; tour_150912 hit standees after 4 jumps). 0 = off
     stuck_skip_min_move: 0.3          # a second stuck-skip needs the car to have moved this far ...
     wedged_skip_interval: 20.0        # ... or this long since the last one (run 5: 7 skips in 20 s)
     car_rear_offset: 0.30        # m from the camera back to the rear bumper (measured ~30 cm, 10 Dec)
@@ -360,6 +377,13 @@ sar_mission:
     target_snap_max_shift: 0.35  # snap a poster along its line of sight onto a wall / box face at most this far
                                  #   (0.5 pulled standees near a wall onto it in the 9 Dec simulation); one still
                                  #   inside a wall / box / off the court moves to the nearest free point (<= 1 m)
+    poster_yaw_gate_deg: 20.0    # 10 Dec: skip poster sightings while AMCL's heading (places them) and the EKF's are
+                                 #   > this apart (35-45 deg for 5 s smeared one THREAT into 5 targets); 0 = off
+    poster_yaw_gate_hold: 1.0    # s it stays shut after they agree again
+    poster_pose: amcl            # 10 Dec: place sightings with 'amcl' (TF, as before) or 'ekf' (moved by EKF - AMCL);
+    poster_hold_s: 20.0          # 10 Dec: sightings made while the gate is shut are HELD (car-relative + ZED odometry) and
+    poster_hold_dist: 2.0        #   placed once the headings agree again; dropped after this many s / m driven. 0 = skip
+                                 #   both are logged per sighting in session.jsonl (det 'map' / 'map_ekf') to compare
 
     # ---------------- exit star (on the SAFE poster; detector from our HW4 star_exit_pkg)
     rgb_topic: /zed/zed_node/rgb/image_rect_color

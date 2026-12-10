@@ -82,10 +82,12 @@ Drop "EKF differs" first: it contains the word "recovered" and fires every 5 s.
 ## Stopping
 
 ```
-ssh car 'kill -INT -<pgid>; sleep 6; P=$(ps -eo pid=,pgid= | awk "\$2==<pgid>{print \$1}"); [ -n "$P" ] && kill -TERM $P; sleep 3; P=$(ps -eo pid=,pgid= | awk "\$2==<pgid>{print \$1}"); [ -n "$P" ] && kill -KILL $P; echo left $(ps -eo pgid= | grep -cw <pgid>)'
+ssh car 'bash ~/premap/stop_car.sh; kill -INT -<pgid>; sleep 6; P=$(ps -eo pid=,pgid= | awk "\$2==<pgid>{print \$1}"); [ -n "$P" ] && kill -TERM $P; sleep 3; P=$(ps -eo pid=,pgid= | awk "\$2==<pgid>{print \$1}"); [ -n "$P" ] && kill -KILL $P; echo left $(ps -eo pgid= | grep -cw <pgid>)'
 ```
 
-Several nodes ignore SIGINT, which is why there's a TERM, then KILL fallback. `left 0` means it's done. car_control then
+`stop_car.sh` stops the mission node first (TERM, then KILL, plus zero `/cmd_vel`): it ignores SIGINT, and a SIGINT to
+the group alone stops only map_server, AMCL and the lifecycle manager while the mission drives on (10 Dec tour_150912).
+Several other nodes ignore SIGINT too, which is why there's a TERM, then KILL fallback. `left 0` means it's done. car_control then
 logs "No cmd_vel – stopping". Stop the launch after `MISSION DONE` too: the other nodes keep running otherwise.
 
 ## After a run: summary in one ssh

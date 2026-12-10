@@ -104,15 +104,18 @@ def sim_node(points, stops, start=(0.0, 0.0, 0.0)):
     n.path_i, n.path_seg, n.path_st, n.path_resume = 0, 0, {}, False
     n.path_odom_key, n.path_odom, n.path_log_t = None, [], 0.0
     n.wp_dwell, n.wp_timeout, n.wp_start, n.reverse_startup, n.reverse_speed = 0.5, 90.0, 0.0, 1.0, 0.3
-    n.speed_est, n.still_speed = 0.0, 0.05
+    n.speed_est, n.still_speed, n.path_min_speed = 0.0, 0.05, 0.12
     n.reached = []
     n.fallbacks = []
+
+    n.clock = 0.0
 
     def next_waypoint(skipped=''):
         n.reached.append((n.wp_index, tuple(n.pose)))
         n.wp_index += 1
+        n.wp_start = n.clock                     # as reset_goal_state does on the car
     n.next_waypoint = next_waypoint
-    n.reset_goal_state = lambda: None
+    n.reset_goal_state = lambda: setattr(n, 'wp_start', n.clock)
     n.replan = lambda: None
     real_fallback = M.path_fallback
 
@@ -127,8 +130,10 @@ def sim_node(points, stops, start=(0.0, 0.0, 0.0)):
 
 def drive(n, seconds=90.0, dt=0.1, speed=0.35):
     """Kinematic car: forward curvature = steer_frac / R_FWD; reverse motion curvature = -steer_frac/(R_REV*FRAC)."""
-    t = 0.0
-    while t < seconds and n.wp_index < len(n.route) and n.path_mode:
+    t = n.clock
+    end = t + seconds
+    while t < end and n.wp_index < len(n.route) and n.path_mode:
+        n.clock = t
         M.follow_path(n, t)
         v, s = n.sent[-1]
         f = s / MAX_STEER
@@ -144,6 +149,7 @@ def drive(n, seconds=90.0, dt=0.1, speed=0.35):
         n.pose = (x, y, h + k * sp * dt)
         n.speed_est = sp
         t += dt
+    n.clock = t
     return t
 
 
@@ -196,3 +202,11 @@ def test_resume_after_an_astar_leg_continues_from_that_stop():
     M.next_waypoint(n)
     assert n.path_mode and n.wp_index == 1 and n.path_i == n.path_stop_idx[0]
     assert n.path_segs[n.path_seg][2] == -1      # the stop is the cusp: the segment leaving it reverses
+
+
+def test_a_long_leg_with_cusps_gets_more_time_than_waypoint_timeout():
+    p, stops = three_leg_path()
+    n = sim_node(p, stops)
+    n.wp_timeout = 10.0
+    assert n.path_leg_timeout(1) > 10.0 + 1.2 / 0.12                     # 1.2 m reverse leg after a cusp
+    assert n.path_leg_timeout(0) == pytest.approx(10.0 + 2.7 / 0.12, rel=0.05)

@@ -38,6 +38,7 @@ def driving_node(ranges=None, room=1.0):
     n.shuffles, n.max_shuffles, n.shuffle_dist, n.shuffle_min_room = 0, 8, 0.2, 0.1
     n.last_stuck_skip, n.stuck_skip_min_move, n.wedged_skip_interval = None, 0.3, 20.0
     n.reverse_startup, n.reverse_speed, n.reverse_coast, n.reverse_max_step = 3.0, 0.3, 0.0, 0.25
+    n.reloc_settle, n.reloc_hold_until = 0.0, 0.0           # 10 Dec settle hold off unless a test sets it
     n.allow_reverse = True
     n.reverse_room = lambda wheel, d, clearance=None: min(d, room)
     n.wp_start, n.progress_ref, n.wp_index = 0.0, None, 0
@@ -265,3 +266,28 @@ def test_relocalising_gives_the_waypoint_manoeuvres_back():
     n.pose = (0.11, -2.17, math.radians(-60))          # a 53 deg yaw-only jump counts too
     n.check_relocalised()
     assert n.reverse_turns_used == 0
+
+
+def test_a_pose_jump_holds_the_car_still_and_drops_the_manoeuvre_in_progress():
+    """tour_150912: four 0.6-0.7 m AMCL jumps next to three standees, each mid-manoeuvre (a reverse planned on the old
+    pose backs into what is really there). Now: stand still relocalise_settle_s, drop the reverse / arc / turn."""
+    import time as _t
+    n = driving_node()
+    n.reloc_dist, n.reloc_yaw, n.reloc_ref, n.wp_index, n.reloc_settle = 0.6, math.radians(35), None, 3, 1.0
+    n.pose = (1.9, -1.3, 0.0)
+    n.check_relocalised()
+    n.reversing, n.forward_seg, n.aligning = {'d': 0.4}, {'d': 0.3}, {'yaw': 0.0}
+    n.pose = (1.2, -1.0, 0.3)                            # 0.76 m jump
+    n.check_relocalised()
+    assert n.reversing is None and n.forward_seg is None and n.aligning is None
+    assert n.reloc_hold_until > _t.monotonic() + 0.5
+    n.scan_max_age, n.path_mode, n.wp_start, n.progress_ref = 1.0, False, 0.0, 1.0
+    n.scan = (n.scan[0], n.scan[1], _t.monotonic())
+    sent = []
+    n.send = lambda v, w: sent.append((v, w))
+    n.follow_route()
+    assert sent == [(0.0, 0.0)] and n.progress_ref is None and n.wp_start == 0.1
+    n.reloc_settle, n.reversing = 0.0, {'d': 0.4}          # off: the old behaviour
+    n.pose = (1.9, -1.3, 0.0)
+    n.check_relocalised()
+    assert n.reversing == {'d': 0.4}

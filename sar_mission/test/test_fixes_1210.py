@@ -117,3 +117,34 @@ def test_skyline_lost_off_never_goes_lost():
         for i in range(10):
             f.skyline_mismatch(lambda poses: np.zeros(len(poses)), float(i))
         assert f.lost is flag
+
+
+# ---- 10 Dec tour_150912: AMCL + map_server respawned while the EKF was 'unsure' and off the court at (-0.57, -8.36);
+# reviving there made the car's pose jump 7.37 m. AMCL's own last pose (3 s old) was on the court.
+def _on_court(x, y):
+    return abs(x) <= 3.29 and abs(y) <= 4.96
+
+
+def test_revive_never_uses_an_ekf_pose_off_the_court():
+    st = dict(pose=[-0.57, -8.36, -0.97], std=1.44, state='unsure')
+    last_amcl = (1.29, -2.22, -0.37, 0.66, 3.0, 0.1)
+    pose, src = revive_pose(st, 0.5, YELLOW_LAST_GOOD, 0.3, 0.1, last_amcl=last_amcl, on_court=_on_court)
+    assert pose[:2] == pytest.approx((1.29, -2.22)) and 'last AMCL' in src
+    assert pose[2] == pytest.approx(-0.37 + 0.2)                # turned by the odometry since
+    assert pose[4] == pytest.approx(0.66)
+    # 'ok' but off the court: not used either
+    pose, src = revive_pose(dict(st, state='ok'), 0.5, YELLOW_LAST_GOOD, 0.3, 0.1, last_amcl=last_amcl,
+                            on_court=_on_court)
+    assert 'last AMCL' in src
+
+
+def test_revive_order_sure_ekf_then_recent_amcl_then_unsure_ekf_then_last_good():
+    sure = dict(pose=[1.5, -4.1, -1.1], std=0.16, state='ok')
+    unsure = dict(sure, state='unsure')
+    recent, old = (0.5, 0.5, 0.0, 0.4, 2.0, 0.3), (0.5, 0.5, 0.0, 0.4, 30.0, 0.3)
+    kw = dict(on_court=_on_court)
+    assert 'EKF ok' in revive_pose(sure, 0.5, YELLOW_LAST_GOOD, 0.3, 0.1, last_amcl=recent, **kw)[1]
+    assert 'last AMCL' in revive_pose(unsure, 0.5, YELLOW_LAST_GOOD, 0.3, 0.1, last_amcl=recent, **kw)[1]
+    assert 'EKF unsure' in revive_pose(unsure, 0.5, YELLOW_LAST_GOOD, 0.3, 0.1, last_amcl=old, **kw)[1]
+    off = (5.0, 0.5, 0.0, 0.4, 2.0, 0.3)                         # AMCL itself off the court
+    assert 'last confident' in revive_pose(None, 0.0, YELLOW_LAST_GOOD, 0.3, 0.1, last_amcl=off, **kw)[1]

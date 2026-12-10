@@ -314,6 +314,13 @@ def clean_sighting(s: ZoneSighting, max_range: float = 2.0, min_fill: float = 0.
     return True, 'clean'
 
 
+def mat_fix_std(rng: float, at: float = 1.5, std_at: float = 0.15, floor: float = 0.10) -> float:
+    """A whole-mat fix's position std (m) at range rng: its distance comes from where it sits on the floor in the
+    image, so a pitch error grows it ~ with range squared (10 Dec: 1 deg of pitch = +-0.11 m at 1 m, +-0.25 m at
+    1.5 m, +0.95 / -0.55 m at 2.5 m). Before, every mat fix went in as 0.20 m (FIX_STD['mat'])."""
+    return max(floor, std_at * (rng / at) ** 2)
+
+
 def reset_decision(amcl_xy: Tuple[float, float], amcl_sd: float, fix_xy: Tuple[float, float], sighting: ZoneSighting,
                    max_sd: float = 0.6, max_disagree: float = 0.5, max_range: float = 2.0, min_fill: float = 0.75,
                    area_range: Tuple[float, float] = (0.3, 1.0), max_lost_sd: float = 1.5) -> Tuple[str, str]:
@@ -411,24 +418,46 @@ class CentreEstimator:
 
 
 def revive_pose(fstate: Optional[dict], fstate_age: float, last_good: Optional[tuple], odom_yaw: Optional[float],
-                fix_sd: float, max_age: float = 2.0, yaw_sd: float = math.radians(15)):
+                fix_sd: float, max_age: float = 2.0, yaw_sd: float = math.radians(15),
+                last_amcl: Optional[tuple] = None, on_court=None, amcl_max_age: float = 10.0):
     """The pose to give a respawned AMCL: ((x, y, yaw, yaw_sd, pos_sd), source) or (None, reason).
 
-    The mission's fused pose (EKF, /sar/fusion_state) when it is fresh and not lost; else the last confident AMCL
-    pose turned by the odometry since. 10 Dec run 1: AMCL aborted 70 s into the search and was revived at its last
-    confident pose, which was minutes old by then: the new AMCL sat 4.8 m from the EKF for the rest of the run."""
+    In order: (1) the mission's fused pose (EKF, /sar/fusion_state) when fresh, 'ok' and on the court; (2) AMCL's
+    own last pose (x, y, yaw, pos_sd, age_s, odom_yaw then) when < amcl_max_age old and on the court, turned by the
+    odometry since; (3) the EKF when fresh, not lost and on the court; (4) the last confident AMCL pose + odometry.
+    on_court(x, y) -> bool (None: no check).
+    10 Dec run 1: AMCL revived at a minutes-old confident pose sat 4.8 m off for the rest of the run, hence (1).
+    10 Dec tour_150912: the EKF was 'unsure' and off the court at (-0.57, -8.36) when AMCL died; reviving there made
+    the car's pose jump 7.37 m. AMCL's last pose, 3 s old, was on the court: hence (2) before an unsure EKF."""
+    ok = (lambda x, y: True) if on_court is None else on_court
+
+    def turned(yaw, odom_then):
+        return wrap(yaw + odom_yaw - odom_then) if odom_yaw is not None and odom_then is not None else yaw
+
+    ekf = None
     if fstate is not None and fstate_age < max_age and fstate.get('state') != 'lost':
         try:
             x, y, yaw = (float(v) for v in fstate['pose'][:3])
-            return ((x, y, yaw, max(yaw_sd, float(fstate.get('yaw_std', 0.0))),
-                     max(fix_sd, float(fstate.get('std', fix_sd)))), f"EKF {fstate.get('state')}")
+            if ok(x, y):
+                ekf = ((x, y, yaw, max(yaw_sd, float(fstate.get('yaw_std', 0.0))),
+                        max(fix_sd, float(fstate.get('std', fix_sd)))), f"EKF {fstate.get('state')}")
         except (KeyError, TypeError, ValueError):
+            ekf = None
+    if ekf is not None and fstate.get('state') == 'ok':
+        return ekf
+    if last_amcl is not None:
+        try:
+            x, y, yaw, sd, age, odom_then = last_amcl
+            if age < amcl_max_age and ok(x, y):
+                return ((x, y, turned(yaw, odom_then), yaw_sd, max(fix_sd, float(sd))),
+                        f'last AMCL pose ({age:.0f} s old) + odom')
+        except (TypeError, ValueError):
             pass
+    if ekf is not None:
+        return ekf
     if last_good is not None:
-        yaw = last_good[2]
-        if odom_yaw is not None:                       # it may have turned since
-            yaw = wrap(yaw + odom_yaw - last_good[3])
-        return (last_good[0], last_good[1], yaw, yaw_sd, fix_sd), 'last confident AMCL + odom'
+        return (last_good[0], last_good[1], turned(last_good[2], last_good[3]), yaw_sd, fix_sd), \
+            'last confident AMCL + odom'
     return None, 'no EKF and no confident AMCL pose'
 
 

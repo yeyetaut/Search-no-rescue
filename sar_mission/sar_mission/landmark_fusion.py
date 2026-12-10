@@ -266,6 +266,35 @@ class LandmarkFusion:
             return self._fix_lost(cands, R, f.kind, now)
         return 'gated'
 
+    def cone_heading(self, t_img: float, cone: Tuple[float, float], fwd: float, left: float, std: float,
+                     max_gap: float, gate: float = 9.0) -> Tuple[str, float]:
+        """One cone seen at (fwd, left) in the car frame at t_img, mapped at `cone`: its bearing corrects the heading
+        (a one-cone pose fix can't: it takes the heading as given). The sighting is carried to now by the odometry's
+        motion since t_img. Returns (what happened, heading change rad): 'accepted', 'gated' (the heading it implies
+        is more than max_gap from the EKF's, or Mahalanobis > gate), 'lost' / 'stale' (not used).
+        10 Dec r14yellow_161212: the heading 120 single-cone sightings imply was 2.9 deg (median) from the EKF's
+        while AMCL agreed, and sided with the EKF in 52 of 52 when AMCL was >= 20 deg off."""
+        if self.lost:
+            return 'lost', 0.0
+        then = self.hist.at(t_img)
+        if then is None or not self.hist.q:
+            return 'stale', 0.0
+        moved = relative(then, self.hist.q[-1][1])           # the car's motion since the image, in its frame then
+        c_now = relative(moved, (fwd, left, 0.0))             # the cone in the car frame now
+        bearing = math.atan2(c_now[1], c_now[0])
+        e = self.ekf
+        implied = wrap(math.atan2(cone[1] - e.s[Y], cone[0] - e.s[X]) - bearing)
+        if abs(wrap(implied - e.s[YAW])) > max_gap:
+            self.stats['cone_heading_gated'] = self.stats.get('cone_heading_gated', 0) + 1
+            return 'gated', 0.0
+        before = float(e.s[YAW])
+        ok, _ = e.bearing_fix(cone[0], cone[1], bearing, std, gate=gate)
+        if not ok:
+            self.stats['cone_heading_gated'] = self.stats.get('cone_heading_gated', 0) + 1
+            return 'gated', 0.0
+        self.stats['cone_heading'] = self.stats.get('cone_heading', 0) + 1
+        return 'accepted', wrap(float(e.s[YAW]) - before)
+
     def _amcl_gated(self, z: Pose, R: np.ndarray, now: float) -> str:
         """An AMCL fix gated out: count agreeing ones in a row; enough of them for long enough -> the EKF is the
         one that is wrong: widen it and take the fix ('forced')."""
@@ -341,6 +370,15 @@ class LandmarkFusion:
         P[X, X], P[Y, Y], P[YAW, YAW] = R[0, 0], R[1, 1], R[2, 2]
         e.P = P
         return Hypothesis(e, logw, origin)
+
+    def go_lost(self, t: float, why: str, keep_ekf: bool = True):
+        """Declare the filter lost from outside (mission_node: the EKF pose went into a wall / off the court). Without
+        keep_ekf the EKF's own pose is not kept as a hypothesis: it is known to be impossible."""
+        if self.lost:
+            return
+        self._go_lost(t, why)
+        if not keep_ekf:
+            self.hyps = []
 
     def _go_lost(self, t: float, why: str):
         self.lost_since, self.lost_why, self.evidence = t, why, 0
@@ -443,6 +481,22 @@ def amcl_reset_needed(fusion: LandmarkFusion, amcl: Pose, max_std: float = 0.15,
     if math.dist(e[:2], amcl[:2]) > max_dist or abs(wrap(e[2] - amcl[2])) > max_yaw:
         return e
     return None
+
+
+def amcl_heading_jump(fusion: LandmarkFusion, amcl: Pose, agreed_t: float, t: float, max_yaw: float,
+                      window: float = 5.0, max_std: float = 0.15, max_yaw_std: float = math.radians(8)) -> Optional[Pose]:
+    """The pose to reset AMCL to when its heading JUMPED away from a sure EKF: more than max_yaw apart now, though
+    they agreed (agreed_t, the caller's) no more than `window` s ago. Over a few seconds the gyro-tracked EKF heading
+    is good to ~1 deg, so a gap that opens that fast is AMCL jumping (10 Dec r14yellow_160920: 2 deg apart at 12.8 s,
+    AMCL 37 deg off at 15.2 s during a turn, then the car stood still 40 s and AMCL never updated: every poster
+    skipped). A gap that grows slowly (the EKF drifting) doesn't reset: those were the 9 Dec coin flips."""
+    if fusion.lost or max_yaw <= 0 or t - agreed_t > window:
+        return None
+    sp, sy = fusion.ekf.std()
+    if sp > max_std or sy > max_yaw_std:
+        return None
+    e = fusion.ekf.pose
+    return e if abs(wrap(e[2] - amcl[2])) > max_yaw else None
 
 
 # ---------------------------------------------------------------------- messages (std_msgs/String, JSON)
