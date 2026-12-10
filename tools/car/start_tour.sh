@@ -11,13 +11,18 @@ TOUR=${1:-green}; ZONE=${2:-green}; YAW=${3:-999.0}
 Y=$HOME/maps/tour_params.yaml
 # Env TOUR_FILE = another yaml. A file with nodes: + route: (step list: node, heading; e.g. route_yellow.yaml, 10 Dec)
 #   is driven step by step with each step's own heading, and the tour argument is ignored. A file whose tours have
+#   A file with top-level step lists (trimmed_routes.yaml: yellow_short, red_robust, ...) drives that list's steps;
+#   steps with tol < 60 ('must see') turn to their heading and dwell, the rest are pass-through. A file whose tours have
 #   stops: (smooth_tours.yaml) follows that tour's planned path (forwards + reversing legs, pure pursuit), stopping at
 #   its stops; env PATH_FOLLOW=0 = drive to the stops with A* instead (no reversing legs).
 OUT=$(python3 - "$TOUR" "${TOUR_FILE:-$HOME/maps/short_tours.yaml}" <<'EOP'
 import math, os, sys, yaml
 t = yaml.safe_load(open(sys.argv[2]))
 cpath = '0.0'
-if 'route' in t:
+if isinstance(t.get(sys.argv[1]), list):   # trimmed_routes.yaml: <colour>_short / _robust step lists
+    # tol >= 60 = pass-through (no turn / dwell); tighter = a 'must see' step: turn to its heading and dwell
+    pts = [(s, s['heading'] if float(s.get('tol', 0)) < 60 else 999.0) for s in t[sys.argv[1]]]
+elif 'route' in t:
     pts = [(t['nodes'][s['node']], s.get('heading', 999.0)) for s in t['route']]
 elif isinstance(t['tours'][sys.argv[1]], dict):   # smooth_tours.yaml: stops with headings (+ its path, see below)
     tour = t['tours'][sys.argv[1]]

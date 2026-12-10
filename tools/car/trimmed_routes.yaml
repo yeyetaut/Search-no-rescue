@@ -1,0 +1,159 @@
+# Trimmed versions of your hand-made routes. Units: metres, degrees.
+# Frame: map, origin = bottom-left court corner. heading: 0 = +x, 90 = +y, CCW positive.
+# heading = suggested (bisector of in/out legs; centred in the window where a step must see something); window = [lo, hi] any heading here keeps everything this step must see.
+# tol = symmetric tolerance you can give the controller (deg). 60 = pass-through, heading barely matters.
+# short  = every face seen at least once (assumes ~70 deg camera, faces within 3 m, camera facing travel direction)
+# robust = every face seen at least twice
+
+red_short:   # 22.4 m, 13 steps
+  - {step:  1, node: 18, x: 0.62, y: 1.48, heading:   85, window: [  25,  145], tol: 60}
+  - {step:  2, node: 17, x: 0.80, y: 3.53, heading:   90, window: [  30,  150], tol: 60}
+  - {step:  3, node: 10, x: 0.75, y: 5.24, heading:   90, window: [  30,  150], tol: 60}
+  - {step:  4, node:  9, x: 0.71, y: 6.26, heading:   90, window: [  30,  150], tol: 60}
+  - {step:  5, node:  1, x: 0.62, y: 8.31, heading:   55, window: [  -5,  115], tol: 60}
+  - {step:  6, node:  2, x: 2.02, y: 8.81, heading:  -20, window: [ -50,   15], tol: 32}   # must see r4
+  - {step:  7, node:  3, x: 3.62, y: 8.85, heading:  -40, window: [ -70,   -5], tol: 32}   # must see r4
+  - {step:  8, node:  7, x: 3.94, y: 6.45, heading: -130, window: [ 170,  -70], tol: 60}
+  - {step:  9, node:  8, x: 2.16, y: 6.50, heading: -135, window: [ 165,  -75], tol: 60}
+  - {step: 10, node: 11, x: 2.17, y: 4.40, heading:  -85, window: [-145,  -25], tol: 60}
+  - {step: 11, node: 19, x: 2.66, y: 1.20, heading:  -45, window: [-105,   15], tol: 60}
+  - {step: 12, node: 20, x: 3.94, y: 1.08, heading:   60, window: [  30,   95], tol: 32}   # must see r27
+  - {step: 13, node: 16, x: 4.26, y: 2.68, heading:   80, window: [  20,  140], tol: 60}
+
+red_robust:   # 37.7 m, 22 steps
+  - {step:  1, node: 18, x: 0.62, y: 1.48, heading:   85, window: [  25,  145], tol: 60}
+  - {step:  2, node: 17, x: 0.80, y: 3.53, heading:   90, window: [  30,  150], tol: 60}
+  - {step:  3, node: 10, x: 0.75, y: 5.24, heading:   90, window: [  30,  150], tol: 60}
+  - {step:  4, node:  9, x: 0.71, y: 6.26, heading:   90, window: [  30,  150], tol: 60}
+  - {step:  5, node:  1, x: 0.62, y: 8.31, heading:   55, window: [  -5,  115], tol: 60}
+  - {step:  6, node:  2, x: 2.02, y: 8.81, heading:   10, window: [ -50,   70], tol: 60}
+  - {step:  7, node:  3, x: 3.62, y: 8.85, heading:   -5, window: [ -65,   55], tol: 60}
+  - {step:  8, node:  4, x: 5.33, y: 8.56, heading:  -45, window: [-105,   15], tol: 60}
+  - {step:  9, node:  5, x: 5.65, y: 7.03, heading:  -85, window: [-145,  -25], tol: 60}
+  - {step: 10, node:  6, x: 5.62, y: 6.11, heading: -100, window: [-160,  -40], tol: 60}
+  - {step: 11, node: 14, x: 5.05, y: 4.19, heading:  -85, window: [-145,  -25], tol: 60}
+  - {step: 12, node: 15, x: 5.76, y: 2.96, heading:  -75, window: [-135,  -15], tol: 60}
+  - {step: 13, node: 22, x: 5.70, y: 1.05, heading: -135, window: [ 165,  -75], tol: 60}
+  - {step: 14, node: 19, x: 2.66, y: 1.20, heading:  140, window: [  80, -160], tol: 60}
+  - {step: 15, node: 11, x: 2.17, y: 4.40, heading:   95, window: [  35,  155], tol: 60}
+  - {step: 16, node:  8, x: 2.16, y: 6.50, heading:   45, window: [ -15,  105], tol: 60}
+  - {step: 17, node:  7, x: 3.94, y: 6.45, heading:  -40, window: [-100,   20], tol: 60}
+  - {step: 18, node: 13, x: 4.23, y: 4.05, heading:  -85, window: [-145,  -25], tol: 60}
+  - {step: 19, node: 16, x: 4.26, y: 2.68, heading:  -80, window: [-140,  -20], tol: 60}
+  - {step: 20, node: 21, x: 4.79, y: 1.01, heading: -130, window: [ 170,  -70], tol: 60}
+  - {step: 21, node: 20, x: 3.94, y: 1.08, heading:  125, window: [  65, -175], tol: 60}
+  - {step: 22, node: 16, x: 4.26, y: 2.68, heading:   80, window: [  20,  140], tol: 60}
+
+green_short:   # 21.7 m, 12 steps
+  - {step:  1, node:  1, x: 0.62, y: 8.31, heading:  -85, window: [-145,  -25], tol: 60}
+  - {step:  2, node:  9, x: 0.71, y: 6.26, heading:  -90, window: [-150,  -30], tol: 60}
+  - {step:  3, node: 10, x: 0.75, y: 5.24, heading:  -90, window: [-150,  -30], tol: 60}
+  - {step:  4, node: 17, x: 0.80, y: 3.53, heading:  -90, window: [-150,  -30], tol: 60}
+  - {step:  5, node: 18, x: 0.62, y: 1.48, heading:  -50, window: [-110,   10], tol: 60}
+  - {step:  6, node: 19, x: 2.66, y: 1.20, heading:   -5, window: [ -65,   55], tol: 60}
+  - {step:  7, node: 22, x: 5.70, y: 1.05, heading:   45, window: [ -15,  105], tol: 60}
+  - {step:  8, node: 15, x: 5.76, y: 2.96, heading:   80, window: [  50,  115], tol: 32}   # must see r17
+  - {step:  9, node: 14, x: 5.05, y: 4.19, heading:  120, window: [  60, -180], tol: 60}
+  - {step: 10, node:  7, x: 3.94, y: 6.45, heading:  130, window: [  95,  160], tol: 32}   # must see c3
+  - {step: 11, node:  8, x: 2.16, y: 6.50, heading: -135, window: [ 165,  -75], tol: 60}
+  - {step: 12, node: 11, x: 2.17, y: 4.40, heading:  -90, window: [-150,  -30], tol: 60}
+
+green_robust:   # 34.4 m, 19 steps
+  - {step:  1, node:  1, x: 0.62, y: 8.31, heading:  -85, window: [-145,  -25], tol: 60}
+  - {step:  2, node:  9, x: 0.71, y: 6.26, heading:  -90, window: [-150,  -30], tol: 60}
+  - {step:  3, node: 10, x: 0.75, y: 5.24, heading:  -90, window: [-150,  -30], tol: 60}
+  - {step:  4, node: 17, x: 0.80, y: 3.53, heading:  -90, window: [-150,  -30], tol: 60}
+  - {step:  5, node: 18, x: 0.62, y: 1.48, heading:  -50, window: [-110,   10], tol: 60}
+  - {step:  6, node: 19, x: 2.66, y: 1.20, heading:   -5, window: [ -65,   55], tol: 60}
+  - {step:  7, node: 22, x: 5.70, y: 1.05, heading:   45, window: [ -15,  105], tol: 60}
+  - {step:  8, node: 15, x: 5.76, y: 2.96, heading:  105, window: [  45,  165], tol: 60}
+  - {step:  9, node: 14, x: 5.05, y: 4.19, heading:   95, window: [  35,  155], tol: 60}
+  - {step: 10, node:  6, x: 5.62, y: 6.11, heading:   80, window: [  20,  140], tol: 60}
+  - {step: 11, node:  5, x: 5.65, y: 7.03, heading:   95, window: [  35,  155], tol: 60}
+  - {step: 12, node:  4, x: 5.33, y: 8.56, heading:  135, window: [  75, -165], tol: 60}
+  - {step: 13, node:  3, x: 3.62, y: 8.85, heading:  175, window: [ 115, -125], tol: 60}
+  - {step: 14, node:  2, x: 2.02, y: 8.81, heading: -135, window: [ 165,  -75], tol: 60}
+  - {step: 15, node:  8, x: 2.16, y: 6.50, heading:  -90, window: [-150,  -30], tol: 60}
+  - {step: 16, node: 11, x: 2.17, y: 4.40, heading:  -50, window: [-110,   10], tol: 60}
+  - {step: 17, node: 13, x: 4.23, y: 4.05, heading:   45, window: [ -15,  105], tol: 60}
+  - {step: 18, node:  7, x: 3.94, y: 6.45, heading:   95, window: [  35,  155], tol: 60}
+  - {step: 19, node:  3, x: 3.62, y: 8.85, heading:  100, window: [  40,  160], tol: 60}
+
+blue_short:   # 18.6 m, 10 steps
+  - {step:  1, node:  5, x: 5.65, y: 7.03, heading:  -90, window: [-150,  -30], tol: 60}
+  - {step:  2, node:  6, x: 5.62, y: 6.11, heading: -100, window: [-160,  -40], tol: 60}
+  - {step:  3, node: 14, x: 5.05, y: 4.19, heading:  -85, window: [-145,  -25], tol: 60}
+  - {step:  4, node: 15, x: 5.76, y: 2.96, heading:  -75, window: [-135,  -15], tol: 60}
+  - {step:  5, node: 22, x: 5.70, y: 1.05, heading: -135, window: [ 165,  -75], tol: 60}
+  - {step:  6, node: 19, x: 2.66, y: 1.20, heading:  120, window: [  85,  155], tol: 35}   # must see r26
+  - {step:  7, node: 11, x: 2.17, y: 4.40, heading:   95, window: [  35,  155], tol: 60}
+  - {step:  8, node:  8, x: 2.16, y: 6.50, heading:   90, window: [  30,  150], tol: 60}
+  - {step:  9, node:  2, x: 2.02, y: 8.81, heading:   45, window: [ -15,  105], tol: 60}
+  - {step: 10, node:  3, x: 3.62, y: 8.85, heading:    0, window: [ -60,   60], tol: 60}
+
+blue_robust:   # 38.8 m, 23 steps
+  - {step:  1, node:  5, x: 5.65, y: 7.03, heading:  -90, window: [-150,  -30], tol: 60}
+  - {step:  2, node:  6, x: 5.62, y: 6.11, heading: -100, window: [-160,  -40], tol: 60}
+  - {step:  3, node: 14, x: 5.05, y: 4.19, heading:  -85, window: [-145,  -25], tol: 60}
+  - {step:  4, node: 15, x: 5.76, y: 2.96, heading:  -75, window: [-135,  -15], tol: 60}
+  - {step:  5, node: 22, x: 5.70, y: 1.05, heading: -135, window: [ 165,  -75], tol: 60}
+  - {step:  6, node: 19, x: 2.66, y: 1.20, heading:  175, window: [ 115, -125], tol: 60}
+  - {step:  7, node: 18, x: 0.62, y: 1.48, heading:  130, window: [  70, -170], tol: 60}
+  - {step:  8, node: 17, x: 0.80, y: 3.53, heading:   90, window: [  30,  150], tol: 60}
+  - {step:  9, node: 10, x: 0.75, y: 5.24, heading:   90, window: [  30,  150], tol: 60}
+  - {step: 10, node:  9, x: 0.71, y: 6.26, heading:   90, window: [  30,  150], tol: 60}
+  - {step: 11, node:  1, x: 0.62, y: 8.31, heading:   55, window: [  -5,  115], tol: 60}
+  - {step: 12, node:  2, x: 2.02, y: 8.81, heading:   10, window: [ -50,   70], tol: 60}
+  - {step: 13, node:  3, x: 3.62, y: 8.85, heading:  -40, window: [-100,   20], tol: 60}
+  - {step: 14, node:  7, x: 3.94, y: 6.45, heading: -130, window: [ 170,  -70], tol: 60}
+  - {step: 15, node:  8, x: 2.16, y: 6.50, heading: -135, window: [ 165,  -75], tol: 60}
+  - {step: 16, node: 11, x: 2.17, y: 4.40, heading:  -65, window: [-125,   -5], tol: 60}
+  - {step: 17, node: 12, x: 3.23, y: 3.53, heading:  -40, window: [-100,   20], tol: 60}
+  - {step: 18, node: 16, x: 4.26, y: 2.68, heading:  -55, window: [-115,    5], tol: 60}
+  - {step: 19, node: 21, x: 4.79, y: 1.01, heading:  -35, window: [ -95,   25], tol: 60}
+  - {step: 20, node: 22, x: 5.70, y: 1.05, heading:   45, window: [ -15,  105], tol: 60}
+  - {step: 21, node: 15, x: 5.76, y: 2.96, heading:  105, window: [  45,  165], tol: 60}
+  - {step: 22, node: 14, x: 5.05, y: 4.19, heading:  120, window: [  60, -180], tol: 60}
+  - {step: 23, node:  7, x: 3.94, y: 6.45, heading:  115, window: [  55,  175], tol: 60}
+
+yellow_short:   # 27.5 m, 17 steps
+  - {step:  1, node: 22, x: 5.70, y: 1.05, heading:  110, window: [  70,  150], tol: 40}   # must see r27
+  - {step:  2, node: 15, x: 5.76, y: 2.96, heading:  105, window: [  45,  165], tol: 60}
+  - {step:  3, node: 14, x: 5.05, y: 4.19, heading:   95, window: [  35,  155], tol: 60}
+  - {step:  4, node:  6, x: 5.62, y: 6.11, heading:   80, window: [  20,  140], tol: 60}
+  - {step:  5, node:  5, x: 5.65, y: 7.03, heading:   95, window: [  35,  155], tol: 60}
+  - {step:  6, node:  4, x: 5.33, y: 8.56, heading:  135, window: [  75, -165], tol: 60}
+  - {step:  7, node:  3, x: 3.62, y: 8.85, heading:  175, window: [ 115, -125], tol: 60}
+  - {step:  8, node:  2, x: 2.02, y: 8.81, heading: -170, window: [ 130, -110], tol: 60}
+  - {step:  9, node:  1, x: 0.62, y: 8.31, heading: -125, window: [ 175,  -65], tol: 60}
+  - {step: 10, node:  9, x: 0.71, y: 6.26, heading:  -90, window: [-150,  -30], tol: 60}
+  - {step: 11, node: 10, x: 0.75, y: 5.24, heading:  -90, window: [-150,  -30], tol: 60}
+  - {step: 12, node: 17, x: 0.80, y: 3.53, heading:  -90, window: [-150,  -30], tol: 60}
+  - {step: 13, node: 18, x: 0.62, y: 1.48, heading:  -50, window: [-110,   10], tol: 60}
+  - {step: 14, node: 19, x: 2.66, y: 1.20, heading:   40, window: [   5,   70], tol: 32}   # must see r27
+  - {step: 15, node: 12, x: 3.23, y: 3.53, heading:   50, window: [ -10,  110], tol: 60}
+  - {step: 16, node: 13, x: 4.23, y: 4.05, heading:   60, window: [   0,  120], tol: 60}
+  - {step: 17, node:  7, x: 3.94, y: 6.45, heading:   70, window: [  35,  110], tol: 37}   # must see r6
+
+yellow_robust:   # 32.8 m, 21 steps
+  - {step:  1, node: 22, x: 5.70, y: 1.05, heading:   90, window: [  30,  150], tol: 60}
+  - {step:  2, node: 15, x: 5.76, y: 2.96, heading:  105, window: [  45,  165], tol: 60}
+  - {step:  3, node: 14, x: 5.05, y: 4.19, heading:   95, window: [  35,  155], tol: 60}
+  - {step:  4, node:  6, x: 5.62, y: 6.11, heading:   80, window: [  20,  140], tol: 60}
+  - {step:  5, node:  5, x: 5.65, y: 7.03, heading:   95, window: [  35,  155], tol: 60}
+  - {step:  6, node:  4, x: 5.33, y: 8.56, heading:  135, window: [  75, -165], tol: 60}
+  - {step:  7, node:  3, x: 3.62, y: 8.85, heading:  175, window: [ 115, -125], tol: 60}
+  - {step:  8, node:  2, x: 2.02, y: 8.81, heading: -170, window: [ 130, -110], tol: 60}
+  - {step:  9, node:  1, x: 0.62, y: 8.31, heading: -125, window: [ 175,  -65], tol: 60}
+  - {step: 10, node:  9, x: 0.71, y: 6.26, heading:  -90, window: [-150,  -30], tol: 60}
+  - {step: 11, node: 10, x: 0.75, y: 5.24, heading:  -60, window: [-120,    0], tol: 60}
+  - {step: 12, node: 11, x: 2.17, y: 4.40, heading:   30, window: [ -30,   90], tol: 60}
+  - {step: 13, node:  8, x: 2.16, y: 6.50, heading:   90, window: [  30,  150], tol: 60}
+  - {step: 14, node:  2, x: 2.02, y: 8.81, heading:   45, window: [ -15,  105], tol: 60}
+  - {step: 15, node:  3, x: 3.62, y: 8.85, heading:   -5, window: [ -65,   55], tol: 60}
+  - {step: 16, node:  4, x: 5.33, y: 8.56, heading:  -45, window: [-105,   15], tol: 60}
+  - {step: 17, node:  5, x: 5.65, y: 7.03, heading:  -85, window: [-145,  -25], tol: 60}
+  - {step: 18, node:  6, x: 5.62, y: 6.11, heading: -100, window: [-160,  -40], tol: 60}
+  - {step: 19, node: 14, x: 5.05, y: 4.19, heading: -140, window: [ 160,  -80], tol: 60}
+  - {step: 20, node: 13, x: 4.23, y: 4.05, heading:  145, window: [  85, -155], tol: 60}
+  - {step: 21, node:  7, x: 3.94, y: 6.45, heading:   95, window: [  35,  155], tol: 60}
