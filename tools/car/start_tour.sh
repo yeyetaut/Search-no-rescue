@@ -6,6 +6,8 @@ source /opt/ros/foxy/setup.bash; source ~/ros2_ws/install/setup.bash; source ~/t
 #   (default 1.5) still. Env HEADINGS=0 = drive to x, y only (as before 10 Dec ~13:00). Time-budget exit is pushed out.
 # Args: [tour colour = green] [start zone = green] [start_yaw_deg = 999 = facing the court centre, as start_run.sh]
 #   (10 Dec: starting along the wall made the car reverse/turn 7 times in 22 s.) Env START_X / START_Y as start_run.sh.
+# Env EXIT=1 (default): after the last step drive to the exit zone (the exit sign's colour; none seen: the nearest
+#   other zone, or env EXIT_COLOR), then MISSION DONE. EXIT=0 = stop where the route ends (as before 10 Dec ~15:00).
 # STOP with the whole launch: kill -INT -<pgid> (setsid process group), never single nodes.
 TOUR=${1:-green}; ZONE=${2:-green}; YAW=${3:-999.0}
 Y=$HOME/maps/tour_params.yaml
@@ -50,7 +52,7 @@ ROUTE=$(echo "$OUT" | sed -n 1p); HEADS=$(echo "$OUT" | sed -n 2p); CPATH=$(echo
 [ "${HEADINGS:-1}" = 0 ] && HEADS=999.0
 DWELL=${DWELL:-1.5}
 mkdir -p ~/maps/logs_$(date +%Y%m%d)
-echo "tour $TOUR from $ZONE yaw $YAW: [$ROUTE] headings [$HEADS] dwell $DWELL s"
+echo "tour $TOUR from $ZONE yaw $YAW: [$ROUTE] headings [$HEADS] dwell $DWELL s, exit after: ${EXIT:-1} ${EXIT_COLOR:-}"
 [ "$CPATH" != 0.0 ] && echo "following the planned path: $(echo "$CPATH" | tr ',' '\n' | wc -l | awk '{print int($1/4)}') points (PATH_FOLLOW=0 = stops only)"
 cat > $Y <<EOT
 sar_mission:
@@ -63,6 +65,8 @@ sar_mission:
     custom_path: [$CPATH]
     waypoint_dwell_s: $DWELL
     stop_after_route: true
+    exit_after_route: $([ "${EXIT:-1}" = 0 ] && echo false || echo true)
+    fallback_exit_color: '${EXIT_COLOR:-}'
     extra_search: false
     waypoint_radius: 0.5
     waypoint_timeout: 90.0

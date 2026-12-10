@@ -321,6 +321,9 @@ class MissionNode(FastLogMixin, Node):
         self.extra_search = P('extra_search', True)
         # drive tests (9 Dec): stop (DONE) when the route is done, instead of searching on / heading for an exit
         self.stop_after_route = P('stop_after_route', False)
+        # ... but then drive to the exit (the latched exit sign's zone; no sign seen: fallback_exit_color, else the
+        # nearest other zone) instead of stopping where the route ended (10 Dec tours: no exit drive at all)
+        self.exit_after_route = P('exit_after_route', False)
         self.extra_search_chunk = P('extra_search_chunk', 120.0)        # s planned per stretch, then decide again
         self.target_detect_prob = P('target_detect_prob', 0.8)          # chance a target in view gets reported
         self.points_per_target = P('points_per_target', 6.67)           # class + position
@@ -2049,6 +2052,9 @@ class MissionNode(FastLogMixin, Node):
                 self.start_exit('search time limit')
             elif self.stop_after_route and self.wp_index >= len(self.route):
                 sk = tuple(self.wp_skipped)
+                if self.exit_after_route:
+                    return self.start_exit('route done' + (f' ({len(sk)} waypoints skipped)' if sk else ''),
+                                           force=True)
                 return self.finish('route done (stop_after_route)' if not sk else
                                    f'route ended (stop_after_route) with {len(sk)} of {len(self.route)} waypoints '
                                    'SKIPPED: ' + ', '.join(f'{i} {why}' for i, why in sk))
