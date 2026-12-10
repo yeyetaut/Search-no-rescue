@@ -64,12 +64,14 @@ sar_mission:
     ekf_loc_pos_std: 0.10        # m: lower = follows RTAB-Map's corrections faster (and jumpier)
     ekf_loc_yaw_std_deg: 3.0
     ekf_odom_v_rel: 0.15         # ZED speed error, relative (it under-measured up to 20 % on the court)
+    freeze_bias_when_driving: true   # 10 Dec: gyro bias learned only while waiting at the start, then frozen. Learned
+                                 #   while driving (stalls, moving off), it ran to -0.5 deg/s in all 3 runs
     # landmark fusion (landmark_fusion.py), with pose_ekf shadow/drive and zone_fix:=fuse: mat / cone / skyline
     # fixes + AMCL into the EKF, lost detection, multi-hypothesis recovery
     landmarks: true
     heightmap_file: ''           # '' = config/arena_heightmap.npz (the skyline 'am I lost' check)
     amcl_reset_from_ekf: true    # EKF sure (sd < 0.15 m) and AMCL > 0.5 m off -> /initialpose
-    amcl_reset_interval: 5.0
+    amcl_reset_interval: 10.0    # s between our /initialpose resets (10 Dec: 5 -> 10; AMCL crashed 4 s after one)
     amcl_reset_inside_obstacle: true   # AMCL's pose >= 5 cm inside a wall / box: reset it out (EKF pose if sure, else
                                        # the nearest free point). Separate from amcl_reset_from_ekf (9 Dec)
     amcl_reset_max_yaw: 0.0      # deg; > 0 also resets on heading alone. 0 since 9 Dec: the 14 heading resets in

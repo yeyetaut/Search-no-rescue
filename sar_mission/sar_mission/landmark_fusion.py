@@ -27,7 +27,7 @@ from typing import Callable, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from sar_mission.pose_ekf import N, X, Y, YAW, PoseEKF, wrap
+from sar_mission.pose_ekf import B, N, X, Y, YAW, PoseEKF, wrap
 
 Pose = Tuple[float, float, float]
 
@@ -415,7 +415,10 @@ class LandmarkFusion:
         return ''
 
     def _adopt(self, h: Hypothesis, t: float, why: str):
+        b = self.ekf.s[B]
         self.ekf.s, self.ekf.P = h.ekf.s.copy(), h.ekf.P.copy()
+        if self.ekf.bias_frozen:                     # a hypothesis spawned before the freeze may have learned more
+            self.ekf.s[B] = b
         self.hyps, self.lost_since, self.mismatch_run, self.rejects = [], None, 0, []
         self.hist = PoseHistory(self.hist.keep)  # the old history is in the wrong place
         self.hist.add(t, self.ekf.pose)

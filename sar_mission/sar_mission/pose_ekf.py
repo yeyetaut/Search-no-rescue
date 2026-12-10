@@ -108,6 +108,15 @@ class PoseEKF:
         self.P = np.eye(N)
         self.t = None                 # time of the state (odometry stamps)
         self.stats = EKFStats()
+        # 10 Dec: the gyro bias is learned only before the run (car parked on the start mat, motors off), then frozen
+        # (freeze_bias). While driving, 'the ZED says still' also happens in stalls, at moving off and when the ZED
+        # pose freezes; the gyro then sees real rotation and the bias ran from +0.05 to -0.50 deg/s in every run of
+        # 10 Dec, turning the EKF heading ~30 deg a minute.
+        self.bias_frozen = False
+
+    def freeze_bias(self, on: bool = True):
+        """Stop learning the gyro bias: no update changes it and it no longer random-walks."""
+        self.bias_frozen = bool(on)
 
     @property
     def initialised(self) -> bool:
@@ -153,7 +162,7 @@ class PoseEKF:
         Q[YAW] = p.yaw_drift ** 2 * abs(w) * dt + 1e-8
         Q[VX] = Q[VY] = (p.accel_std * dt) ** 2
         Q[W] = (p.ang_accel_std * dt) ** 2
-        Q[B] = p.bias_walk ** 2 * dt
+        Q[B] = 0.0 if self.bias_frozen else p.bias_walk ** 2 * dt
         self.P = F @ self.P @ F.T + np.diag(Q)
         self.t = t
 
@@ -171,6 +180,8 @@ class PoseEKF:
         if gate is not None and d2 > gate:
             return False, d2
         K = self.P @ H.T @ S_inv
+        if self.bias_frozen and B not in frozen:
+            frozen = tuple(frozen) + (B,)
         if len(frozen):
             K[list(frozen), :] = 0.0
         self.s = self.s + K @ nu

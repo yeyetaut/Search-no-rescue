@@ -344,6 +344,8 @@ class MissionNode(FastLogMixin, Node):
         self.pose_ekf = str(P('pose_ekf', 'off'))
         self.ekf_odom_frame = P('ekf_odom_frame', 'odom')        # the ZED's odometry frame: RTAB-Map's map -> odom
         self.ekf_log_period = P('ekf_log_period', 5.0)
+        # 10 Dec: learn the gyro bias only while waiting at the start (motors off), freeze it once the run starts
+        self.freeze_bias_when_driving = P('freeze_bias_when_driving', True)
         self.fusion = None
         if self.pose_ekf in ('shadow', 'drive'):
             self.fusion = PoseFusion(EKFParams(loc_pos_std=float(P('ekf_loc_pos_std', 0.10)),
@@ -360,7 +362,7 @@ class MissionNode(FastLogMixin, Node):
         self.lm = None
         self.hm = None
         self.amcl_reset = P('amcl_reset_from_ekf', True)        # EKF sure (< 0.15 m) and AMCL > 0.5 m off -> /initialpose
-        self.amcl_reset_interval = P('amcl_reset_interval', 5.0)
+        self.amcl_reset_interval = P('amcl_reset_interval', 10.0)
         # AMCL's pose inside a wall or box: reset it out of it (not tied to amcl_reset_from_ekf; 9 Dec)
         self.amcl_reset_inside = P('amcl_reset_inside_obstacle', True)
         # also reset on heading alone when AMCL's is this far from the EKF's (deg); 0 = position only (9 Dec)
@@ -1995,7 +1997,21 @@ class MissionNode(FastLogMixin, Node):
     def set_state(self, s: str):
         if s != self.state:
             self.get_logger().info(f'State {self.state} -> {s} (t={self.elapsed():.0f}s)')
+            if self.state == 'WAIT':
+                self.freeze_gyro_bias()
             self.state = s
+
+    def freeze_gyro_bias(self):
+        """The run starts: keep the gyro bias learned standing on the start mat (10 Dec: learning it while driving ran
+        it to -0.5 deg/s in every run). All filters, including the recovery hypotheses."""
+        if self.fusion is None or not self.freeze_bias_when_driving:
+            return
+        from sar_mission.pose_ekf import B
+        filters = [self.fusion.ekf] + ([h.ekf for h in self.lm.hyps] if self.lm is not None else [])
+        for e in filters:
+            e.freeze_bias(True)
+        self.get_logger().info(f'Gyro bias frozen at {math.degrees(self.fusion.ekf.s[B]):+.3f} deg/s for the run '
+                               f'(learned while waiting; freeze_bias_when_driving)')
 
     def arena_pose(self):
         return self.arena.odom_to_arena(*self.pose)
